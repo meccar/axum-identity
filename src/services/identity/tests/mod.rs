@@ -1,0 +1,2 @@
+mod sqlite_role_manager_tests;
+mod sqlite_user_manager_tests;
