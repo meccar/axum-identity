@@ -1,83 +1,95 @@
-use sqlx::SqlitePool;
+use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
-use crate::core::entities::AspNetUserToken;
-use crate::core::traits::user_token_store::UserTokenStore;
-use crate::infra::stores::base_store::BaseStore;
+use crate::core::abstractions::repository::Entity;
+use crate::core::abstractions::rows_affected::RowsAffected;
+use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::user_token_store::UserTokenStore;
+use crate::core::entities::UserToken;
+use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::infra::stores::BaseStore;
+use crate::infra::stores::db_id::DbId;
 
-#[derive(Clone, Debug)]
-pub struct SqliteUserTokenStore {
-    base: BaseStore<AspNetUserToken>,
+impl<DB, TId> SqlEntity<DB> for UserToken<TId>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
+	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
+{
+	const TABLE: &'static str = "user_tokens";
+	const COLUMNS: &'static [&'static str] = &["user_id", "login_provider", "name", "value"];
+
+	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
+		b.bind("user_id", self.user_id.clone())
+			.bind("login_provider", self.login_provider.clone())
+			.bind("name", self.name.clone())
+			.bind("value", self.value.clone());
+	}
 }
 
-impl SqliteUserTokenStore {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            base: BaseStore::new(pool),
-        }
-    }
+pub type SqlUserTokenStore<DB, TId> = BaseStore<DB, UserToken<TId>>;
 
-    pub fn pool(&self) -> &SqlitePool {
-        self.base.pool()
-    }
-}
+impl<DB, TId> UserTokenStore<TId> for BaseStore<DB, UserToken<TId>>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	UserToken<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
+	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
+	<DB as Database>::QueryResult: RowsAffected,
+{
+	async fn set_token(&self, token: &UserToken<TId>) -> Result<(), Self::Error> {
+		<Self as crate::core::abstractions::repository::Repository<UserToken<TId>>>::create(
+			self, token,
+		)
+		.await
+	}
 
-impl UserTokenStore<SqlitePool, AspNetUserToken> for SqliteUserTokenStore {
-    type Error = sqlx::Error;
+	async fn get_token(
+		&self,
+		user_id: &TId,
+		login_provider: &str,
+		name: &str,
+	) -> Result<Option<UserToken<TId>>, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new(format!(
+			"SELECT {} FROM {} WHERE user_id = ",
+			UserToken::<TId>::COLUMNS.join(", "),
+			UserToken::<TId>::TABLE
+		));
+		q.push_bind(user_id.clone())
+			.push(" AND login_provider = ")
+			.push_bind(login_provider)
+			.push(" AND name = ")
+			.push_bind(name)
+			.build_query_as::<UserToken<TId>>()
+			.fetch_optional(self.pool())
+			.await
+	}
 
-    async fn set_token(db: &SqlitePool, token: &AspNetUserToken) -> Result<(), Self::Error> {
-        sqlx::query(
-            "INSERT INTO user_tokens (user_id, login_provider, name, value) VALUES (?, ?, ?, ?) ON CONFLICT(user_id, login_provider, name) DO UPDATE SET value = excluded.value",
-        )
-        .bind(&token.user_id)
-        .bind(&token.login_provider)
-        .bind(&token.name)
-        .bind(token.value.as_deref())
-        .execute(db)
-        .await?;
+	async fn remove_token(
+		&self,
+		user_id: &TId,
+		login_provider: &str,
+		name: &str,
+	) -> Result<bool, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new("DELETE FROM user_tokens WHERE user_id = ");
+		q.push_bind(user_id.clone())
+			.push(" AND login_provider = ")
+			.push_bind(login_provider)
+			.push(" AND name = ")
+			.push_bind(name);
+		let result = q.build().execute(self.pool()).await?;
+		Ok(result.rows_affected() > 0)
+	}
 
-        Ok(())
-    }
-
-    async fn get_token(
-        db: &SqlitePool,
-        user_id: &str,
-        login_provider: &str,
-        name: &str,
-    ) -> Result<Option<AspNetUserToken>, Self::Error> {
-        sqlx::query_as::<_, AspNetUserToken>(
-            "SELECT user_id, login_provider, name, value FROM user_tokens WHERE user_id = ? AND login_provider = ? AND name = ?",
-        )
-        .bind(user_id)
-        .bind(login_provider)
-        .bind(name)
-        .fetch_optional(db)
-        .await
-    }
-
-    async fn remove_token(
-        db: &SqlitePool,
-        user_id: &str,
-        login_provider: &str,
-        name: &str,
-    ) -> Result<bool, Self::Error> {
-        let result = sqlx::query(
-            "DELETE FROM user_tokens WHERE user_id = ? AND login_provider = ? AND name = ?",
-        )
-        .bind(user_id)
-        .bind(login_provider)
-        .bind(name)
-        .execute(db)
-        .await?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn remove_tokens(db: &SqlitePool, user_id: &str) -> Result<usize, Self::Error> {
-        let result = sqlx::query("DELETE FROM user_tokens WHERE user_id = ?")
-            .bind(user_id)
-            .execute(db)
-            .await?;
-
-        Ok(result.rows_affected() as usize)
-    }
+	async fn remove_tokens(&self, user_id: &TId) -> Result<usize, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new("DELETE FROM user_tokens WHERE user_id = ");
+		let result = q
+			.push_bind(user_id.clone())
+			.build()
+			.execute(self.pool())
+			.await?;
+		Ok(result.rows_affected() as usize)
+	}
 }

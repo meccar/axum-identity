@@ -1,15 +1,13 @@
 mod role;
-mod user;
 mod user_account;
 mod user_claim;
 mod user_login;
 mod user_role;
 mod user_token;
 
-pub use role::AspNetRole;
-pub use user::User;
-pub use user_account::AspNetUserAccount;
-pub use user_claim::AspNetUserClaim;
-pub use user_login::AspNetUserLogin;
-pub use user_role::AspNetUserRole;
-pub use user_token::AspNetUserToken;
+pub use role::Role;
+pub use user_account::UserAccount;
+pub use user_claim::UserClaim;
+pub use user_login::UserLogin;
+pub use user_role::UserRole;
+pub use user_token::UserToken;

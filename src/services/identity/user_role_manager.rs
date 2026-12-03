@@ -1,49 +1,111 @@
+use crate::core::abstractions::identity_id::IdentityId;
+use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::user_role_store::UserRoleStore;
+use crate::core::entities::UserRole;
 use std::marker::PhantomData;
 
-use crate::core::traits::user_role_store::UserRoleStore;
-
 #[derive(Debug, Clone)]
-pub struct UserRoleManager<TDb, TUserRole, TStore> {
-    db: TDb,
-    store: TStore,
-    _marker: PhantomData<TUserRole>,
+pub struct UserRoleManager<TId: IdentityId, TStore> {
+	store: TStore,
+	_marker: PhantomData<TId>,
 }
 
-impl<TDb, TUserRole, TStore> UserRoleManager<TDb, TUserRole, TStore>
+impl<TId: IdentityId, TStore> UserRoleManager<TId, TStore>
 where
-    TStore: UserRoleStore<TDb, TUserRole>,
+	TStore: UserRoleStore<TId>,
 {
-    pub fn new(db: TDb, store: TStore) -> Self {
-        Self {
-            db,
-            store,
-            _marker: PhantomData,
-        }
-    }
+	/// Creates a new user role manager.
+	///
+	/// # Arguments
+	///
+	/// * `store` - The repository used to manage user-role relationships.
+	pub fn new(store: TStore) -> Self {
+		Self {
+			store,
+			_marker: PhantomData,
+		}
+	}
 
-    pub async fn add_to_role_async(&self, user_role: &TUserRole) -> Result<(), TStore::Error> {
-        TStore::add_to_role(&self.db, user_role).await
-    }
+	/// Returns a reference to the underlying role store.
+	pub fn store(&self) -> &TStore {
+		&self.store
+	}
 
-    pub async fn remove_from_role_async(
-        &self,
-        user_id: &str,
-        role_id: &str,
-    ) -> Result<bool, TStore::Error> {
-        TStore::remove_from_role(&self.db, user_id, role_id).await
-    }
+	/// Assigns a role to a user.
+	///
+	/// # Arguments
+	///
+	/// * `user_role` - The user-role relationship to create.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the underlying repository fails to assign the role.
+	pub async fn add_to_role(
+		&self,
+		user_role: &UserRole<TId>,
+	) -> Result<(), <TStore as Repository<UserRole<TId>>>::Error> {
+		self.store.add_to_role(user_role).await
+	}
 
-    pub async fn get_roles_for_user_async(
-        &self,
-        user_id: &str,
-    ) -> Result<Vec<TUserRole>, TStore::Error> {
-        TStore::get_roles_for_user(&self.db, user_id).await
-    }
+	/// Removes a role from a user.
+	///
+	/// # Arguments
+	///
+	/// * `user_id` - The ID of the user.
+	/// * `role_id` - The ID of the role to remove.
+	///
+	/// # Returns
+	///
+	/// `true` if the role assignment was removed, or `false` if no matching assignment was found.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the underlying repository fails to remove the role assignment.
+	pub async fn remove_from_role(
+		&self,
+		user_id: &TId,
+		role_id: &TId,
+	) -> Result<bool, <TStore as Repository<UserRole<TId>>>::Error> {
+		self.store.remove_from_role(user_id, role_id).await
+	}
 
-    pub async fn get_users_in_role_async(
-        &self,
-        role_id: &str,
-    ) -> Result<Vec<TUserRole>, TStore::Error> {
-        TStore::get_users_in_role(&self.db, role_id).await
-    }
+	/// Retrieves all roles assigned to a user.
+	///
+	/// # Arguments
+	///
+	/// * `user_id` - The ID of the user.
+	///
+	/// # Returns
+	///
+	/// A list of user-role relationships belonging to the specified user.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the underlying repository fails to retrieve the user's roles.
+	pub async fn get_roles_for_user(
+		&self,
+		user_id: &TId,
+	) -> Result<Vec<UserRole<TId>>, <TStore as Repository<UserRole<TId>>>::Error> {
+		self.store.get_roles_for_user(user_id).await
+	}
+
+	/// Retrieves all users assigned to a role.
+	///
+	/// # Arguments
+	///
+	/// * `role_id` - The ID of the role.
+	///
+	/// # Returns
+	///
+	/// A list of user-role relationships associated with the specified role.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the underlying repository fails to retrieve the users in the role.
+	pub async fn get_users_in_role(
+		&self,
+		role_id: &TId,
+	) -> Result<Vec<UserRole<TId>>, <TStore as Repository<UserRole<TId>>>::Error> {
+		self.store.get_users_in_role(role_id).await
+	}
 }

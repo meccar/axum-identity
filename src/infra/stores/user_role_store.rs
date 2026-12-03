@@ -1,68 +1,77 @@
-use sqlx::SqlitePool;
+use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
-use crate::core::entities::AspNetUserRole;
-use crate::core::traits::user_role_store::UserRoleStore;
-use crate::infra::stores::base_store::BaseStore;
+use crate::core::abstractions::repository::Entity;
+use crate::core::abstractions::rows_affected::RowsAffected;
+use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::user_role_store::UserRoleStore;
+use crate::core::entities::UserRole;
+use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::infra::stores::BaseStore;
+use crate::infra::stores::db_id::DbId;
 
-#[derive(Clone, Debug)]
-pub struct SqliteUserRoleStore {
-    base: BaseStore<AspNetUserRole>,
+impl<DB, TId> SqlEntity<DB> for UserRole<TId>
+where
+	DB: Database,
+	TId: DbId<DB>,
+{
+	const TABLE: &'static str = "user_roles";
+	const COLUMNS: &'static [&'static str] = &["user_id", "role_id"];
+
+	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
+		b.bind("user_id", self.user_id.clone())
+			.bind("role_id", self.role_id.clone());
+	}
 }
 
-impl SqliteUserRoleStore {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            base: BaseStore::new(pool),
-        }
-    }
+pub type SqlUserRoleStore<DB, TId> = BaseStore<DB, UserRole<TId>>;
 
-    pub fn pool(&self) -> &SqlitePool {
-        self.base.pool()
-    }
-}
+impl<DB, TId> UserRoleStore<TId> for BaseStore<DB, UserRole<TId>>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	UserRole<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
+	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
+	<DB as Database>::QueryResult: RowsAffected,
+{
+	async fn add_to_role(&self, user_role: &UserRole<TId>) -> Result<(), Self::Error> {
+		<Self as crate::core::abstractions::repository::Repository<UserRole<TId>>>::create(
+			self, user_role,
+		)
+		.await
+	}
 
-impl UserRoleStore<SqlitePool, AspNetUserRole> for SqliteUserRoleStore {
-    type Error = sqlx::Error;
+	async fn remove_from_role(&self, user_id: &TId, role_id: &TId) -> Result<bool, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new("DELETE FROM user_roles WHERE user_id = ");
+		q.push_bind(user_id.clone())
+			.push(" AND role_id = ")
+			.push_bind(role_id.clone());
+		let result = q.build().execute(self.pool()).await?;
+		Ok(result.rows_affected() > 0)
+	}
 
-    async fn add_to_role(db: &SqlitePool, user_role: &AspNetUserRole) -> Result<(), Self::Error> {
-        sqlx::query("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)")
-            .bind(&user_role.user_id)
-            .bind(&user_role.role_id)
-            .execute(db)
-            .await?;
+	async fn get_roles_for_user(&self, user_id: &TId) -> Result<Vec<UserRole<TId>>, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new(format!(
+			"SELECT {} FROM {} WHERE user_id = ",
+			UserRole::<TId>::COLUMNS.join(", "),
+			UserRole::<TId>::TABLE
+		));
+		q.push_bind(user_id.clone())
+			.build_query_as::<UserRole<TId>>()
+			.fetch_all(self.pool())
+			.await
+	}
 
-        Ok(())
-    }
-
-    async fn remove_from_role(
-        db: &SqlitePool,
-        user_id: &str,
-        role_id: &str,
-    ) -> Result<bool, Self::Error> {
-        let result = sqlx::query("DELETE FROM user_roles WHERE user_id = ? AND role_id = ?")
-            .bind(user_id)
-            .bind(role_id)
-            .execute(db)
-            .await?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn get_roles_for_user(db: &SqlitePool, user_id: &str) -> Result<Vec<AspNetUserRole>, Self::Error> {
-        sqlx::query_as::<_, AspNetUserRole>(
-            "SELECT user_id, role_id FROM user_roles WHERE user_id = ?",
-        )
-        .bind(user_id)
-        .fetch_all(db)
-        .await
-    }
-
-    async fn get_users_in_role(db: &SqlitePool, role_id: &str) -> Result<Vec<AspNetUserRole>, Self::Error> {
-        sqlx::query_as::<_, AspNetUserRole>(
-            "SELECT user_id, role_id FROM user_roles WHERE role_id = ?",
-        )
-        .bind(role_id)
-        .fetch_all(db)
-        .await
-    }
+	async fn get_users_in_role(&self, role_id: &TId) -> Result<Vec<UserRole<TId>>, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new(format!(
+			"SELECT {} FROM {} WHERE role_id = ",
+			UserRole::<TId>::COLUMNS.join(", "),
+			UserRole::<TId>::TABLE
+		));
+		q.push_bind(role_id.clone())
+			.build_query_as::<UserRole<TId>>()
+			.fetch_all(self.pool())
+			.await
+	}
 }

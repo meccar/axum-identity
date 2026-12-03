@@ -1,79 +1,97 @@
-use sqlx::SqlitePool;
+use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
-use crate::core::entities::AspNetUserLogin;
-use crate::core::traits::user_login_store::UserLoginStore;
-use crate::infra::stores::base_store::BaseStore;
+use crate::core::abstractions::repository::Entity;
+use crate::core::abstractions::rows_affected::RowsAffected;
+use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::user_login_store::UserLoginStore;
+use crate::core::entities::UserLogin;
+use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::infra::stores::BaseStore;
+use crate::infra::stores::db_id::DbId;
 
-#[derive(Clone, Debug)]
-pub struct SqliteUserLoginStore {
-    base: BaseStore<AspNetUserLogin>,
+impl<DB, TId> SqlEntity<DB> for UserLogin<TId>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
+	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
+{
+	const TABLE: &'static str = "user_logins";
+	const COLUMNS: &'static [&'static str] = &[
+		"login_provider",
+		"provider_key",
+		"provider_display_name",
+		"user_id",
+	];
+
+	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
+		b.bind("login_provider", self.login_provider.clone())
+			.bind("provider_key", self.provider_key.clone())
+			.bind("provider_display_name", self.provider_display_name.clone())
+			.bind("user_id", self.user_id.clone());
+	}
 }
 
-impl SqliteUserLoginStore {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            base: BaseStore::new(pool),
-        }
-    }
+pub type SqlUserLoginStore<DB, TId> = BaseStore<DB, UserLogin<TId>>;
 
-    pub fn pool(&self) -> &SqlitePool {
-        self.base.pool()
-    }
-}
+impl<DB, TId> UserLoginStore<TId> for BaseStore<DB, UserLogin<TId>>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	UserLogin<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
+	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
+	<DB as Database>::QueryResult: RowsAffected,
+{
+	async fn add_login(&self, login: &UserLogin<TId>) -> Result<(), Self::Error> {
+		<Self as crate::core::abstractions::repository::Repository<UserLogin<TId>>>::create(
+			self, login,
+		)
+		.await
+	}
 
-impl UserLoginStore<SqlitePool, AspNetUserLogin> for SqliteUserLoginStore {
-    type Error = sqlx::Error;
+	async fn remove_login(
+		&self,
+		login_provider: &str,
+		provider_key: &str,
+	) -> Result<bool, Self::Error> {
+		let mut q =
+			sqlx::QueryBuilder::<DB>::new("DELETE FROM user_logins WHERE login_provider = ");
+		q.push_bind(login_provider)
+			.push(" AND provider_key = ")
+			.push_bind(provider_key);
+		let result = q.build().execute(self.pool()).await?;
+		Ok(result.rows_affected() > 0)
+	}
 
-    async fn add_login(db: &SqlitePool, login: &AspNetUserLogin) -> Result<(), Self::Error> {
-        sqlx::query(
-            "INSERT INTO user_logins (login_provider, provider_key, provider_display_name, user_id) VALUES (?, ?, ?, ?)",
-        )
-        .bind(&login.login_provider)
-        .bind(&login.provider_key)
-        .bind(login.provider_display_name.as_deref())
-        .bind(&login.user_id)
-        .execute(db)
-        .await?;
+	async fn get_logins(&self, user_id: &TId) -> Result<Vec<UserLogin<TId>>, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new(format!(
+			"SELECT {} FROM {} WHERE user_id = ",
+			UserLogin::<TId>::COLUMNS.join(", "),
+			UserLogin::<TId>::TABLE
+		));
+		q.push_bind(user_id.clone())
+			.build_query_as::<UserLogin<TId>>()
+			.fetch_all(self.pool())
+			.await
+	}
 
-        Ok(())
-    }
-
-    async fn remove_login(
-        db: &SqlitePool,
-        login_provider: &str,
-        provider_key: &str,
-    ) -> Result<bool, Self::Error> {
-        let result = sqlx::query(
-            "DELETE FROM user_logins WHERE login_provider = ? AND provider_key = ?",
-        )
-        .bind(login_provider)
-        .bind(provider_key)
-        .execute(db)
-        .await?;
-
-        Ok(result.rows_affected() > 0)
-    }
-
-    async fn get_logins(db: &SqlitePool, user_id: &str) -> Result<Vec<AspNetUserLogin>, Self::Error> {
-        sqlx::query_as::<_, AspNetUserLogin>(
-            "SELECT login_provider, provider_key, provider_display_name, user_id FROM user_logins WHERE user_id = ?",
-        )
-        .bind(user_id)
-        .fetch_all(db)
-        .await
-    }
-
-    async fn find_by_login(
-        db: &SqlitePool,
-        login_provider: &str,
-        provider_key: &str,
-    ) -> Result<Option<AspNetUserLogin>, Self::Error> {
-        sqlx::query_as::<_, AspNetUserLogin>(
-            "SELECT login_provider, provider_key, provider_display_name, user_id FROM user_logins WHERE login_provider = ? AND provider_key = ?",
-        )
-        .bind(login_provider)
-        .bind(provider_key)
-        .fetch_optional(db)
-        .await
-    }
+	async fn find_by_login(
+		&self,
+		login_provider: &str,
+		provider_key: &str,
+	) -> Result<Option<UserLogin<TId>>, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new(format!(
+			"SELECT {} FROM {} WHERE login_provider = ",
+			UserLogin::<TId>::COLUMNS.join(", "),
+			UserLogin::<TId>::TABLE
+		));
+		q.push_bind(login_provider)
+			.push(" AND provider_key = ")
+			.push_bind(provider_key)
+			.build_query_as::<UserLogin<TId>>()
+			.fetch_optional(self.pool())
+			.await
+	}
 }

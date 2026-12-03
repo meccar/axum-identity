@@ -1,39 +1,54 @@
-use std::marker::PhantomData;
-
-use crate::core::traits::user_claim_store::UserClaimStore;
+use crate::core::abstractions::identity_id::IdentityId;
+use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::user_claim_store::UserClaimStore;
+use crate::core::entities::UserClaim;
 
 #[derive(Debug, Clone)]
-pub struct UserClaimManager<TDb, TUserClaim, TStore> {
-    db: TDb,
-    store: TStore,
-    _marker: PhantomData<TUserClaim>,
+pub struct UserClaimManager<TId: IdentityId, TStore> {
+	store: TStore,
+	_marker: std::marker::PhantomData<TId>,
 }
 
-impl<TDb, TUserClaim, TStore> UserClaimManager<TDb, TUserClaim, TStore>
+impl<TId: IdentityId, TStore> UserClaimManager<TId, TStore>
 where
-    TStore: UserClaimStore<TDb, TUserClaim>,
+	TStore: UserClaimStore<TId>,
 {
-    pub fn new(db: TDb, store: TStore) -> Self {
-        Self {
-            db,
-            store,
-            _marker: PhantomData,
-        }
-    }
+	pub fn new(store: TStore) -> Self {
+		Self {
+			store,
+			_marker: std::marker::PhantomData,
+		}
+	}
 
-    pub async fn add_claim_async(&self, claim: &TUserClaim) -> Result<(), TStore::Error> {
-        TStore::add_claim(&self.db, claim).await
-    }
+	pub fn store(&self) -> &TStore {
+		&self.store
+	}
 
-    pub async fn get_claims_async(&self, user_id: &str) -> Result<Vec<TUserClaim>, TStore::Error> {
-        TStore::get_claims(&self.db, user_id).await
-    }
+	pub async fn add_claim(
+		&self,
+		claim: &UserClaim<TId>,
+	) -> Result<(), <TStore as Repository<UserClaim<TId>>>::Error> {
+		self.store.add_claim(claim).await
+	}
 
-    pub async fn remove_claim_async(&self, claim_id: i64) -> Result<bool, TStore::Error> {
-        TStore::remove_claim(&self.db, claim_id).await
-    }
+	pub async fn get_claims(
+		&self,
+		user_id: &TId,
+	) -> Result<Vec<UserClaim<TId>>, <TStore as Repository<UserClaim<TId>>>::Error> {
+		self.store.get_claims(user_id).await
+	}
 
-    pub async fn remove_claims_async(&self, user_id: &str) -> Result<usize, TStore::Error> {
-        TStore::remove_claims(&self.db, user_id).await
-    }
+	pub async fn remove_claim(
+		&self,
+		claim_id: &TId,
+	) -> Result<bool, <TStore as Repository<UserClaim<TId>>>::Error> {
+		self.store.remove_claim(claim_id).await
+	}
+
+	pub async fn remove_claims(
+		&self,
+		user_id: &TId,
+	) -> Result<usize, <TStore as Repository<UserClaim<TId>>>::Error> {
+		self.store.remove_claims(user_id).await
+	}
 }

@@ -1,46 +1,61 @@
-use std::marker::PhantomData;
-
-use crate::core::traits::user_account_store::UserAccountStore;
+use crate::core::abstractions::identity_id::IdentityId;
+use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::user_account_store::UserAccountStore;
+use crate::core::entities::UserAccount;
 
 #[derive(Debug, Clone)]
-pub struct UserAccountManager<TDb, TUserAccount, TStore> {
-    db: TDb,
-    store: TStore,
-    _marker: PhantomData<TUserAccount>,
+pub struct UserAccountManager<TId: IdentityId, TStore> {
+	store: TStore,
+	_marker: std::marker::PhantomData<TId>,
 }
 
-impl<TDb, TUserAccount, TStore> UserAccountManager<TDb, TUserAccount, TStore>
+impl<TId: IdentityId, TStore> UserAccountManager<TId, TStore>
 where
-    TStore: UserAccountStore<TDb, TUserAccount>,
+	TStore: UserAccountStore<TId>,
 {
-    pub fn new(db: TDb, store: TStore) -> Self {
-        Self {
-            db,
-            store,
-            _marker: PhantomData,
-        }
-    }
+	pub fn new(store: TStore) -> Self {
+		Self {
+			store,
+			_marker: std::marker::PhantomData,
+		}
+	}
 
-    pub async fn find_by_id_async(&self, user_id: &str) -> Result<Option<TUserAccount>, TStore::Error> {
-        TStore::find_by_id(&self.db, user_id).await
-    }
+	pub fn store(&self) -> &TStore {
+		&self.store
+	}
 
-    pub async fn find_by_email_async(
-        &self,
-        email: &str,
-    ) -> Result<Option<TUserAccount>, TStore::Error> {
-        TStore::find_by_email(&self.db, email).await
-    }
+	pub async fn find_by_id(
+		&self,
+		user_id: &TId,
+	) -> Result<Option<UserAccount<TId>>, <TStore as Repository<UserAccount<TId>>>::Error> {
+		self.store.find_by_id(user_id).await
+	}
 
-    pub async fn create_async(&self, user: &TUserAccount) -> Result<(), TStore::Error> {
-        TStore::create(&self.db, user).await
-    }
+	pub async fn find_by_email(
+		&self,
+		email: &str,
+	) -> Result<Option<UserAccount<TId>>, <TStore as Repository<UserAccount<TId>>>::Error> {
+		self.store.find_by_email(email).await
+	}
 
-    pub async fn update_async(&self, user: &TUserAccount) -> Result<(), TStore::Error> {
-        TStore::update(&self.db, user).await
-    }
+	pub async fn create(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<(), <TStore as Repository<UserAccount<TId>>>::Error> {
+		self.store.create(user).await
+	}
 
-    pub async fn delete_async(&self, user_id: &str) -> Result<bool, TStore::Error> {
-        TStore::delete(&self.db, user_id).await
-    }
+	pub async fn update(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<(), <TStore as Repository<UserAccount<TId>>>::Error> {
+		self.store.update(user).await
+	}
+
+	pub async fn delete(
+		&self,
+		user_id: &TId,
+	) -> Result<bool, <TStore as Repository<UserAccount<TId>>>::Error> {
+		self.store.delete(user_id).await
+	}
 }

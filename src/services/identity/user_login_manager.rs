@@ -1,47 +1,56 @@
-use std::marker::PhantomData;
-
-use crate::core::traits::user_login_store::UserLoginStore;
+use crate::core::abstractions::identity_id::IdentityId;
+use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::user_login_store::UserLoginStore;
+use crate::core::entities::UserLogin;
 
 #[derive(Debug, Clone)]
-pub struct UserLoginManager<TDb, TUserLogin, TStore> {
-    db: TDb,
-    store: TStore,
-    _marker: PhantomData<TUserLogin>,
+pub struct UserLoginManager<TId: IdentityId, TStore> {
+	store: TStore,
+	_marker: std::marker::PhantomData<TId>,
 }
 
-impl<TDb, TUserLogin, TStore> UserLoginManager<TDb, TUserLogin, TStore>
+impl<TId: IdentityId, TStore> UserLoginManager<TId, TStore>
 where
-    TStore: UserLoginStore<TDb, TUserLogin>,
+	TStore: UserLoginStore<TId>,
 {
-    pub fn new(db: TDb, store: TStore) -> Self {
-        Self {
-            db,
-            store,
-            _marker: PhantomData,
-        }
-    }
+	pub fn new(store: TStore) -> Self {
+		Self {
+			store,
+			_marker: std::marker::PhantomData,
+		}
+	}
 
-    pub async fn add_login_async(&self, login: &TUserLogin) -> Result<(), TStore::Error> {
-        TStore::add_login(&self.db, login).await
-    }
+	pub fn store(&self) -> &TStore {
+		&self.store
+	}
 
-    pub async fn remove_login_async(
-        &self,
-        login_provider: &str,
-        provider_key: &str,
-    ) -> Result<bool, TStore::Error> {
-        TStore::remove_login(&self.db, login_provider, provider_key).await
-    }
+	pub async fn add_login(
+		&self,
+		login: &UserLogin<TId>,
+	) -> Result<(), <TStore as Repository<UserLogin<TId>>>::Error> {
+		self.store.add_login(login).await
+	}
 
-    pub async fn get_logins_async(&self, user_id: &str) -> Result<Vec<TUserLogin>, TStore::Error> {
-        TStore::get_logins(&self.db, user_id).await
-    }
+	pub async fn remove_login(
+		&self,
+		login_provider: &str,
+		provider_key: &str,
+	) -> Result<bool, <TStore as Repository<UserLogin<TId>>>::Error> {
+		self.store.remove_login(login_provider, provider_key).await
+	}
 
-    pub async fn find_by_login_async(
-        &self,
-        login_provider: &str,
-        provider_key: &str,
-    ) -> Result<Option<TUserLogin>, TStore::Error> {
-        TStore::find_by_login(&self.db, login_provider, provider_key).await
-    }
+	pub async fn get_logins(
+		&self,
+		user_id: &TId,
+	) -> Result<Vec<UserLogin<TId>>, <TStore as Repository<UserLogin<TId>>>::Error> {
+		self.store.get_logins(user_id).await
+	}
+
+	pub async fn find_by_login(
+		&self,
+		login_provider: &str,
+		provider_key: &str,
+	) -> Result<Option<UserLogin<TId>>, <TStore as Repository<UserLogin<TId>>>::Error> {
+		self.store.find_by_login(login_provider, provider_key).await
+	}
 }

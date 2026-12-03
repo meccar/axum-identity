@@ -1,81 +1,50 @@
-use sqlx::SqlitePool;
+use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
-use crate::core::entities::AspNetRole;
-use crate::core::traits::role_store::RoleStore;
-use crate::infra::stores::base_store::BaseStore;
+use crate::core::abstractions::repository::Entity;
+use crate::core::abstractions::role_store::RoleStore;
+use crate::core::abstractions::rows_affected::RowsAffected;
+use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::entities::Role;
+use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::infra::stores::BaseStore;
+use crate::infra::stores::db_id::DbId;
 
-#[derive(Clone, Debug)]
-pub struct SqliteRoleStore {
-    base: BaseStore<AspNetRole>,
+impl<DB, TId> SqlEntity<DB> for Role<TId>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
+	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
+	for<'q> bool: Encode<'q, DB> + Type<DB>,
+	for<'q> i32: Encode<'q, DB> + Type<DB>,
+{
+	const TABLE: &'static str = "roles";
+	const COLUMNS: &'static [&'static str] =
+		&["id", "name", "normalized_name", "concurrency_stamp"];
+
+	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
+		b.bind("id", self.id.clone())
+			.bind("name", self.name.clone())
+			.bind("normalized_name", self.normalized_name.clone())
+			.bind("concurrency_stamp", self.concurrency_stamp.clone());
+	}
 }
 
-impl SqliteRoleStore {
-    pub fn new(pool: SqlitePool) -> Self {
-        Self {
-            base: BaseStore::new(pool),
-        }
-    }
+pub type SqlRoleStore<DB, TId> = BaseStore<DB, Role<TId>>;
 
-    pub fn pool(&self) -> &SqlitePool {
-        self.base.pool()
-    }
+impl<DB, TId> RoleStore<TId> for BaseStore<DB, Role<TId>>
+where
+	DB: Database,
+	TId: DbId<DB>,
+	Role<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
+	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
+	<DB as Database>::QueryResult: RowsAffected,
+{
+	async fn find_by_name(&self, name: &str) -> Result<Option<Role<TId>>, Self::Error> {
+		self.find_one_by("name", name).await
+	}
 }
 
-impl RoleStore<SqlitePool, AspNetRole> for SqliteRoleStore {
-    type Error = sqlx::Error;
-
-    async fn find_by_id(db: &SqlitePool, role_id: &str) -> Result<Option<AspNetRole>, Self::Error> {
-        sqlx::query_as::<_, AspNetRole>(
-            "SELECT id, name, normalized_name, concurrency_stamp FROM roles WHERE id = ?",
-        )
-        .bind(role_id)
-        .fetch_optional(db)
-        .await
-    }
-
-    async fn find_by_name(db: &SqlitePool, name: &str) -> Result<Option<AspNetRole>, Self::Error> {
-        sqlx::query_as::<_, AspNetRole>(
-            "SELECT id, name, normalized_name, concurrency_stamp FROM roles WHERE name = ?",
-        )
-        .bind(name)
-        .fetch_optional(db)
-        .await
-    }
-
-    async fn create(db: &SqlitePool, role: &AspNetRole) -> Result<(), Self::Error> {
-        sqlx::query(
-            "INSERT INTO roles (id, name, normalized_name, concurrency_stamp) VALUES (?, ?, ?, ?)",
-        )
-        .bind(&role.id)
-        .bind(role.name.as_deref().unwrap_or_default())
-        .bind(role.normalized_name.as_deref())
-        .bind(role.concurrency_stamp.as_deref())
-        .execute(db)
-        .await?;
-
-        Ok(())
-    }
-
-    async fn update(db: &SqlitePool, role: &AspNetRole) -> Result<(), Self::Error> {
-        sqlx::query(
-            "UPDATE roles SET name = ?, normalized_name = ?, concurrency_stamp = ? WHERE id = ?",
-        )
-        .bind(role.name.as_deref().unwrap_or_default())
-        .bind(role.normalized_name.as_deref())
-        .bind(role.concurrency_stamp.as_deref())
-        .bind(&role.id)
-        .execute(db)
-        .await?;
-
-        Ok(())
-    }
-
-    async fn delete(db: &SqlitePool, role_id: &str) -> Result<bool, Self::Error> {
-        let result = sqlx::query("DELETE FROM roles WHERE id = ?")
-            .bind(role_id)
-            .execute(db)
-            .await?;
-
-        Ok(result.rows_affected() > 0)
-    }
-}
+pub type SqliteRoleStore = BaseStore<sqlx::Sqlite, Role<String>>;

@@ -1,1 +1,1 @@
-pub use crate::services::identity::IdentityState;
+pub use crate::services::identity::IdentityManager;

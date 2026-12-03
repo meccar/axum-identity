@@ -1,43 +1,61 @@
-use std::marker::PhantomData;
-
-use crate::core::traits::role_store::RoleStore;
+use crate::core::abstractions::identity_id::IdentityId;
+use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::role_store::RoleStore;
+use crate::core::entities::Role;
 
 #[derive(Debug, Clone)]
-pub struct RoleManager<TDb, TRole, TStore> {
-    db: TDb,
-    store: TStore,
-    _marker: PhantomData<TRole>,
+pub struct RoleManager<TId: IdentityId, TStore> {
+	store: TStore,
+	_marker: std::marker::PhantomData<TId>,
 }
 
-impl<TDb, TRole, TStore> RoleManager<TDb, TRole, TStore>
+impl<TId: IdentityId, TStore> RoleManager<TId, TStore>
 where
-    TStore: RoleStore<TDb, TRole>,
+	TStore: RoleStore<TId>,
 {
-    pub fn new(db: TDb, store: TStore) -> Self {
-        Self {
-            db,
-            store,
-            _marker: PhantomData,
-        }
-    }
+	pub fn new(store: TStore) -> Self {
+		Self {
+			store,
+			_marker: std::marker::PhantomData,
+		}
+	}
 
-    pub async fn find_by_id_async(&self, role_id: &str) -> Result<Option<TRole>, TStore::Error> {
-        TStore::find_by_id(&self.db, role_id).await
-    }
+	pub fn store(&self) -> &TStore {
+		&self.store
+	}
 
-    pub async fn create_async(&self, role: &TRole) -> Result<(), TStore::Error> {
-        TStore::create(&self.db, role).await
-    }
+	pub async fn find_by_id(
+		&self,
+		role_id: &TId,
+	) -> Result<Option<Role<TId>>, <TStore as Repository<Role<TId>>>::Error> {
+		self.store.find_by_id(role_id).await
+	}
 
-    pub async fn find_by_name_async(&self, name: &str) -> Result<Option<TRole>, TStore::Error> {
-        TStore::find_by_name(&self.db, name).await
-    }
+	pub async fn create(
+		&self,
+		role: &Role<TId>,
+	) -> Result<(), <TStore as Repository<Role<TId>>>::Error> {
+		self.store.create(role).await
+	}
 
-    pub async fn update_async(&self, role: &TRole) -> Result<(), TStore::Error> {
-        TStore::update(&self.db, role).await
-    }
+	pub async fn find_by_name(
+		&self,
+		name: &str,
+	) -> Result<Option<Role<TId>>, <TStore as Repository<Role<TId>>>::Error> {
+		self.store.find_by_name(name).await
+	}
 
-    pub async fn delete_async(&self, role_id: &str) -> Result<bool, TStore::Error> {
-        TStore::delete(&self.db, role_id).await
-    }
+	pub async fn update(
+		&self,
+		role: &Role<TId>,
+	) -> Result<(), <TStore as Repository<Role<TId>>>::Error> {
+		self.store.update(role).await
+	}
+
+	pub async fn delete(
+		&self,
+		role_id: &TId,
+	) -> Result<bool, <TStore as Repository<Role<TId>>>::Error> {
+		self.store.delete(role_id).await
+	}
 }
