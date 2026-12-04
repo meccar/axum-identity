@@ -1,6 +1,7 @@
 use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
 use crate::UserAccount;
+use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::sql_entity::SqlEntity;
@@ -11,7 +12,7 @@ use crate::infra::stores::db_id::DbId;
 
 impl<DB, TId> SqlEntity<DB> for UserAccount<TId>
 where
-	DB: Database,
+	DB: Dialect,
 	TId: DbId<DB>,
 	for<'q> String: Encode<'q, DB> + Type<DB>,
 	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
@@ -60,13 +61,15 @@ pub type SqlUserAccountStore<DB, TId> = BaseStore<DB, UserAccount<TId>>;
 
 impl<DB, TId> UserAccountStore<TId> for BaseStore<DB, UserAccount<TId>>
 where
-	DB: Database,
+	DB: Dialect,
 	TId: DbId<DB>,
 	UserAccount<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
 	<DB as Database>::QueryResult: RowsAffected,
+	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn find_by_email(&self, email: &str) -> Result<Option<UserAccount<TId>>, Self::Error> {
 		self.find_one_by("email", email).await

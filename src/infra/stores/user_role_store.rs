@@ -1,5 +1,6 @@
 use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
+use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::sql_entity::SqlEntity;
@@ -11,7 +12,7 @@ use crate::infra::stores::db_id::DbId;
 
 impl<DB, TId> SqlEntity<DB> for UserRole<TId>
 where
-	DB: Database,
+	DB: Dialect,
 	TId: DbId<DB>,
 {
 	const TABLE: &'static str = "user_roles";
@@ -27,13 +28,15 @@ pub type SqlUserRoleStore<DB, TId> = BaseStore<DB, UserRole<TId>>;
 
 impl<DB, TId> UserRoleStore<TId> for BaseStore<DB, UserRole<TId>>
 where
-	DB: Database,
+	DB: Dialect,
 	TId: DbId<DB>,
 	UserRole<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
 	<DB as Database>::QueryResult: RowsAffected,
+	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn add_to_role(&self, user_role: &UserRole<TId>) -> Result<(), Self::Error> {
 		<Self as crate::core::abstractions::repository::Repository<UserRole<TId>>>::create(

@@ -5,6 +5,7 @@ use ulid::Ulid;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Entity;
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
 pub struct UserAccount<TId> {
 	pub id: TId,

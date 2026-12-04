@@ -1,5 +1,7 @@
 use std::error::Error;
 
+use crate::core::abstractions::internal::{Page, PageRequest};
+
 pub trait Entity {
 	type Id;
 	fn id(&self) -> &Self::Id;
@@ -24,4 +26,20 @@ pub trait Repository<E: Entity>: Send + Sync {
 		&self,
 		id: &E::Id,
 	) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;
+
+	/// bulk actions
+	fn bulk_create(&self, entities: &[E]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+	fn bulk_upsert(
+		&self,
+		entities: &[E],
+		conflict_columns: &[&str],
+	) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+	fn bulk_update(&self, entities: &[E]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+	fn bulk_delete(&self, ids: &[E::Id]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+
+	/// paginaition
+	fn find_page(
+		&self,
+		request: &PageRequest,
+	) -> impl Future<Output = Result<Page<E>, Self::Error>> + Send;
 }

@@ -1,6 +1,8 @@
 pub mod identity_id;
 pub mod identity_key;
 pub mod identity_manager;
+pub mod internal;
+pub mod public;
 pub mod repository;
 pub mod role_manager;
 pub mod role_store;

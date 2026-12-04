@@ -36,7 +36,7 @@ unused_imports = "warn"
 unused_must_use = "deny"
 unreachable_pub = "warn"
 missing_debug_implementations = "warn"
-missing_docs = "warn"
+missing_docs = "allow"
 unsafe_code = "forbid"
 
 [lints.clippy]

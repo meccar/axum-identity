@@ -22,6 +22,7 @@ pub struct IdentityConfig {
 }
 
 impl IdentityConfig {
+	#[must_use]
 	pub fn sqlite() -> Self {
 		Self {
 			database_provider: DatabaseProvider::Sqlite,
@@ -29,6 +30,7 @@ impl IdentityConfig {
 		}
 	}
 
+	#[must_use]
 	pub fn postgres() -> Self {
 		Self {
 			database_provider: DatabaseProvider::Postgres,
@@ -59,6 +61,7 @@ pub struct IdentityOptions {
 	pub sign_in: SignInOptions,
 }
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]

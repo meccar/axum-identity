@@ -1,5 +1,6 @@
 use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
+use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::sql_entity::SqlEntity;
@@ -11,7 +12,7 @@ use crate::infra::stores::db_id::DbId;
 
 impl<DB, TId> SqlEntity<DB> for UserClaim<TId>
 where
-	DB: Database,
+	DB: Dialect,
 	TId: DbId<DB>,
 	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
 {
@@ -30,13 +31,15 @@ pub type SqlUserClaimStore<DB, TId> = BaseStore<DB, UserClaim<TId>>;
 
 impl<DB, TId> UserClaimStore<TId> for BaseStore<DB, UserClaim<TId>>
 where
-	DB: Database,
+	DB: Dialect,
 	TId: DbId<DB>,
 	UserClaim<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
 	<DB as Database>::QueryResult: RowsAffected,
+	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn add_claim(&self, claim: &UserClaim<TId>) -> Result<(), Self::Error> {
 		<Self as crate::core::abstractions::repository::Repository<UserClaim<TId>>>::create(
@@ -71,6 +74,7 @@ where
 			.build()
 			.execute(self.pool())
 			.await?;
-		Ok(result.rows_affected() as usize)
+		usize::try_from(result.rows_affected())
+			.map_err(|error| sqlx::Error::Protocol(error.to_string()))
 	}
 }

@@ -1,24 +1,42 @@
-use sqlx::{Database, Encode, QueryBuilder, Type};
+use sqlx::{Encode, QueryBuilder, Type};
 
-pub struct ColumnBinder<'qb, DB: Database> {
+use crate::core::abstractions::public::Dialect;
+
+pub(crate) fn quote_list<DB: Dialect>(idents: &[&str]) -> String {
+	idents
+		.iter()
+		.map(|c| DB::quote(c))
+		.collect::<Vec<_>>()
+		.join(", ")
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Mode {
+	Insert,
+	Update { id_column: &'static str },
+}
+
+pub struct ColumnBinder<'qb, DB: Dialect> {
 	qb: &'qb mut QueryBuilder<DB>,
-	update_id_column: Option<&'static str>,
+	mode: Mode,
 	first: bool,
 }
 
-impl<'qb, 'args, DB: Database> ColumnBinder<'qb, DB> {
+impl<'qb, 'args, DB: Dialect> ColumnBinder<'qb, DB> {
+	#[must_use]
 	pub fn insert(qb: &'qb mut QueryBuilder<DB>) -> Self {
 		Self {
 			qb,
-			update_id_column: None,
+			mode: Mode::Insert,
 			first: true,
 		}
 	}
 
+	#[must_use]
 	pub fn update(qb: &'qb mut QueryBuilder<DB>, id_column: &'static str) -> Self {
 		Self {
 			qb,
-			update_id_column: Some(id_column),
+			mode: Mode::Update { id_column },
 			first: true,
 		}
 	}
@@ -27,25 +45,25 @@ impl<'qb, 'args, DB: Database> ColumnBinder<'qb, DB> {
 	where
 		T: 'args + Encode<'args, DB> + Type<DB>,
 	{
-		if self.update_id_column == Some(column) {
+		if matches!(self.mode, Mode::Update { id_column } if id_column == column) {
 			return self;
 		}
 		if !self.first {
 			self.qb.push(", ");
 		}
 		self.first = false;
-		if self.update_id_column.is_some() {
-			self.qb.push(column).push(" = ");
+		if matches!(self.mode, Mode::Update { .. }) {
+			self.qb.push(DB::quote(column)).push(" = ");
 		}
 		self.qb.push_bind(value);
 		self
 	}
 }
 
-impl<'qb, DB: Database> std::fmt::Debug for ColumnBinder<'qb, DB> {
+impl<DB: Dialect> std::fmt::Debug for ColumnBinder<'_, DB> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("ColumnBinder")
-			.field("update_id_column", &self.update_id_column)
+			.field("mode", &self.mode)
 			.field("first", &self.first)
 			.finish()
 	}

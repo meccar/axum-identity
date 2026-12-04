@@ -25,6 +25,10 @@ where
 		&self.store
 	}
 
+	/// Finds a role by identifier.
+	///
+	/// # Errors
+	/// Returns the repository error if lookup fails.
 	pub async fn find_by_id(
 		&self,
 		role_id: &TId,
@@ -32,6 +36,10 @@ where
 		self.store.find_by_id(role_id).await
 	}
 
+	/// Creates a new role.
+	///
+	/// # Errors
+	/// Returns the repository error if the creation fails.
 	pub async fn create(
 		&self,
 		role: &Role<TId>,
@@ -39,6 +47,10 @@ where
 		self.store.create(role).await
 	}
 
+	/// Finds a role by its name.
+	///
+	/// # Errors
+	/// Returns the repository error if the lookup fails.
 	pub async fn find_by_name(
 		&self,
 		name: &str,
@@ -46,6 +58,10 @@ where
 		self.store.find_by_name(name).await
 	}
 
+	/// Updates an existing role.
+	///
+	/// # Errors
+	/// Returns the repository error if the update fails.
 	pub async fn update(
 		&self,
 		role: &Role<TId>,
@@ -53,6 +69,10 @@ where
 		self.store.update(role).await
 	}
 
+	/// Deletes a role by identifier.
+	///
+	/// # Errors
+	/// Returns the repository error if the deletion fails.
 	pub async fn delete(
 		&self,
 		role_id: &TId,
