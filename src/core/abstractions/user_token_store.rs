@@ -25,6 +25,7 @@ pub trait UserTokenStore<TId: IdentityId>: Repository<UserToken<TId>> {
 	fn remove_tokens(
 		&self,
 		user_id: &TId,
-	) -> impl std::future::Future<Output = Result<usize, <Self as Repository<UserToken<TId>>>::Error>>
-	+ Send;
+	) -> impl std::future::Future<
+		Output = Result<usize, <Self as Repository<UserToken<TId>>>::Error>,
+	> + Send;
 }

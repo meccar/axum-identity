@@ -21,6 +21,7 @@ pub trait UserClaimStore<TId: IdentityId>: Repository<UserClaim<TId>> {
 	fn remove_claims(
 		&self,
 		user_id: &TId,
-	) -> impl std::future::Future<Output = Result<usize, <Self as Repository<UserClaim<TId>>>::Error>>
-	+ Send;
+	) -> impl std::future::Future<
+		Output = Result<usize, <Self as Repository<UserClaim<TId>>>::Error>,
+	> + Send;
 }
