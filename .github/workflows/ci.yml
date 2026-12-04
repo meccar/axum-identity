@@ -2,16 +2,12 @@ name: Rust CI
 
 on:
   push:
-    branches:
-      - master
-      - develop
-
+    branches: [master, develop]
   pull_request:
-    branches:
-      - master
-      - develop
-
+    branches: [master, develop]
   workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"
 
 permissions:
   contents: read
@@ -22,52 +18,35 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: 1.100.1
 
 jobs:
   quality:
     name: Code Quality
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
         with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           components: rustfmt, clippy
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: make format-check
-
-      - name: Run Clippy
-        run: make lint
-
-      - name: Check compilation
-        run: make check
-
-      - name: Run tests
-        run: make test
+      - run: make format-check
+      - run: make lint
+      - run: make check
+      - run: make test
 
   security:
     name: Dependency Security Audit
     runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-
-      - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
-
-      - name: Run dependency audit
-        run: cargo audit
+      - run: make audit
