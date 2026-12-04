@@ -1,21 +1,28 @@
 pub mod core;
 pub mod infra;
 pub mod services;
+#[cfg(feature = "web")]
 pub mod web;
 
-pub use crate::core::abstractions::PasswordHasher;
 pub use crate::core::abstractions::identity_manager::TIdentityManager;
 pub use crate::core::abstractions::role_manager::TRoleManager;
+pub use crate::core::abstractions::sign_in_manager::{SignInResult, TSignInManager};
 pub use crate::core::abstractions::user_account_manager::TUserAccountManager;
 pub use crate::core::abstractions::user_claim_manager::TUserClaimManager;
 pub use crate::core::abstractions::user_login_manager::TUserLoginManager;
 pub use crate::core::abstractions::user_role_manager::TUserRoleManager;
 pub use crate::core::abstractions::user_token_manager::TUserTokenManager;
-pub use crate::core::config::{DatabaseProvider, IdentityConfig, IdentityIdType};
+pub use crate::core::config::{
+	DatabaseProvider, IdentityConfig, IdentityIdType, IdentityOptions, LockoutOptions,
+	PasswordOptions, SignInOptions, UserOptions,
+};
 pub use crate::core::entities::{Role, UserAccount, UserClaim, UserLogin, UserRole, UserToken};
 pub use crate::core::errors::IdentityError;
+pub use crate::infra::identity_builder::IdentityBuilder;
+
+#[cfg(feature = "bcrypt")]
 pub use crate::infra::security::BcryptPasswordHasher;
 pub use crate::services::identity::{
-	IdentityManager, RoleManager, UserAccountManager, UserClaimManager, UserLoginManager,
-	UserRoleManager, UserTokenManager,
+	IdentityManager, RoleManager, SignInManager, UserAccountManager, UserClaimManager,
+	UserLoginManager, UserRoleManager, UserTokenManager,
 };

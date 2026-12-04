@@ -38,4 +38,14 @@ impl<DB: Database, K: IdentityKey> IdentityBuilder<DB, K> {
 		self.options = options;
 		self
 	}
+
+	#[must_use]
+	pub fn pool(&self) -> &Pool<DB> {
+		&self.pool
+	}
+
+	#[must_use]
+	pub fn options(&self) -> &IdentityOptions {
+		&self.options
+	}
 }

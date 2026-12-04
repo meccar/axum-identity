@@ -9,4 +9,11 @@ pub trait UserAccountStore<TId: IdentityId>: Repository<UserAccount<TId>> {
 	) -> impl std::future::Future<
 		Output = Result<Option<UserAccount<TId>>, <Self as Repository<UserAccount<TId>>>::Error>,
 	> + Send;
+
+	fn find_by_name(
+		&self,
+		name: &str,
+	) -> impl std::future::Future<
+		Output = Result<Option<UserAccount<TId>>, <Self as Repository<UserAccount<TId>>>::Error>,
+	> + Send;
 }

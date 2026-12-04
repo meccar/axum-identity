@@ -2,7 +2,7 @@
 name = "axum-identity"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.100.1"
+rust-version = "1.94"
 description = "Identity-style membership and authentication for Axum"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/meccar/axum-identity"
@@ -23,13 +23,14 @@ axum = { version = "0.8.9", optional = true }
 bcrypt = { version = "0.19.3", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "uuid", "macros", "migrate"] }
-tokio = { version = "1.54.1", features = ["full"] }
+tokio = { version = "1.54.1", features = ["rt", "sync"] }
 thiserror = "2.0.18"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 ulid = { version = "3.0.0", features = ["serde"] }
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["full"] }
+sqlx = { version = "0.9.1", features = ["tls-rustls"] }
 
 [lints.rust]
 unused_imports = "warn"
@@ -44,3 +45,6 @@ all = { level = "deny", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
 wildcard_imports = "deny"
 enum_glob_use = "deny"
+
+[package.metadata.docs.rs]
+all-features = true
