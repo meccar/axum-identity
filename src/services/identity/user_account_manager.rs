@@ -1,5 +1,6 @@
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::user_account_manager::TUserAccountManager;
 use crate::core::abstractions::user_account_store::UserAccountStore;
 use crate::core::entities::UserAccount;
 
@@ -23,39 +24,32 @@ where
 	pub fn store(&self) -> &TStore {
 		&self.store
 	}
+}
 
-	pub async fn find_by_id(
-		&self,
-		user_id: &TId,
-	) -> Result<Option<UserAccount<TId>>, <TStore as Repository<UserAccount<TId>>>::Error> {
+impl<TId, TStore> TUserAccountManager<TId> for UserAccountManager<TId, TStore>
+where
+	TId: IdentityId,
+	TStore: UserAccountStore<TId>,
+{
+	type Error = <TStore as Repository<UserAccount<TId>>>::Error;
+
+	async fn find_by_id(&self, user_id: &TId) -> Result<Option<UserAccount<TId>>, Self::Error> {
 		self.store.find_by_id(user_id).await
 	}
 
-	pub async fn find_by_email(
-		&self,
-		email: &str,
-	) -> Result<Option<UserAccount<TId>>, <TStore as Repository<UserAccount<TId>>>::Error> {
+	async fn find_by_email(&self, email: &str) -> Result<Option<UserAccount<TId>>, Self::Error> {
 		self.store.find_by_email(email).await
 	}
 
-	pub async fn create(
-		&self,
-		user: &UserAccount<TId>,
-	) -> Result<(), <TStore as Repository<UserAccount<TId>>>::Error> {
+	async fn create(&self, user: &UserAccount<TId>) -> Result<(), Self::Error> {
 		self.store.create(user).await
 	}
 
-	pub async fn update(
-		&self,
-		user: &UserAccount<TId>,
-	) -> Result<(), <TStore as Repository<UserAccount<TId>>>::Error> {
+	async fn update(&self, user: &UserAccount<TId>) -> Result<(), Self::Error> {
 		self.store.update(user).await
 	}
 
-	pub async fn delete(
-		&self,
-		user_id: &TId,
-	) -> Result<bool, <TStore as Repository<UserAccount<TId>>>::Error> {
+	async fn delete(&self, user_id: &TId) -> Result<bool, Self::Error> {
 		self.store.delete(user_id).await
 	}
 }

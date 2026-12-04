@@ -1,5 +1,6 @@
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::user_claim_manager::TUserClaimManager;
 use crate::core::abstractions::user_claim_store::UserClaimStore;
 use crate::core::entities::UserClaim;
 
@@ -23,32 +24,28 @@ where
 	pub fn store(&self) -> &TStore {
 		&self.store
 	}
+}
 
-	pub async fn add_claim(
-		&self,
-		claim: &UserClaim<TId>,
-	) -> Result<(), <TStore as Repository<UserClaim<TId>>>::Error> {
+impl<TId, TStore> TUserClaimManager<TId> for UserClaimManager<TId, TStore>
+where
+	TId: IdentityId,
+	TStore: UserClaimStore<TId>,
+{
+	type Error = <TStore as Repository<UserClaim<TId>>>::Error;
+
+	async fn add_claim(&self, claim: &UserClaim<TId>) -> Result<(), Self::Error> {
 		self.store.add_claim(claim).await
 	}
 
-	pub async fn get_claims(
-		&self,
-		user_id: &TId,
-	) -> Result<Vec<UserClaim<TId>>, <TStore as Repository<UserClaim<TId>>>::Error> {
+	async fn get_claims(&self, user_id: &TId) -> Result<Vec<UserClaim<TId>>, Self::Error> {
 		self.store.get_claims(user_id).await
 	}
 
-	pub async fn remove_claim(
-		&self,
-		claim_id: &TId,
-	) -> Result<bool, <TStore as Repository<UserClaim<TId>>>::Error> {
+	async fn remove_claim(&self, claim_id: &TId) -> Result<bool, Self::Error> {
 		self.store.remove_claim(claim_id).await
 	}
 
-	pub async fn remove_claims(
-		&self,
-		user_id: &TId,
-	) -> Result<usize, <TStore as Repository<UserClaim<TId>>>::Error> {
+	async fn remove_claims(&self, user_id: &TId) -> Result<usize, Self::Error> {
 		self.store.remove_claims(user_id).await
 	}
 }

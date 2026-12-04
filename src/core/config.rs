@@ -48,3 +48,81 @@ impl IdentityConfig {
 		self
 	}
 }
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct IdentityOptions {
+	pub password: PasswordOptions,
+	pub lockout: LockoutOptions,
+	pub user: UserOptions,
+	pub sign_in: SignInOptions,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct PasswordOptions {
+	pub required_length: usize,
+	pub require_digit: bool,
+	pub require_lowercase: bool,
+	pub require_uppercase: bool,
+	pub require_non_alphanumeric: bool,
+}
+
+impl Default for PasswordOptions {
+	fn default() -> Self {
+		Self {
+			required_length: 8,
+			require_digit: true,
+			require_lowercase: true,
+			require_uppercase: true,
+			require_non_alphanumeric: true,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct LockoutOptions {
+	pub enabled: bool,
+	pub max_failed_attempts: u32,
+	pub default_lockout_secs: u64,
+}
+
+impl Default for LockoutOptions {
+	fn default() -> Self {
+		Self {
+			enabled: true,
+			max_failed_attempts: 5,
+			default_lockout_secs: 300,
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct UserOptions {
+	pub require_unique_email: bool,
+	pub allowed_user_name_characters: String,
+}
+
+impl Default for UserOptions {
+	fn default() -> Self {
+		Self {
+			require_unique_email: true,
+			allowed_user_name_characters:
+				"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._@+".to_owned(),
+		}
+	}
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct SignInOptions {
+	pub require_confirmed_email: bool,
+	pub require_confirmed_phone_number: bool,
+}

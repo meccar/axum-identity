@@ -2,22 +2,41 @@
 name = "axum-identity"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.85"
+description = "Identity-style membership and authentication for Axum"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/meccar/axum-identity"
+readme = "README.md"
+keywords = ["axum", "identity", "authentication", "authorization"]
+categories = ["authentication", "web-programming"]
+
+[features]
+default = ["sqlite", "bcrypt", "web"]
+web = ["dep:axum"]
+sqlite = ["sqlx/sqlite"]
+postgres = ["sqlx/postgres"]
+mysql = ["sqlx/mysql"]
+bcrypt = ["dep:bcrypt"]
 
 [dependencies]
-axum = "0.8.9"
-bcrypt = "0.19.3"
+axum = { version = "0.8.9", optional = true }
+bcrypt = { version = "0.19.3", optional = true }
 serde = { version = "1.0.229", features = ["derive"] }
-sqlx = { version = "0.9.1", features = ["mysql", "postgres", "sqlite", "uuid", "runtime-tokio", "tls-rustls", "macros", "migrate"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "uuid", "macros", "migrate"] }
 tokio = { version = "1.54.1", features = ["full"] }
-ulid = { version = "3.0.0", features = ["serde"] }
-uuid = { version = "1.29.3", features = ["v4", "serde"] }
 thiserror = "2.0.18"
+uuid = { version = "1.29.3", features = ["v4", "serde"] }
+ulid = { version = "3.0.0", features = ["serde"] }
+
+[dev-dependencies]
+tokio = { version = "1.54.1", features = ["full"] }
 
 [lints.rust]
-unused_imports = "deny"
+unused_imports = "warn"
 unused_must_use = "deny"
 unreachable_pub = "warn"
 missing_debug_implementations = "warn"
+missing_docs = "warn"
 unsafe_code = "forbid"
 
 [lints.clippy]

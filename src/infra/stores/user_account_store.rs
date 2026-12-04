@@ -57,7 +57,6 @@ where
 }
 
 pub type SqlUserAccountStore<DB, TId> = BaseStore<DB, UserAccount<TId>>;
-pub type SqliteUserAccountStore = BaseStore<sqlx::Sqlite, UserAccount<String>>;
 
 impl<DB, TId> UserAccountStore<TId> for BaseStore<DB, UserAccount<TId>>
 where

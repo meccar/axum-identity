@@ -46,5 +46,3 @@ where
 		self.find_one_by("name", name).await
 	}
 }
-
-pub type SqliteRoleStore = BaseStore<sqlx::Sqlite, Role<String>>;

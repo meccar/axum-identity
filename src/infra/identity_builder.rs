@@ -2,26 +2,40 @@ use std::marker::PhantomData;
 
 use sqlx::{Database, Pool};
 
+use crate::core::abstractions::IdentityKey;
+use crate::core::config::IdentityOptions;
+
 #[derive(Debug)]
-pub struct IdentityBuilder<DB: Database, TUserId = String> {
+pub struct IdentityBuilder<DB: Database, K = String> {
 	pool: Pool<DB>,
-	_u: PhantomData<TUserId>,
+	options: IdentityOptions,
+	_key: PhantomData<K>,
 }
 
 impl<DB: Database> IdentityBuilder<DB, String> {
+	#[must_use]
 	pub fn new(pool: Pool<DB>) -> Self {
 		Self {
 			pool,
-			_u: PhantomData,
+			options: IdentityOptions::default(),
+			_key: PhantomData,
 		}
 	}
 }
 
-impl<DB: Database, TUserId> IdentityBuilder<DB, TUserId> {
-	pub fn user_id<T>(self) -> IdentityBuilder<DB, T> {
+impl<DB: Database, K: IdentityKey> IdentityBuilder<DB, K> {
+	#[must_use]
+	pub fn with_key<T: IdentityKey>(self) -> IdentityBuilder<DB, T> {
 		IdentityBuilder {
 			pool: self.pool,
-			_u: PhantomData,
+			options: self.options,
+			_key: PhantomData,
 		}
+	}
+
+	#[must_use]
+	pub fn with_options(mut self, options: IdentityOptions) -> Self {
+		self.options = options;
+		self
 	}
 }
