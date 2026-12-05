@@ -19,6 +19,7 @@ pub use crate::core::config::{
 pub use crate::core::entities::{Role, UserAccount, UserClaim, UserLogin, UserRole, UserToken};
 pub use crate::core::errors::IdentityError;
 pub use crate::infra::identity_builder::IdentityBuilder;
+pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 
 #[cfg(feature = "bcrypt")]
 pub use crate::infra::security::BcryptPasswordHasher;

@@ -31,6 +31,7 @@ ulid = { version = "3.0.0", features = ["serde"] }
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["full"] }
 sqlx = { version = "0.9.1", features = ["tls-rustls"] }
+testcontainers = { version = "0.25" }
 
 [lints.rust]
 unused_imports = "warn"

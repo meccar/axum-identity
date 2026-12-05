@@ -49,3 +49,27 @@ impl<DB: Database, K: IdentityKey> IdentityBuilder<DB, K> {
 		&self.options
 	}
 }
+
+impl<DB: crate::core::abstractions::public::Dialect, K: IdentityKey> IdentityBuilder<DB, K>
+where
+	DB::Connection: sqlx::migrate::Migrate,
+{
+	/// Applies embedded migrations to this builder's pool.
+	///
+	/// # Errors
+	/// Returns an error for an unsupported backend or a migration failure.
+	pub async fn migrate(&self) -> Result<(), crate::infra::migrations::MigrationError> {
+		crate::infra::migrations::migrate(&self.pool).await
+	}
+
+	/// Exports migration SQL for this builder's backend.
+	///
+	/// # Errors
+	/// Returns an error for an unsupported backend or an I/O failure.
+	pub fn export_migrations(
+		&self,
+		directory: impl AsRef<std::path::Path>,
+	) -> Result<(), crate::infra::migrations::MigrationError> {
+		crate::infra::migrations::export_migrations::<DB>(directory)
+	}
+}

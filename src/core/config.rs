@@ -5,6 +5,7 @@ pub enum DatabaseProvider {
 	#[default]
 	Sqlite,
 	Postgres,
+	MySql,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -39,6 +40,14 @@ impl IdentityConfig {
 	}
 
 	#[must_use]
+	pub fn mysql() -> Self {
+		Self {
+			database_provider: DatabaseProvider::MySql,
+			id_type: IdentityIdType::String,
+		}
+	}
+
+	#[must_use]
 	pub fn with_database_provider(mut self, database_provider: DatabaseProvider) -> Self {
 		self.database_provider = database_provider;
 		self
@@ -51,7 +60,7 @@ impl IdentityConfig {
 	}
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct IdentityOptions {
@@ -59,6 +68,7 @@ pub struct IdentityOptions {
 	pub lockout: LockoutOptions,
 	pub user: UserOptions,
 	pub sign_in: SignInOptions,
+	pub auto_migrate: bool,
 }
 
 #[allow(clippy::struct_excessive_bools)]
