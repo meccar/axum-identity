@@ -3,6 +3,16 @@
     "editor.defaultFormatter": "rust-lang.rust-analyzer",
     "editor.formatOnSave": true
   },
+  "rust-analyzer.cargo.features": [
+    "postgres",
+    "mysql",
+    "sqlite",
+    "bcrypt",
+    "web"
+  ],
+  "rust-analyzer.diagnostics.disabled": ["the-code-from-the-error"],
+  "rust-analyzer.cargo.noDefaultFeatures": true,
+  "rust-analyzer.cargo.targetDir": true,
   "rust-analyzer.check.command": "clippy",
   "rust-analyzer.check.allTargets": true,
   "rust-analyzer.imports.granularity.group": "module",

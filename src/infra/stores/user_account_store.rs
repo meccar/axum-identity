@@ -72,6 +72,10 @@ where
 	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn find_by_email(&self, email: &str) -> Result<Option<UserAccount<TId>>, Self::Error> {
-		self.find_one_by("email", email).await
+		self.find_one_by("normalized_email", email).await
+	}
+
+	async fn find_by_name(&self, name: &str) -> Result<Option<UserAccount<TId>>, Self::Error> {
+		self.find_one_by("normalized_user_name", name).await
 	}
 }

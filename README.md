@@ -26,7 +26,7 @@ If you come from ASP.NET Core, you know the pattern: a `UserManager`, a `RoleMan
 axum-identity = { git = "https://github.com/meccar/axum-identity" }
 ```
 
-Not yet published on crates.io. Requires Rust 1.85 or newer (edition 2024).
+Not yet published on crates.io. Requires Rust 1.94 or newer (edition 2024).
 
 ### Feature flags
 
@@ -46,57 +46,70 @@ axum-identity = { git = "https://github.com/meccar/axum-identity", default-featu
 
 ## Quick start
 
-Create a SQLite store and use the exported user account manager:
+Read `DATABASE_URL`, connect the selected backend, build the identity client, and run
+the embedded migrations:
 
 ```rust
 use axum_identity::{
-    UserAccount,
-    UserAccountManager,
-    core::abstractions::user_account_manager::TUserAccountManager,
+	core::abstractions::user_account_manager::TUserAccountManager,
+	IdentityBuilder, UserAccount, UserAccountManager,
 };
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
-use sqlx::{Sqlite, SqlitePool};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pool = SqlitePool::connect("sqlite::memory:").await?;
+	let url = std::env::var("DATABASE_URL")?;
+	let pool = sqlx::Pool::<Db>::connect(&url).await?;
+	IdentityBuilder::new(pool.clone()).migrate().await?;
 
-    sqlx::query(
-        r#"
-        CREATE TABLE user_accounts (
-            id TEXT PRIMARY KEY,
-            user_name TEXT,
-            normalized_user_name TEXT,
-            email TEXT,
-            normalized_email TEXT,
-            email_confirmed BOOLEAN NOT NULL,
-            password_hash TEXT,
-            security_stamp TEXT,
-            concurrency_stamp TEXT,
-            phone_number TEXT,
-            phone_number_confirmed BOOLEAN NOT NULL,
-            two_factor_enabled BOOLEAN NOT NULL,
-            lockout_end TEXT,
-            lockout_enabled BOOLEAN NOT NULL,
-            access_failed_count INTEGER NOT NULL
-        )
-        "#,
-    )
-    .execute(&pool)
-    .await?;
+	let store = SqlUserAccountStore::<Db, String>::new(pool);
+	let manager = UserAccountManager::<String, _>::new(store);
+	let user = UserAccount::<String>::create("alice");
+	manager.create(&user).await?;
 
-    let store = SqlUserAccountStore::<Sqlite, String>::new(pool);
-    let manager = UserAccountManager::<String, _>::new(store);
-    let user = UserAccount::<String>::create("alice");
-
-    manager.create(&user).await?;
-    Ok(())
+	assert!(manager.find_by_id(&user.id).await?.is_some());
+	Ok(())
 }
 ```
 
-This uses the default `sqlite` feature and creates the table required by `SqlUserAccountStore` before inserting a user.
+`Db` is selected by the enabled Cargo feature: `sqlx::Postgres`, `sqlx::MySql`, or
+`sqlx::Sqlite`. The migration call is idempotent and creates all identity tables.
 
-`IdentityOptions` is available at `axum_identity::core::config::IdentityOptions`; it is not currently a root export. `IdentityBuilder` is available at `axum_identity::infra::identity_builder::IdentityBuilder`, and currently supports `new`, `with_key` and `with_options`, but no `build()` method.
+### PostgreSQL
+
+```toml
+axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["postgres", "bcrypt"] }
+```
+
+```rust
+let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+IdentityBuilder::new(pool).migrate().await?;
+```
+
+### MySQL
+
+```toml
+axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["mysql", "bcrypt"] }
+```
+
+```rust
+let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL")?).await?;
+IdentityBuilder::new(pool).migrate().await?;
+```
+
+### SQLite
+
+```toml
+axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["sqlite", "bcrypt"] }
+```
+
+```rust
+let pool = sqlx::SqlitePool::connect(&std::env::var("DATABASE_URL")?).await?;
+IdentityBuilder::new(pool).migrate().await?;
+```
+
+For `sqlite::memory:`, use `SqlitePoolOptions::new().max_connections(1)` because each
+in-memory connection owns a separate database.
 
 ## Configuration
 
@@ -197,22 +210,35 @@ use axum_identity::web::identity::IdentityManager;
 
 ## Database setup
 
-The migrations directory is present but empty, and there are no migration files or migration helpers in the repository. Create your database schema before using the SQL stores.
-
 Backend selection is controlled only by Cargo feature flags:
 
 ```toml
-# SQLite (default)
-axum-identity = { git = "https://github.com/meccar/axum-identity", features = ["sqlite"] }
+# SQLite
+axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["sqlite", "bcrypt"] }
 
 # PostgreSQL
-axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["postgres"] }
+axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["postgres", "bcrypt"] }
 
 # MySQL
-axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["mysql"] }
+axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["mysql", "bcrypt"] }
 ```
 
-Although a `mysql` feature exists, `DatabaseProvider` currently defines only `Sqlite` and `Postgres`; the generic SQL stores can still be instantiated with a SQLx database type supported by the enabled feature.
+Identity migrations are embedded in the crate. Call `IdentityBuilder::new(pool).migrate().await`
+or the crate-level `migrate(&pool).await`. Calling migration repeatedly is safe.
+
+To export SQL for source-controlled migrations:
+
+```rust
+IdentityBuilder::new(pool).export_migrations("./migrations")?;
+```
+
+The identity migrator uses `_sqlx_identity_migrations`; unrelated applications' SQLx
+migrations use the standard `_sqlx_migrations` table. SQLx 0.9 can also name a custom
+migration table, but this SDK isolates identity migration history in the dedicated table.
+
+For v0.1, migrations store keys as text and support the `String` key type. `Uuid` is
+implemented as an identity ID, while `i64` is not currently implemented by `IdentityId`
+and is not supported by these migrations.
 
 ## Architecture
 
@@ -234,8 +260,8 @@ src/
 - [x] SQL repositories and specialized store aliases
 - [x] User, role, claim, login, role-assignment and token manager implementations
 - [x] IdentityBuilder key/options pool setup (partial; `build()` is not implemented)
+- [x] SQL migrations for SQLite, PostgreSQL and MySQL
 - [ ] `IdentityBuilder::build()` and complete IdentityManager wiring
-- [ ] SQL migrations for SQLite, PostgreSQL and MySQL
 - [ ] Sign-in manager with lockout
 - [ ] Security stamp behavior
 - [ ] Email confirmation and password reset tokens
