@@ -17,12 +17,13 @@ pub use crate::core::config::{
 	PasswordOptions, SignInOptions, UserOptions,
 };
 pub use crate::core::entities::{Role, UserAccount, UserClaim, UserLogin, UserRole, UserToken};
-pub use crate::core::errors::IdentityError;
+pub use crate::core::errors::{IdentityError, IdentityErrorDescription, IdentityResult};
 pub use crate::infra::identity_builder::IdentityBuilder;
 pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 
 #[cfg(feature = "bcrypt")]
 pub use crate::infra::security::BcryptPasswordHasher;
+pub use crate::infra::security::{Argon2Options, Argon2PasswordHasher};
 pub use crate::services::identity::{
 	IdentityManager, RoleManager, SignInManager, UserAccountManager, UserClaimManager,
 	UserLoginManager, UserRoleManager, UserTokenManager,

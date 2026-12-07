@@ -5,4 +5,4 @@ pub mod security;
 pub mod stores;
 
 pub use migrations::{MigrationError, export_migrations, migrate};
-pub use security::BcryptPasswordHasher;
+pub use security::{Argon2Options, Argon2PasswordHasher, BcryptPasswordHasher};

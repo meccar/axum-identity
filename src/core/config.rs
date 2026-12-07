@@ -81,6 +81,7 @@ pub struct PasswordOptions {
 	pub require_lowercase: bool,
 	pub require_uppercase: bool,
 	pub require_non_alphanumeric: bool,
+	pub required_unique_chars: usize,
 }
 
 impl Default for PasswordOptions {
@@ -91,6 +92,7 @@ impl Default for PasswordOptions {
 			require_lowercase: true,
 			require_uppercase: true,
 			require_non_alphanumeric: true,
+			required_unique_chars: 1,
 		}
 	}
 }
