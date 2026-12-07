@@ -1,3 +1,4 @@
+use crate::core::abstractions::PasswordVerificationResult;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
@@ -6,12 +7,12 @@ use crate::core::abstractions::user_account_store::UserAccountStore;
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
 use crate::core::errors::IdentityError;
-use crate::infra::security::BcryptPasswordHasher;
+use crate::infra::security::Argon2PasswordHasher;
 
 use super::{IdentityManager, UserAccountManager};
 
 #[derive(Debug, Clone)]
-pub struct SignInManager<TId: IdentityId, TStore, H = BcryptPasswordHasher> {
+pub struct SignInManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 	manager: IdentityManager<TId, TStore, H>,
 }
 
@@ -60,6 +61,17 @@ where
 		}
 		match self.manager.check_password(&user, password) {
 			Ok(true) => {
+				if matches!(
+					self.manager.verify_password(
+						password,
+						user.password_hash.as_deref().unwrap_or_default(),
+					),
+					Ok(PasswordVerificationResult::SuccessRehashNeeded)
+				) && let Ok(hash) = self.manager.hash_password(password)
+				{
+					user.password_hash = Some(hash);
+					self.manager.update(&mut user).await?;
+				}
 				self.manager.reset_access_failed_count(&mut user).await?;
 				if user.two_factor_enabled {
 					Ok(SignInResult::RequiresTwoFactor)

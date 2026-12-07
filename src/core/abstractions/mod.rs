@@ -22,4 +22,7 @@ pub mod user_token_manager;
 pub mod user_token_store;
 
 pub use identity_key::IdentityKey;
-pub use security::PasswordHasher;
+pub use security::{
+	DefaultPasswordValidator, LookupNormalizer, PasswordHasher, PasswordValidator,
+	PasswordVerificationResult, UpperInvariantLookupNormalizer,
+};

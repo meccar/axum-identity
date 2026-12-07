@@ -4,17 +4,17 @@ use crate::IdentityError;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
-use crate::core::abstractions::security::PasswordHasher;
+use crate::core::abstractions::security::{PasswordHasher, PasswordVerificationResult};
 use crate::core::abstractions::user_account_store::UserAccountStore;
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
-use crate::infra::security::BcryptPasswordHasher;
+use crate::infra::security::Argon2PasswordHasher;
 
 use super::UserAccountManager;
 
 /// Default identity manager implementation.
 #[derive(Debug, Clone)]
-pub struct IdentityManager<TId: IdentityId, TStore, H = BcryptPasswordHasher> {
+pub struct IdentityManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 	manager: UserAccountManager<TId, TStore>,
 	hasher: H,
 	options: IdentityOptions,
@@ -120,7 +120,7 @@ where
 		&self,
 		password: &str,
 		password_hash: &str,
-	) -> Result<bool, IdentityError<Self::StoreError>> {
+	) -> Result<PasswordVerificationResult, IdentityError<Self::StoreError>> {
 		self.hasher
 			.verify_password(password, password_hash)
 			.map_err(IdentityError::PasswordHash)
@@ -250,7 +250,56 @@ where
 		let Some(hash) = &user.password_hash else {
 			return Ok(false);
 		};
-		self.verify_password(password, hash)
+		match self.verify_password(password, hash)? {
+			PasswordVerificationResult::Failed => Ok(false),
+			PasswordVerificationResult::Success
+			| PasswordVerificationResult::SuccessRehashNeeded => Ok(true),
+		}
+	}
+
+	fn has_password(&self, user: &UserAccount<TId>) -> bool {
+		user.password_hash.is_some()
+	}
+
+	async fn add_password(
+		&self,
+		user: &mut UserAccount<TId>,
+		password: &str,
+	) -> Result<(), IdentityError<Self::StoreError>> {
+		if self.has_password(user) {
+			return Err(IdentityError::ConcurrencyFailure);
+		}
+		self.set_password(user, password).await
+	}
+
+	async fn set_user_name(
+		&self,
+		user: &mut UserAccount<TId>,
+		user_name: Option<&str>,
+	) -> Result<(), IdentityError<Self::StoreError>> {
+		match user_name {
+			None => {
+				user.user_name = None;
+				user.normalized_user_name = None;
+			}
+			Some(user_name) => {
+				self.validate_user_name(user_name)?;
+				let normalized = self.normalize_user_name(user_name);
+				if self
+					.manager
+					.store()
+					.find_by_name(&normalized)
+					.await
+					.map_err(Self::store_error)?
+					.is_some_and(|other| other.id != user.id)
+				{
+					return Err(IdentityError::DuplicateUserName);
+				}
+				user.user_name = Some(user_name.to_owned());
+				user.normalized_user_name = Some(normalized);
+			}
+		}
+		self.update(user).await
 	}
 
 	async fn change_password(

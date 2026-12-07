@@ -1,4 +1,5 @@
 use crate::core::abstractions::identity_id::IdentityId;
+use crate::core::abstractions::security::PasswordVerificationResult;
 use crate::core::entities::UserAccount;
 use crate::core::errors::IdentityError;
 
@@ -16,7 +17,7 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	///
 	/// # Returns
 	///
-	/// `true` if the password matches the stored hash, or `false` otherwise.
+	/// A verification status indicating success, failure, or rehash need.
 	///
 	/// # Errors
 	///
@@ -25,7 +26,7 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		&self,
 		password: &str,
 		password_hash: &str,
-	) -> Result<bool, IdentityError<Self::StoreError>>;
+	) -> Result<PasswordVerificationResult, IdentityError<Self::StoreError>>;
 
 	/// Validates a plaintext password against the password policy.
 	///
@@ -526,5 +527,22 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		&self,
 		user: &mut UserAccount<TId>,
 		lockout_end: Option<&str>,
+	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
+
+	/// Reports whether the user has a password hash.
+	fn has_password(&self, user: &UserAccount<TId>) -> bool;
+
+	/// Adds a password to a user that does not already have one.
+	fn add_password(
+		&self,
+		user: &mut UserAccount<TId>,
+		password: &str,
+	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
+
+	/// Changes the username and updates its normalized lookup value.
+	fn set_user_name(
+		&self,
+		user: &mut UserAccount<TId>,
+		user_name: Option<&str>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 }
