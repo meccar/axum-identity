@@ -48,8 +48,10 @@ async fn claims() {
 		found.len() == 2 && found.contains(&read) && found.contains(&write),
 		"{found:?}"
 	);
-	assert!(claims.remove_claim(&read.id).await.unwrap());
-	assert!(!claims.remove_claim(&read.id).await.unwrap());
+	assert!(!claims.remove_claim(&bob, &read.id).await.unwrap());
+	assert_eq!(claims.get_claims(&alice).await.unwrap().len(), 2);
+	assert!(claims.remove_claim(&alice, &read.id).await.unwrap());
+	assert!(!claims.remove_claim(&alice, &read.id).await.unwrap());
 	assert_eq!(claims.get_claims(&alice).await.unwrap(), [write]);
 	assert_eq!(claims.remove_claims(&alice).await.unwrap(), 1);
 	assert_eq!(claims.get_claims(&alice).await.unwrap(), []);
@@ -82,9 +84,10 @@ async fn logins() {
 		Some(first.clone())
 	);
 	assert_eq!(logins.find_by_login("google", "2").await.unwrap(), None);
+	assert!(!logins.remove_login(&bob, "github", "1").await.unwrap());
 	assert_eq!(logins.get_logins(&alice).await.unwrap(), [first]);
-	assert!(logins.remove_login("github", "1").await.unwrap());
-	assert!(!logins.remove_login("github", "1").await.unwrap());
+	assert!(logins.remove_login(&alice, "github", "1").await.unwrap());
+	assert!(!logins.remove_login(&alice, "github", "1").await.unwrap());
 	assert_eq!(logins.get_logins(&alice).await.unwrap(), []);
 	assert_eq!(logins.get_logins(&bob).await.unwrap().len(), 2);
 }

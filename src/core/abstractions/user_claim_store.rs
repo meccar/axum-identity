@@ -13,8 +13,10 @@ pub trait UserClaimStore<TId: IdentityId>: Repository<UserClaim<TId>> {
 	) -> impl std::future::Future<
 		Output = Result<Vec<UserClaim<TId>>, <Self as Repository<UserClaim<TId>>>::Error>,
 	> + Send;
+	/// Removes one claim if it belongs to this user, in one statement.
 	fn remove_claim(
 		&self,
+		user_id: &TId,
 		claim_id: &TId,
 	) -> impl std::future::Future<Output = Result<bool, <Self as Repository<UserClaim<TId>>>::Error>>
 	+ Send;

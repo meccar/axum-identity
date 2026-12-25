@@ -3,6 +3,7 @@ use ulid::Ulid;
 use crate::IdentityError;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
+use crate::core::abstractions::internal::PageRequest;
 use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::security::{PasswordHasher, PasswordVerificationResult};
 use crate::core::abstractions::security_token_store::{
@@ -13,11 +14,22 @@ use crate::core::abstractions::user_account_store::{
 };
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
+use crate::core::normalization::normalize;
 use crate::core::security_token::{SecretToken, TokenPurpose, hash_token};
 use crate::infra::security::Argon2PasswordHasher;
 
 use super::UserAccountManager;
-use super::hashing::HashingPool;
+use super::hashing::{HashingError, HashingPool, Place};
+
+/// The outcome of [`IdentityManager::renormalize_users`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct RenormalizedUsers<TId> {
+	/// How many users were saved.
+	pub updated: u64,
+	/// The users that kept their old values, because another user has the new ones.
+	pub collisions: Vec<TId>,
+}
 
 /// Default identity manager implementation.
 #[derive(Debug, Clone)]
@@ -83,7 +95,11 @@ where
 	) -> Self {
 		Self {
 			manager,
-			hashing: HashingPool::new(hasher, options.hashing.max_concurrent),
+			hashing: HashingPool::new(
+				hasher,
+				options.hashing.max_concurrent,
+				options.hashing.max_waiting,
+			),
 			options,
 		}
 	}
@@ -107,6 +123,15 @@ where
 		error: <TStore as Repository<UserAccount<TId>>>::Error,
 	) -> IdentityError<<TStore as Repository<UserAccount<TId>>>::Error> {
 		IdentityError::Store(error)
+	}
+
+	fn hashing_error(
+		error: HashingError,
+	) -> IdentityError<<TStore as Repository<UserAccount<TId>>>::Error> {
+		match error {
+			HashingError::Busy => IdentityError::Busy,
+			HashingError::Failed(reason) => IdentityError::PasswordHash(reason),
+		}
 	}
 
 	/// Explains why `user` could not be saved: another user may have taken the name or email address
@@ -153,8 +178,9 @@ where
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// # Errors
-	/// Returns [`IdentityError::PasswordValidation`] if the password is refused, or
-	/// [`IdentityError::PasswordHash`] if hashing fails.
+	/// Returns [`IdentityError::PasswordValidation`] if the password is refused,
+	/// [`IdentityError::PasswordHash`] if hashing fails, or [`IdentityError::Busy`] if too many
+	/// passwords are waiting.
 	pub async fn hash_password_async(
 		&self,
 		password: &str,
@@ -172,7 +198,7 @@ where
 		self.hashing
 			.run(move |hasher| hasher.hash_password(&password))
 			.await
-			.map_err(IdentityError::PasswordHash)
+			.map_err(Self::hashing_error)
 	}
 
 	/// Takes as long as checking a password, for a user who does not exist or has none.
@@ -183,11 +209,44 @@ where
 		self.hash_unchecked(password).await.map(drop)
 	}
 
+	/// Checks a password against a stored hash. If the hash cannot be read, this takes as long as for
+	/// one that can, and returns `None`: an error would show that the user exists. If the hasher does
+	/// not work at all, it fails, as [`Self::pretend_to_verify`] does.
+	///
+	/// Both steps take one place in the queue, so a full one refuses every user alike.
+	pub(super) async fn verify_or_pretend(
+		&self,
+		password: &str,
+		password_hash: &str,
+	) -> Result<
+		Option<PasswordVerificationResult>,
+		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
+	> {
+		let (password, password_hash) = (password.to_owned(), password_hash.to_owned());
+		self.hashing
+			.run(
+				move |hasher| match hasher.verify_password(&password, &password_hash) {
+					Ok(result) => Ok(Some(result)),
+					Err(_) => hasher.hash_password(&password).map(|_| None),
+				},
+			)
+			.await
+			.map_err(Self::hashing_error)
+	}
+
+	/// Takes a place in the queue for [`Self::verify_at`].
+	pub(super) fn enter_queue(
+		&self,
+	) -> Result<Place, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.hashing.enter().map_err(Self::hashing_error)
+	}
+
 	/// Like [`TIdentityManager::verify_password`], without blocking the async runtime, and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// # Errors
-	/// Returns [`IdentityError::PasswordHash`] if the check cannot be made.
+	/// Returns [`IdentityError::PasswordHash`] if the check cannot be made, or
+	/// [`IdentityError::Busy`] if too many passwords are waiting.
 	pub async fn verify_password_async(
 		&self,
 		password: &str,
@@ -196,11 +255,27 @@ where
 		PasswordVerificationResult,
 		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
 	> {
+		let place = self.enter_queue()?;
+		self.verify_at(place, password, password_hash).await
+	}
+
+	/// Like [`Self::verify_password_async`], with a place taken before.
+	pub(super) async fn verify_at(
+		&self,
+		place: Place,
+		password: &str,
+		password_hash: &str,
+	) -> Result<
+		PasswordVerificationResult,
+		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
+	> {
 		let (password, password_hash) = (password.to_owned(), password_hash.to_owned());
 		self.hashing
-			.run(move |hasher| hasher.verify_password(&password, &password_hash))
+			.run_at(place, move |hasher| {
+				hasher.verify_password(&password, &password_hash)
+			})
 			.await
-			.map_err(IdentityError::PasswordHash)
+			.map_err(Self::hashing_error)
 	}
 
 	/// Like [`TIdentityManager::check_password`], without blocking the async runtime, and within the
@@ -210,8 +285,9 @@ where
 	/// instead: this neither counts failures nor hides whether the user is locked out.
 	///
 	/// # Errors
-	/// Returns [`IdentityError::LockedOut`] if `user` is locked out, or
-	/// [`IdentityError::PasswordHash`] if the check cannot be made.
+	/// Returns [`IdentityError::LockedOut`] if `user` is locked out,
+	/// [`IdentityError::PasswordHash`] if the check cannot be made, or [`IdentityError::Busy`] if
+	/// too many passwords are waiting.
 	pub async fn check_password_async(
 		&self,
 		user: &UserAccount<TId>,
@@ -221,6 +297,96 @@ where
 			return Err(IdentityError::LockedOut);
 		}
 		self.password_matches(user, password).await
+	}
+
+	/// Computes `normalized_user_name` and `normalized_email` again for every user whose stored values
+	/// differ, and saves them.
+	///
+	/// Run it once after an upgrade from a version with another rule, while nothing else changes users, so
+	/// before the application starts: a user who is deleted meanwhile can make it skip another. Until
+	/// then, users whose name or address has letters outside ASCII are not found. Running it
+	/// again does no harm.
+	///
+	/// It never merges users. If two of them now have the same name or address, the one that could
+	/// not be saved is in [`RenormalizedUsers::collisions`]: give it another one with
+	/// `set_user_name` or `set_email`, then run this again.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::ConcurrencyFailure`] if a user kept changing meanwhile, or a store
+	/// error. The users saved before stay saved.
+	pub async fn renormalize_users(
+		&self,
+	) -> Result<
+		RenormalizedUsers<TId>,
+		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
+	> {
+		let mut result = RenormalizedUsers {
+			updated: 0,
+			collisions: Vec::new(),
+		};
+		for page in 1.. {
+			let request = PageRequest::new(page, PageRequest::MAX_PER_PAGE);
+			let found = self.manager.store().find_page(&request).await;
+			let users = found.map_err(Self::store_error)?.items;
+			if users.is_empty() {
+				break;
+			}
+			for user in users.iter().filter(|user| self.is_outdated(user)) {
+				match self.renormalize(&user.id).await? {
+					Renormalized::Saved => result.updated += 1,
+					Renormalized::Unneeded => {}
+					Renormalized::Collision => result.collisions.push(user.id.clone()),
+				}
+			}
+		}
+		// Someone saved later may have given up the value that stood in the way.
+		loop {
+			let before = result.collisions.len();
+			for id in std::mem::take(&mut result.collisions) {
+				match self.renormalize(&id).await? {
+					Renormalized::Saved => result.updated += 1,
+					Renormalized::Unneeded => {}
+					Renormalized::Collision => result.collisions.push(id),
+				}
+			}
+			if result.collisions.len() == before {
+				return Ok(result);
+			}
+		}
+	}
+
+	fn is_outdated(&self, user: &UserAccount<TId>) -> bool {
+		let name = user.user_name.as_deref();
+		let email = user.email.as_deref();
+		name.is_some_and(|name| {
+			user.normalized_user_name.as_ref() != Some(&self.normalize_user_name(name))
+		}) || email.is_some_and(|email| {
+			user.normalized_email.as_ref() != Some(&self.normalize_email(email))
+		})
+	}
+
+	async fn renormalize(
+		&self,
+		id: &TId,
+	) -> Result<Renormalized, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		for _ in 0..3 {
+			let Some(mut user) = self.find_by_id(id).await? else {
+				return Ok(Renormalized::Unneeded);
+			};
+			if !self.is_outdated(&user) {
+				return Ok(Renormalized::Unneeded);
+			}
+			match self.update(&mut user).await {
+				Err(IdentityError::ConcurrencyFailure) => {}
+				Err(IdentityError::DuplicateUserName | IdentityError::DuplicateEmail) => {
+					return Ok(Renormalized::Collision);
+				}
+				// Deleted meanwhile.
+				Err(IdentityError::UserNotFound) => return Ok(Renormalized::Unneeded),
+				saved => return saved.map(|()| Renormalized::Saved),
+			}
+		}
+		Err(IdentityError::ConcurrencyFailure)
 	}
 
 	pub(super) fn seconds_since_epoch() -> i64 {
@@ -238,7 +404,8 @@ where
 	TStore: SecurityTokenStore<TId>,
 	H: PasswordHasher + Clone + 'static,
 {
-	/// Stores a new token for the user and returns it in plain text.
+	/// Stores a new token for the user and returns it in plain text. Sessions have more to store: see
+	/// `SignInManager::create_session_with`.
 	pub(super) async fn issue_token(
 		&self,
 		user: &UserAccount<TId>,
@@ -265,11 +432,24 @@ where
 		};
 		if issued {
 			Ok(token)
-		} else if self.find_by_id(&user.id).await?.is_some() {
-			Err(IdentityError::SecurityStampMismatch)
 		} else {
-			Err(IdentityError::UserNotFound)
+			Err(self.why_not_issued(&user.id).await?)
 		}
+	}
+
+	/// Explains why the store refused a token.
+	pub(super) async fn why_not_issued(
+		&self,
+		user_id: &TId,
+	) -> Result<
+		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
+		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
+	> {
+		Ok(if self.find_by_id(user_id).await?.is_some() {
+			IdentityError::SecurityStampMismatch
+		} else {
+			IdentityError::UserNotFound
+		})
 	}
 
 	/// Creates a token that lets whoever holds it set a new password with
@@ -453,10 +633,10 @@ where
 	}
 
 	fn normalize_user_name(&self, user_name: &str) -> String {
-		user_name.trim().to_uppercase()
+		normalize(user_name)
 	}
 	fn normalize_email(&self, email: &str) -> String {
-		email.trim().to_uppercase()
+		normalize(email)
 	}
 
 	fn hash_password(&self, password: &str) -> Result<String, IdentityError<Self::StoreError>> {
@@ -617,11 +797,12 @@ where
 		user_name: &str,
 	) -> Result<Option<UserAccount<TId>>, IdentityError<Self::StoreError>> {
 		let normalized = self.normalize_user_name(user_name);
-		self.manager
-			.store()
-			.find_by_name(&normalized)
-			.await
-			.map_err(Self::store_error)
+		let found = self.manager.store().find_by_name(&normalized).await;
+		// A row that `renormalize_users` has not reached yet may belong to another name.
+		Ok(found.map_err(Self::store_error)?.filter(|user| {
+			let name = user.user_name.as_deref();
+			name.is_none_or(|name| self.normalize_user_name(name) == normalized)
+		}))
 	}
 
 	async fn find_by_email(
@@ -629,11 +810,11 @@ where
 		email: &str,
 	) -> Result<Option<UserAccount<TId>>, IdentityError<Self::StoreError>> {
 		let normalized = self.normalize_email(email);
-		self.manager
-			.store()
-			.find_by_email(&normalized)
-			.await
-			.map_err(Self::store_error)
+		let found = self.manager.store().find_by_email(&normalized).await;
+		Ok(found.map_err(Self::store_error)?.filter(|user| {
+			let email = user.email.as_deref();
+			email.is_none_or(|email| self.normalize_email(email) == normalized)
+		}))
 	}
 
 	async fn find_by_id(
@@ -897,4 +1078,13 @@ where
 		}
 		Ok(())
 	}
+}
+
+/// What [`IdentityManager::renormalize`] did with a user.
+enum Renormalized {
+	Saved,
+	/// The user is gone or up to date.
+	Unneeded,
+	/// Another user has the name or address.
+	Collision,
 }

@@ -17,8 +17,11 @@ pub trait TUserClaimManager<TId: IdentityId>: Send + Sync {
 		user_id: &TId,
 	) -> impl std::future::Future<Output = Result<Vec<UserClaim<TId>>, Self::Error>> + Send;
 
+	/// Removes one claim of this user. Returns `false` if the user has no such claim, also if it
+	/// belongs to someone else.
 	fn remove_claim(
 		&self,
+		user_id: &TId,
 		claim_id: &TId,
 	) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;
 

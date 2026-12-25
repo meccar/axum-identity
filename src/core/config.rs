@@ -160,6 +160,14 @@ pub struct TokenOptions {
 	pub password_reset_lifetime_secs: u64,
 	/// Lifetime of a session, counted from sign-in. Using a session does not extend it.
 	pub session_lifetime_secs: u64,
+	/// How long a session lasts without being used. It never extends `session_lifetime_secs`, and
+	/// can end up to a tenth early, because not every use is written to the database. Zero, the
+	/// default, means no limit.
+	///
+	/// Set it only when every instance runs a version that knows it: older ones neither check nor
+	/// extend it. It applies to sessions started afterwards. Those that have a limit keep it, and are
+	/// no longer extended, if you set this back to zero.
+	pub session_idle_secs: u64,
 }
 
 impl Default for TokenOptions {
@@ -167,6 +175,7 @@ impl Default for TokenOptions {
 		Self {
 			password_reset_lifetime_secs: 3600,
 			session_lifetime_secs: 8 * 3600,
+			session_idle_secs: 0,
 		}
 	}
 }
@@ -181,12 +190,17 @@ pub struct HashingOptions {
 	///
 	/// The default is the number of cores available. Zero counts as one.
 	pub max_concurrent: usize,
+	/// How many more may wait for their turn. The next one fails at once with
+	/// [`IdentityError::Busy`](crate::IdentityError::Busy), so that a flood of sign-ins cannot pile
+	/// up requests without end. With zero, nothing waits.
+	pub max_waiting: usize,
 }
 
 impl Default for HashingOptions {
 	fn default() -> Self {
 		Self {
 			max_concurrent: std::thread::available_parallelism().map_or(1, usize::from),
+			max_waiting: 256,
 		}
 	}
 }

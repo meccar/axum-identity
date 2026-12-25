@@ -22,13 +22,23 @@ erDiagram
 | `user_claims` | `id` | `user_id` |
 | `user_logins` | `login_provider`, `provider_key` | `user_id` |
 | `user_tokens` | `user_id`, `login_provider`, `name` | None |
-| `security_tokens` | `token_hash` | `user_id`, `expires_at` |
+| `security_tokens` | `token_hash` | `user_id`, `expires_at`, `idle_expires_at`, unique `session_id` |
 
 No unique index has a `WHERE` clause. Each allows any number of `NULL`s, so users without an email address do not collide.
 
 All child tables cascade when the user or role is deleted. There is no role-claims table.
 
-`security_tokens` holds password reset tokens and sessions, as hashes. It has no entity: `SecurityTokenStore` reads and writes it in statements that also check the user. See [SEC-2](security-model.md).
+`security_tokens` holds password reset tokens and sessions, as hashes. It has no entity: `SecurityTokenStore` reads and writes it in statements that also check the user, and `SessionStore` those for sessions. See [SEC-2](security-model.md).
+
+These columns are used by sessions only:
+
+| Column | Meaning. `NULL` in every session from before it existed |
+| --- | --- |
+| `session_id` | Identifies the session. It is no credential, and stays when the token changes |
+| `authenticated_at`, `auth_methods` | When and how the user last proved who they are, such as `pwd mfa`. `NULL` means not known |
+| `idle_expires_at` | When the session ends without use. `NULL` means no such limit |
+| `last_used_at` | Written together with the idle limit, so it can be a tenth of that limit old |
+| `attempts` | Passwords tried inside the session. Never `NULL` |
 
 ## Column types
 
@@ -37,7 +47,7 @@ All child tables cascade when the user or role is deleted. There is no role-clai
 | ID (`TId`) | `TEXT` | `TEXT` | `VARCHAR(36)` |
 | `Option<String>` text | `TEXT` | `TEXT` | `VARCHAR(256)`; `TEXT` for `password_hash`, claim and token values |
 | `lockout_end`, `auto_lockout_end`: `Option<i64>`, seconds since the Unix epoch | `INTEGER`, checked | `BIGINT` | `BIGINT` |
-| `created_at`, `expires_at` in `security_tokens`: `i64`, seconds since the Unix epoch | `INTEGER` | `BIGINT` | `BIGINT` |
+| `created_at`, `expires_at` and the other times in `security_tokens`: `i64`, seconds since the Unix epoch | `INTEGER` | `BIGINT` | `BIGINT` |
 | `bool` | `BOOLEAN` | `BOOLEAN` | `TINYINT(1)` |
 | `i32` | `INTEGER` | `INTEGER` | `INTEGER` |
 
@@ -45,7 +55,7 @@ All child tables cascade when the user or role is deleted. There is no role-clai
 
 | | SQLite | PostgreSQL | MySQL |
 | --- | --- | --- | --- |
-| Normalized names and emails, external login keys, token names, stamps, token hashes | Exact | Exact | Exact (`utf8mb4_0900_bin`) |
+| Normalized names and emails, external login keys, token names, stamps, token hashes, session IDs | Exact | Exact | Exact (`utf8mb4_0900_bin`) |
 | `id`, `user_id`, `role_id` | Exact | Exact | **Ignores case and accents** (DB-17) |
 | Display names, claims | Exact | Exact | Ignores case and accents; the crate never compares them in SQL |
 
@@ -55,8 +65,7 @@ What counts as the same name is decided in Rust, before the database sees it:
 
 | Value | Rule |
 | --- | --- |
-| User name, email address | `trim`, then upper case |
-| Role name | `normalize_role_name`: trim ASCII whitespace, compose characters (Unicode NFC), upper case. A letter whose upper case is ASCII, such as `ı` or `ß`, stays as it is, so `admın` is not `admin` |
+| User name, email address, role name | Trim ASCII whitespace, compose characters (Unicode NFC), upper case. A character that would become ASCII, such as `ı`, `ß` or the Kelvin sign, stays as it is, so `admın` is not `admin`. For roles this is public as `normalize_role_name` |
 | External login provider and key, token provider and name, claims | None. Only the same characters match, because only the provider knows what its keys mean |
 
 ## Compatibility matrix
@@ -213,7 +222,7 @@ Median times in milliseconds before and after the fixes to DB-3 to DB-13. 20,000
 - `find_role_names` reads one more column and normalizes each name. `has_role` normalizes the names again on each call.
 - A failed `create` or `update` costs up to two more queries, to name the duplicate. A successful one costs nothing extra.
 
-**Upgrade time on MySQL:** the six new files took 2.7 seconds with 100,000 users and as many logins. The table rebuilds account for nearly all of it, and block writes to the table meanwhile.
+**Upgrade time on MySQL:** the new files took 2.7 seconds (when the last two were still one) with 100,000 users and as many logins. The table rebuilds account for nearly all of it, and block writes to the table meanwhile.
 
 ## Changing the schema
 

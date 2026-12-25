@@ -1,5 +1,5 @@
 use axum::{
-	http::StatusCode,
+	http::{StatusCode, header::RETRY_AFTER},
 	response::{IntoResponse, Response},
 };
 
@@ -33,6 +33,12 @@ impl<T> IntoResponse for IdentityError<T> {
 			IdentityError::SecurityStampMismatch => {
 				(StatusCode::CONFLICT, "security state changed").into_response()
 			}
+			IdentityError::Busy => (
+				StatusCode::SERVICE_UNAVAILABLE,
+				[(RETRY_AFTER, "1")],
+				"try again later",
+			)
+				.into_response(),
 			IdentityError::PasswordHash(_) | IdentityError::Store(_) => {
 				(StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
 			}
@@ -82,9 +88,16 @@ mod tests {
 				"internal server error",
 			),
 			(IdentityError::Store("secret"), 500, "internal server error"),
+			(IdentityError::Busy, 503, "try again later"),
 		] {
 			let name = format!("{error:?}");
 			assert_eq!(respond(error).await, (status, body.to_owned()), "{name}");
 		}
+	}
+
+	#[test]
+	fn a_busy_server_says_when_to_try_again() {
+		let response = IdentityError::<()>::Busy.into_response();
+		assert_eq!(response.headers()[RETRY_AFTER], "1");
 	}
 }

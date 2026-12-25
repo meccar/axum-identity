@@ -1,6 +1,6 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-08 and R-12 are done, and the main parts of R-10, R-13, R-14 and R-18. No critical finding is open, and the only high ones left are API design and missing features. **Next:** the rest of R-10, then R-09.
+**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-10, R-13, R-14 and R-18. No critical finding is open, and the only high ones left are API design and missing features. **Next:** the rest of R-10, then R-09.
 
 The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules" and still open. The work request titled "R-10: Authentication hardening" covers SEC-3 and SEC-9, not SEC-10, SEC-18 and IMP-5.
 
@@ -175,7 +175,7 @@ Planned as a small item that would switch password reset off until R-20. Extende
 - [ ] Confirming a missing email or phone returns an error.
 - [ ] The managers use `PasswordValidator` and `LookupNormalizer`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
 - [ ] Password length counts characters, and names and passwords have maximum lengths.
-- [ ] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
+- [x] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
 
 ### R-10: Sign-in hardening (main part done)
 
@@ -187,16 +187,16 @@ Hashing runs on blocking threads with a limit. `check_password` and the other sy
 - [x] `NotAllowed` is returned only after a correct password, and never during a lockout.
 - [x] A lockout is not visible in the result.
 - [x] No manager method hashes on an async thread or holds a connection meanwhile, and dropped requests count towards the limit.
-- [ ] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers. Measured on a busy machine: 36, 37 and 60 ms, before the change 324 to 436 ms. Measure again on an idle one.
+- [x] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers. Measured: 14 to 21 ms, before the change 134 to 194 ms. On an overloaded machine it was up to 60 ms, before 436 ms.
 - [x] A weak legacy hash is upgraded even if its password fails the current policy.
 - [x] A damaged hash is an error in `verify_password`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
 - [ ] The same for hashes in a format the hasher does not support (IMP-5). Argon2 settings below a safe minimum are rejected.
 
-### R-11: Ownership checks on removal
+### R-11: Ownership checks on removal (done)
 
 **Severity:** Low · **Complexity:** S · **Depends on:** R-01 · **Closes:** SEC-17
 
-- [ ] Removing a claim or login requires the user ID, and does nothing when it belongs to someone else.
+- [x] Removing a claim or login requires the user ID, and does nothing when it belongs to someone else.
 
 ## Milestone 2: Consistent storage
 
@@ -314,7 +314,8 @@ Uses the tokens of R-08, with new purposes.
 - [ ] Sign-in sets an `HttpOnly`, `Secure`, `SameSite` cookie, and state-changing requests are protected against CSRF.
 - [x] Sign-out makes a session unusable, and a changed or expired token gives 401.
 - [x] Changing the password ends all sessions at once.
-- [ ] `is_persistent` takes effect, and a session can end after a time without use.
+- [x] A session can end after a time without use.
+- [ ] `is_persistent` takes effect.
 - [x] `RequiresTwoFactor` never creates a session.
 - [x] An extractor gives handlers the current user.
 

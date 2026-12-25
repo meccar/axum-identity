@@ -1,3 +1,5 @@
+use crate::core::normalization::normalize;
+
 /// Normalizes usernames and email addresses before persistence and lookup.
 ///
 /// ```
@@ -12,16 +14,17 @@ pub trait LookupNormalizer: Send + Sync {
 	fn normalize_email(&self, email: &str) -> String;
 }
 
-/// The uppercase-invariant lookup normalizer.
+/// Ignores case and surrounding ASCII whitespace, like `IdentityManager`. A letter outside ASCII is never
+/// treated as an ASCII one, so `m\u{131}ke@example.com` is not `mike@example.com`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct UpperInvariantLookupNormalizer;
 
 impl LookupNormalizer for UpperInvariantLookupNormalizer {
 	fn normalize_user_name(&self, user_name: &str) -> String {
-		user_name.trim().to_uppercase()
+		normalize(user_name)
 	}
 
 	fn normalize_email(&self, email: &str) -> String {
-		email.trim().to_uppercase()
+		normalize(email)
 	}
 }

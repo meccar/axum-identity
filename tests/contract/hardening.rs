@@ -245,6 +245,8 @@ struct WaitingHasher {
 	inner: Argon2PasswordHasher,
 	/// How many calls are waiting, and how many may go on.
 	state: Arc<(Mutex<(usize, usize)>, Condvar)>,
+	/// How long a call waits before it reports a blocked runtime.
+	limit: Duration,
 }
 
 impl WaitingHasher {
@@ -252,6 +254,7 @@ impl WaitingHasher {
 		Self {
 			inner: fast_hasher(),
 			state: Arc::default(),
+			limit: Duration::from_secs(5),
 		}
 	}
 
@@ -259,9 +262,8 @@ impl WaitingHasher {
 		let (state, changed) = &*self.state;
 		let mut state = state.lock().unwrap();
 		state.0 += 1;
-		let limit = Duration::from_secs(5);
 		let (mut state, timeout) = changed
-			.wait_timeout_while(state, limit, |state| state.1 == 0)
+			.wait_timeout_while(state, self.limit, |state| state.1 == 0)
 			.unwrap();
 		state.0 -= 1;
 		if timeout.timed_out() {
@@ -368,6 +370,11 @@ async fn no_operation_hashes_on_the_async_thread_or_holds_a_connection() {
 	assert!(!never_blocks(&db, &hasher, 1, check).await.unwrap());
 	let hash = users.hash_password_async(PASSWORD);
 	let hash = never_blocks(&db, &hasher, 1, hash).await.unwrap();
+	let session = sign_in.create_session(&alice).await.unwrap();
+	let confirm = sign_in.confirm_password(session.expose(), OTHER_PASSWORD);
+	let session = never_blocks(&db, &hasher, 1, confirm).await.unwrap();
+	let change = sign_in.change_password(session.expose(), OTHER_PASSWORD, PASSWORD);
+	never_blocks(&db, &hasher, 2, change).await.unwrap();
 	let verify = users.verify_password_async(PASSWORD, &hash);
 	let result = never_blocks(&db, &hasher, 1, verify).await.unwrap();
 	assert_eq!(result, PasswordVerificationResult::Success);
@@ -461,4 +468,187 @@ async fn only_so_many_passwords_are_hashed_at_once() {
 	let results = tasks.join_all().await;
 	assert_eq!(results, [SignInResult::InvalidCredentials; 6]);
 	assert_eq!(hasher.waiting(), 0, "the abandoned queue is gone");
+}
+
+/// A full queue must refuse everyone alike, at once, and count nothing.
+#[tokio::test]
+async fn a_full_queue_refuses_known_and_unknown_users_alike() {
+	let db = db!(migrated());
+	users_in_every_state(&db).await;
+	register(&db, "damaged").await;
+	sqlx::raw_sql(
+		"UPDATE user_accounts SET password_hash = '$argon2id$' WHERE user_name = 'damaged'",
+	)
+	.execute(&db.pool)
+	.await
+	.unwrap();
+	let mut hasher = WaitingHasher::new();
+	// Longer than all attempts below together, even on a busy machine: the queue has to stay full.
+	hasher.limit = Duration::from_secs(120);
+	let mut options = IdentityOptions::default();
+	options.hashing.max_concurrent = 1;
+	// So one call that has started fills it. How many may wait is tested in `hashing.rs`.
+	options.hashing.max_waiting = 0;
+	let sign_in = manager(&db, hasher.clone(), options);
+	let users = sign_in.identity_manager();
+	let mut before = users.find_by_name("confirmed").await.unwrap().unwrap();
+	let session = sign_in.create_session(&before).await.unwrap();
+	let other = sign_in.clone();
+	let running =
+		tokio::spawn(async move { other.password_sign_in("nobody", "wrong", true).await });
+	hasher.started(1).await;
+	for name in [
+		"nobody",
+		"confirmed",
+		"unconfirmed",
+		"guessed",
+		"banned",
+		"external",
+		"damaged",
+	] {
+		for password in ["wrong", PASSWORD] {
+			let attempt = sign_in.authenticate(name, password, true);
+			let attempt = tokio::time::timeout(Duration::from_secs(30), attempt).await;
+			let error = attempt.expect("an answer at once").unwrap_err();
+			assert!(matches!(error, IdentityError::Busy), "{name}: {error}");
+		}
+	}
+	for _ in 0..6 {
+		let error = sign_in.confirm_password(session.expose(), "wrong").await;
+		assert!(matches!(error, Err(IdentityError::Busy)), "{error:?}");
+	}
+	let error = users
+		.change_password(&mut before, PASSWORD, OTHER_PASSWORD)
+		.await;
+	assert!(matches!(error, Err(IdentityError::Busy)), "{error:?}");
+	hasher.release(1);
+	let result = running.await.unwrap();
+	assert_eq!(result.unwrap(), SignInResult::InvalidCredentials);
+	let after = users.find_by_name("confirmed").await.unwrap().unwrap();
+	assert_eq!(after, before, "nothing was counted or changed");
+	hasher.release(2);
+	let attempt = sign_in.authenticate("confirmed", PASSWORD, true).await;
+	assert_eq!(attempt.unwrap().result, SignInResult::Success);
+	// The refused ones were not counted in the session either.
+	let renewed = sign_in.confirm_password(session.expose(), PASSWORD).await;
+	assert!(renewed.is_ok(), "{renewed:?}");
+}
+
+/// Records which password each call to the hasher is about.
+#[derive(Clone)]
+struct RecordingHasher {
+	inner: WaitingHasher,
+	passwords: Arc<Mutex<Vec<String>>>,
+}
+
+impl PasswordHasher for RecordingHasher {
+	fn hash_password(&self, password: &str) -> Result<String, String> {
+		self.passwords.lock().unwrap().push(password.into());
+		self.inner.hash_password(password)
+	}
+
+	fn verify_password(
+		&self,
+		password: &str,
+		password_hash: &str,
+	) -> Result<PasswordVerificationResult, String> {
+		self.passwords.lock().unwrap().push(password.into());
+		self.inner.verify_password(password, password_hash)
+	}
+}
+
+/// Two steps are needed for a damaged hash. If it gave up its place between them, others could take
+/// it, and only a user who exists would then be refused as `Busy`.
+#[tokio::test]
+async fn a_damaged_hash_keeps_its_place_in_the_queue() {
+	let db = db!(migrated());
+	register(&db, "damaged").await;
+	sqlx::raw_sql("UPDATE user_accounts SET password_hash = '$argon2id$'")
+		.execute(&db.pool)
+		.await
+		.unwrap();
+	let hasher = RecordingHasher {
+		inner: WaitingHasher::new(),
+		passwords: Arc::default(),
+	};
+	let mut options = IdentityOptions::default();
+	options.hashing.max_concurrent = 1;
+	let sign_in = manager(&db, hasher.clone(), options);
+	let mut attempts = JoinSet::new();
+	for (name, password) in [("damaged", "first"), ("nobody", "second")] {
+		let sign_in = sign_in.clone();
+		attempts.spawn(async move { sign_in.password_sign_in(name, password, true).await });
+		hasher.inner.started(1).await;
+		// Long enough for the second to reach the queue.
+		tokio::time::sleep(Duration::from_millis(200)).await;
+	}
+	hasher.inner.release(3);
+	for result in attempts.join_all().await {
+		assert_eq!(result.unwrap(), SignInResult::InvalidCredentials);
+	}
+	let passwords = hasher.passwords.lock().unwrap().clone();
+	assert_eq!(passwords, ["first", "first", "second"]);
+}
+
+/// A flood of sign-ins may keep others from signing in, but not from anything else.
+#[cfg(feature = "web")]
+#[tokio::test]
+async fn a_full_queue_is_a_503_and_other_routes_answer() {
+	use axum::body::Body;
+	use axum::extract::State;
+	use axum::http::{Request, StatusCode, header};
+	use axum::middleware::from_fn_with_state;
+	use axum::routing::{get, post};
+	use axum_identity::web::auth::{AuthenticatedUser, authenticate};
+	use tower::ServiceExt;
+
+	type SignIn = SignInWith<WaitingHasher>;
+	async fn login(
+		State(sign_in): State<SignIn>,
+		name: String,
+	) -> Result<&'static str, IdentityError<sqlx::Error>> {
+		sign_in.password_sign_in(&name, "wrong", true).await?;
+		Ok("answered")
+	}
+	async fn me(AuthenticatedUser(user): AuthenticatedUser) -> String {
+		user.id().clone()
+	}
+
+	let db = db!(migrated());
+	let alice = register(&db, "alice").await;
+	let mut hasher = WaitingHasher::new();
+	hasher.limit = Duration::from_secs(120);
+	let mut options = IdentityOptions::default();
+	options.hashing.max_concurrent = 1;
+	options.hashing.max_waiting = 0;
+	let sign_in = manager(&db, hasher.clone(), options);
+	let token = sign_in.create_session(&alice).await.unwrap();
+	let app = axum::Router::new()
+		.route("/login", post(login))
+		.route("/me", get(me))
+		.layer(from_fn_with_state(sign_in.clone(), authenticate::<SignIn>))
+		.with_state(sign_in);
+	let login = |name: &'static str| {
+		let request = Request::post("/login").body(Body::from(name)).unwrap();
+		app.clone().oneshot(request)
+	};
+	let first = tokio::spawn(login("nobody"));
+	hasher.started(1).await;
+	let mut bodies = Vec::new();
+	for name in ["alice", "nobody"] {
+		let response = login(name).await.unwrap();
+		assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+		assert_eq!(response.headers()[header::RETRY_AFTER], "1");
+		let body = axum::body::to_bytes(response.into_body(), 4096).await;
+		bodies.push(body.unwrap());
+	}
+	assert_eq!(bodies[0], bodies[1]);
+	let request = Request::get("/me")
+		.header(header::AUTHORIZATION, format!("Bearer {}", token.expose()))
+		.body(Body::empty())
+		.unwrap();
+	let response = app.clone().oneshot(request).await.unwrap();
+	assert_eq!(response.status(), StatusCode::OK);
+	hasher.release(1);
+	assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
 }

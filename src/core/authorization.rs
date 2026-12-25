@@ -4,6 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use crate::core::entities::{UserAccount, UserClaim, normalize_role_name};
+use crate::core::session::SessionInfo;
 
 /// The signed-in user, with the roles and claims stored for them when the session was checked.
 ///
@@ -15,6 +16,7 @@ pub struct Principal<TId> {
 	email: Option<String>,
 	roles: Vec<String>,
 	claims: Vec<(String, String)>,
+	session: Option<SessionInfo>,
 }
 
 impl<TId: Clone> Principal<TId> {
@@ -30,7 +32,15 @@ impl<TId: Clone> Principal<TId> {
 				.into_iter()
 				.filter_map(|claim| claim.claim_type.zip(claim.claim_value))
 				.collect(),
+			session: None,
 		}
+	}
+
+	/// Adds the session by which the user is signed in.
+	#[must_use]
+	pub fn with_session(mut self, session: SessionInfo) -> Self {
+		self.session = Some(session);
+		self
 	}
 }
 
@@ -60,6 +70,12 @@ impl<TId> Principal<TId> {
 	#[must_use]
 	pub fn claims(&self) -> &[(String, String)] {
 		&self.claims
+	}
+
+	/// The session of this request, if the authenticator told.
+	#[must_use]
+	pub fn session(&self) -> Option<&SessionInfo> {
+		self.session.as_ref()
 	}
 
 	/// Whether the user has the role with this name. Names are compared like everywhere else, by

@@ -1,11 +1,14 @@
 use subtle::ConstantTimeEq;
+use ulid::Ulid;
 
 use crate::core::abstractions::authorization_store::AuthorizationStore;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
-use crate::core::abstractions::security_token_store::SecurityTokenStore;
 use crate::core::abstractions::session_authenticator::SessionAuthenticator;
+use crate::core::abstractions::session_store::{
+	IdleExtension, NewSession, SessionPasswordChange, SessionRenewal, SessionStore, StoredSession,
+};
 use crate::core::abstractions::sign_in_manager::{SignInResult, TSignInManager};
 use crate::core::abstractions::user_account_store::{SignInCompletion, UserAccountStore};
 use crate::core::abstractions::{PasswordHasher, PasswordVerificationResult};
@@ -14,12 +17,16 @@ use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
 use crate::core::errors::IdentityError;
 use crate::core::security_token::{SecretToken, TokenPurpose, hash_token};
+use crate::core::session::{AuthMethod, SessionInfo, SessionStart, format_methods};
 use crate::infra::security::Argon2PasswordHasher;
 
 use super::{IdentityManager, UserAccountManager};
 
 /// How often to start again when the user changes during a sign-in.
 const MAX_TRIES: usize = 3;
+
+/// How many wrong passwords end a session.
+const MAX_SESSION_ATTEMPTS: i32 = 5;
 
 type StoreError<TId, TStore> = <TStore as Repository<UserAccount<TId>>>::Error;
 
@@ -134,7 +141,9 @@ where
 	///
 	/// # Errors
 	/// Returns [`IdentityError::ConcurrencyFailure`] if the user kept changing during the
-	/// attempt, or an error if the store or the password hasher fails.
+	/// attempt, or an error if the store or the password hasher fails. [`IdentityError::Busy`] means
+	/// that too many passwords are waiting: nothing was checked or counted, and it says nothing about
+	/// the user.
 	pub async fn authenticate(
 		&self,
 		user_name: &str,
@@ -157,7 +166,11 @@ where
 			};
 			let verification = match (&user.password_hash, checked.take()) {
 				(Some(hash), Some((old, result))) if *hash == old => result,
-				(Some(hash), _) => self.verify(password, hash, &mut damaged).await?,
+				(Some(hash), _) => {
+					let result = self.manager.verify_or_pretend(password, hash).await?;
+					damaged = result.is_none();
+					result.unwrap_or(PasswordVerificationResult::Failed)
+				}
 				(None, before) => {
 					if before.is_none() {
 						self.manager.pretend_to_verify(password).await?;
@@ -210,24 +223,6 @@ where
 			checked = user.password_hash.map(|hash| (hash, verification));
 		}
 		Err(IdentityError::ConcurrencyFailure)
-	}
-
-	/// Checks a password. A stored hash that cannot be read counts as a wrong password and takes as
-	/// long, because an error would show that the user exists. If the hasher does not work at all,
-	/// this fails, as it does for an unknown user.
-	async fn verify(
-		&self,
-		password: &str,
-		hash: &str,
-		damaged: &mut bool,
-	) -> Result<PasswordVerificationResult, IdentityError<StoreError<TId, TStore>>> {
-		let result = self.manager.verify_password_async(password, hash).await;
-		*damaged = result.is_err();
-		if *damaged {
-			self.manager.pretend_to_verify(password).await?;
-			return Ok(PasswordVerificationResult::Failed);
-		}
-		result
 	}
 
 	/// Refuses an attempt that counts for nobody, with the statements that a wrong password needs.
@@ -314,7 +309,7 @@ where
 impl<TId, TStore, H> SignInManager<TId, TStore, H>
 where
 	TId: IdentityId,
-	TStore: SecurityTokenStore<TId>,
+	TStore: SessionStore<TId>,
 	H: PasswordHasher + Clone + 'static,
 {
 	/// Starts a session for a user who has just proved who they are, and returns its token.
@@ -322,7 +317,11 @@ where
 	/// Pass the user returned by [`Self::authenticate`]. The session ends after
 	/// `TokenOptions::session_lifetime_secs`, or as soon as it is revoked, the password, email
 	/// address, two-factor setting or security stamp changes, an administrator locks the user, or the
-	/// user is deleted. An automatic lockout does not matter here.
+	/// user is deleted. With `TokenOptions::session_idle_secs`, it also ends when it is not used for so
+	/// long. An automatic lockout does not matter here.
+	///
+	/// The session says neither when nor how the user signed in, because this method cannot know.
+	/// [`Self::create_session_with`] records both.
 	///
 	/// This does not check a password. Never call it with a user found by name alone.
 	///
@@ -335,7 +334,24 @@ where
 		&self,
 		user: &UserAccount<TId>,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		self.issue_session(user, false).await
+		self.issue_session(user, None, false).await
+	}
+
+	/// Like [`Self::create_session`], and records that the user has just passed `start.methods`.
+	/// [`Principal::session`] shows them.
+	///
+	/// If two-factor is on, the methods must include [`AuthMethod::SecondFactor`]. The host vouches for
+	/// them: see [`Self::create_session_after_two_factor`] for what that takes.
+	///
+	/// # Errors
+	/// The same as [`Self::create_session`].
+	pub async fn create_session_with(
+		&self,
+		user: &UserAccount<TId>,
+		start: SessionStart,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		let second_factor = start.methods.contains(&AuthMethod::SecondFactor);
+		self.issue_session(user, Some(&start), second_factor).await
 	}
 
 	/// Like [`Self::create_session`], for a user whose password **and** second factor the host has
@@ -351,12 +367,13 @@ where
 		&self,
 		user: &UserAccount<TId>,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		self.issue_session(user, true).await
+		self.issue_session(user, None, true).await
 	}
 
 	async fn issue_session(
 		&self,
 		user: &UserAccount<TId>,
+		start: Option<&SessionStart>,
 		two_factor_verified: bool,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
 		let stored = self.read_current(user).await?;
@@ -367,13 +384,227 @@ where
 		if !self.can_sign_in(&stored)? || (stored.two_factor_enabled && !two_factor_verified) {
 			return Err(IdentityError::NotAllowed);
 		}
-		let lifetime = self.manager.options().token.session_lifetime_secs;
-		self.manager
-			.issue_token(user, TokenPurpose::Session, lifetime)
-			.await
+		let options = &self.manager.options().token;
+		let now = IdentityManager::<TId, TStore, H>::seconds_since_epoch();
+		let after = |seconds| now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
+		let methods = start.and_then(|start| format_methods(&start.methods));
+		let token = SecretToken::generate();
+		let issued = match user.security_stamp.as_deref() {
+			Some(security_stamp) => {
+				let session = NewSession {
+					token_hash: &hash_token(TokenPurpose::Session, token.expose()),
+					user_id: &user.id,
+					security_stamp,
+					session_id: &Ulid::generate().to_string(),
+					created_at: now,
+					expires_at: after(options.session_lifetime_secs),
+					// Without a method, nothing is known about the proof, so nor is its time.
+					authenticated_at: methods.is_some().then_some(now),
+					auth_methods: methods.as_deref(),
+					idle_expires_at: (options.session_idle_secs > 0)
+						.then(|| after(options.session_idle_secs)),
+				};
+				let issued = self.store().issue_session(session).await;
+				issued.map_err(IdentityError::Store)?
+			}
+			None => false,
+		};
+		if issued {
+			Ok(token)
+		} else {
+			Err(self.manager.why_not_issued(&user.id).await?)
+		}
 	}
 
-	/// Returns the owner of a session, or `None` if the session is not valid.
+	fn store(&self) -> &TStore {
+		self.manager.manager().store()
+	}
+
+	/// Returns a live session, and records its use if it has an idle limit.
+	async fn use_session(
+		&self,
+		token_hash: &str,
+	) -> Result<Option<StoredSession<TId>>, IdentityError<StoreError<TId, TStore>>> {
+		let now = IdentityManager::<TId, TStore, H>::seconds_since_epoch();
+		let found = self.store().find_session(token_hash, now).await;
+		// The store checks an administrator's lockout too. A custom one might not.
+		let Some(session) = found.map_err(IdentityError::Store)?.filter(|session| {
+			!IdentityManager::<TId, TStore, H>::is_locked_by_administrator(&session.user)
+		}) else {
+			return Ok(None);
+		};
+		let idle = self.manager.options().token.session_idle_secs;
+		let idle = i64::try_from(idle).unwrap_or(i64::MAX);
+		if idle > 0
+			&& let Some(limit) = session.idle_expires_at
+		{
+			let idle_expires_at = now.saturating_add(idle);
+			let only_before = idle_expires_at - idle / 10;
+			if limit < only_before {
+				let extension = IdleExtension {
+					now,
+					idle_expires_at,
+					only_before,
+				};
+				// The session was valid for this request. A failure only makes it end sooner.
+				let _ = self.store().extend_session(token_hash, extension).await;
+			}
+		}
+		Ok(Some(session))
+	}
+
+	/// Checks the password of the user who owns a session, for a sensitive action.
+	///
+	/// The attempt is counted first, in the session: whoever has stolen one must not be able to try
+	/// passwords with it, not even in parallel. The last one allowed ends the session if it is wrong.
+	/// Strangers cannot cause that, and failed sign-ins do not count here.
+	async fn check_password_in_session(
+		&self,
+		token_hash: &str,
+		password: &str,
+	) -> Result<StoredSession<TId>, IdentityError<StoreError<TId, TStore>>> {
+		let session = self.use_session(token_hash).await?;
+		let session = session.ok_or(IdentityError::InvalidToken)?;
+		let Some(password_hash) = &session.user.password_hash else {
+			return Err(IdentityError::PasswordMismatch);
+		};
+		// Before counting: a full queue must not use up an attempt.
+		let place = self.manager.enter_queue()?;
+		let now = IdentityManager::<TId, TStore, H>::seconds_since_epoch();
+		let store = self.store();
+		if !store
+			.count_session_attempt(token_hash, now, MAX_SESSION_ATTEMPTS)
+			.await
+			.map_err(IdentityError::Store)?
+		{
+			// Five requests may have been given up before their check ended.
+			self.end_exhausted_session(token_hash).await?;
+			return Err(IdentityError::InvalidToken);
+		}
+		match self.manager.verify_at(place, password, password_hash).await {
+			Ok(PasswordVerificationResult::Failed) => {
+				self.end_exhausted_session(token_hash).await?;
+				Err(IdentityError::PasswordMismatch)
+			}
+			// The attempt stays counted until the session has its new token.
+			Ok(_) => Ok(session),
+			Err(error) => {
+				// Only this one. If it cleared the count, a hasher that refuses some passwords would
+				// allow endless guessing.
+				let _ = store.uncount_session_attempt(token_hash).await;
+				Err(error)
+			}
+		}
+	}
+
+	async fn end_exhausted_session(
+		&self,
+		token_hash: &str,
+	) -> Result<(), IdentityError<StoreError<TId, TStore>>> {
+		let ended = self
+			.store()
+			.end_exhausted_session(token_hash, MAX_SESSION_ATTEMPTS)
+			.await;
+		ended.map(drop).map_err(IdentityError::Store)
+	}
+
+	/// Asks a signed-in user for the password again, before something sensitive. Returns a new token
+	/// for the same session; the old one stops working.
+	///
+	/// [`Principal::session`] then says that the user has just proved who they are **with a password**.
+	/// That replaces what it said before, so a second factor from the sign-in no longer counts.
+	/// The session still ends when it would have.
+	///
+	/// Five wrong passwords end the session.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or another request changed
+	/// its token meanwhile; [`IdentityError::PasswordMismatch`]; [`IdentityError::Busy`], which counts
+	/// nothing; or a hashing or store error.
+	pub async fn confirm_password(
+		&self,
+		session: &str,
+		password: &str,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		let old_token_hash = hash_token(TokenPurpose::Session, session);
+		let checked = self
+			.check_password_in_session(&old_token_hash, password)
+			.await?;
+		let token = SecretToken::generate();
+		let methods = format_methods(&[AuthMethod::Password]);
+		let renewal = SessionRenewal {
+			user_id: &checked.user.id,
+			// A live session has the stamp of its user, so there is one.
+			security_stamp: checked.user.security_stamp.as_deref().unwrap_or_default(),
+			old_token_hash: &old_token_hash,
+			new_token_hash: &hash_token(TokenPurpose::Session, token.expose()),
+			now: IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
+			auth_methods: methods.as_deref(),
+		};
+		let renewed = self.store().renew_session(renewal).await;
+		if renewed.map_err(IdentityError::Store)? {
+			Ok(token)
+		} else {
+			Err(IdentityError::InvalidToken)
+		}
+	}
+
+	/// Changes the password of the user who owns a session, and returns a new token for this session.
+	/// Every other session and reset token of the user stops working.
+	///
+	/// Prefer it to [`TIdentityManager::change_password`], which counts no wrong passwords. Here, five
+	/// of them end the session, so a stolen one is of no use for guessing.
+	///
+	/// The session keeps its ID, its end and what it says about the sign-in. The new password, the end
+	/// of the other sessions and the new token are stored together, or not at all.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::PasswordValidation`] if the new password is refused, which counts
+	/// nothing; [`IdentityError::InvalidToken`] if the session is not valid, or the user changed
+	/// meanwhile; [`IdentityError::PasswordMismatch`] if the current password is wrong;
+	/// [`IdentityError::Busy`]; or a hashing or store error.
+	pub async fn change_password(
+		&self,
+		session: &str,
+		current_password: &str,
+		new_password: &str,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		self.manager.validate_password(new_password)?;
+		let old_token_hash = hash_token(TokenPurpose::Session, session);
+		let checked = self
+			.check_password_in_session(&old_token_hash, current_password)
+			.await?;
+		let password_hash = match self.manager.hash_unchecked(new_password).await {
+			Ok(hash) => hash,
+			Err(error) => {
+				// The current password was right, and nothing changed.
+				let _ = self.store().uncount_session_attempt(&old_token_hash).await;
+				return Err(error);
+			}
+		};
+		let token = SecretToken::generate();
+		let user = &checked.user;
+		let change = SessionPasswordChange {
+			user_id: &user.id,
+			// A live session has the stamp of its user, so there is one.
+			old_security_stamp: user.security_stamp.as_deref().unwrap_or_default(),
+			old_token_hash: &old_token_hash,
+			now: IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
+			new_token_hash: &hash_token(TokenPurpose::Session, token.expose()),
+			password_hash: &password_hash,
+			security_stamp: &Ulid::generate().to_string(),
+			concurrency_stamp: &Ulid::generate().to_string(),
+		};
+		let changed = self.store().change_password_in_session(change).await;
+		if changed.map_err(IdentityError::Store)? {
+			Ok(token)
+		} else {
+			Err(IdentityError::InvalidToken)
+		}
+	}
+
+	/// Returns the owner of a session, or `None` if the session is not valid. Counts as a use of the
+	/// session, for `TokenOptions::session_idle_secs`.
 	///
 	/// # Errors
 	/// Returns an error if the store fails. Treat that as not signed in.
@@ -381,19 +612,10 @@ where
 		&self,
 		token: &str,
 	) -> Result<Option<UserAccount<TId>>, IdentityError<StoreError<TId, TStore>>> {
-		let owner = self
-			.manager
-			.manager()
-			.store()
-			.find_token_owner(
-				&hash_token(TokenPurpose::Session, token),
-				TokenPurpose::Session,
-				IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
-			)
-			.await
-			.map_err(IdentityError::Store)?;
-		Ok(owner
-			.filter(|user| !IdentityManager::<TId, TStore, H>::is_locked_by_administrator(user)))
+		let session = self
+			.use_session(&hash_token(TokenPurpose::Session, token))
+			.await?;
+		Ok(session.map(|session| session.user))
 	}
 
 	/// Signs out: ends one session. Returns `false` if there was none.
@@ -434,7 +656,7 @@ where
 impl<TId, TStore, H> SessionAuthenticator for SignInManager<TId, TStore, H>
 where
 	TId: IdentityId,
-	TStore: SecurityTokenStore<TId> + AuthorizationStore<TId> + Clone + 'static,
+	TStore: SessionStore<TId> + AuthorizationStore<TId> + Clone + 'static,
 	H: PasswordHasher + Clone + 'static,
 {
 	type Id = TId;
@@ -446,17 +668,27 @@ where
 		&self,
 		token: &str,
 	) -> Result<Option<Principal<TId>>, IdentityError<Self::Error>> {
-		let Some(user) = self.find_session_user(token).await? else {
+		let token_hash = hash_token(TokenPurpose::Session, token);
+		let Some(session) = self.use_session(&token_hash).await? else {
 			return Ok(None);
 		};
+		let user = session.user;
 		let store = self.manager.manager().store();
 		let roles = store.find_role_names(&user.id).await;
 		let claims = store.find_claims(&user.id).await;
-		Ok(Some(Principal::new(
-			&user,
-			roles.map_err(IdentityError::Store)?,
-			claims.map_err(IdentityError::Store)?,
-		)))
+		Ok(Some(
+			Principal::new(
+				&user,
+				roles.map_err(IdentityError::Store)?,
+				claims.map_err(IdentityError::Store)?,
+			)
+			.with_session(SessionInfo::new(
+				session.session_id,
+				session.authenticated_at,
+				session.auth_methods.as_deref(),
+				session.expires_at,
+			)),
+		))
 	}
 }
 

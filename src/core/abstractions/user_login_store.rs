@@ -7,8 +7,10 @@ pub trait UserLoginStore<TId: IdentityId>: Repository<UserLogin<TId>> {
 		&self,
 		login: &UserLogin<TId>,
 	) -> impl std::future::Future<Output = Result<(), <Self as Repository<UserLogin<TId>>>::Error>> + Send;
+	/// Removes one external login if it belongs to this user, in one statement.
 	fn remove_login(
 		&self,
+		user_id: &TId,
 		login_provider: &str,
 		provider_key: &str,
 	) -> impl std::future::Future<Output = Result<bool, <Self as Repository<UserLogin<TId>>>::Error>>

@@ -48,9 +48,10 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Two-factor flag | ⚠️ | Yes | No session is issued until the host, which has to check the second factor itself, calls `create_session_after_two_factor` |
 | TOTP, recovery codes, remembered device | ❌ | - | |
 | Passkeys | ❌ | - | |
-| External login records | ⚠️ | Yes, also in parallel | Storage only; no owner check on removal (SEC-17) |
+| External login records | ⚠️ | Yes, also in parallel | Storage only |
 | External login sign-in (OAuth/OIDC) | ❌ | - | |
-| Sessions as bearer tokens | ✅ | Yes | Absolute expiry; no idle timeout or renewal |
+| Sessions as bearer tokens | ✅ | Yes | Absolute limit, and an idle limit that is off by default. The time and method of the sign-in are recorded |
+| Asking for the password again | ⚠️ | Yes, also in parallel | `confirm_password`, limited to five wrong ones. Nothing requires a fresh proof yet |
 | Cookie authentication | ❌ | - | |
 | Security stamp validation | ✅ | Yes | On every use of a session. `validate_security_stamp` for hosts with their own |
 | Sign-out, here or everywhere | ✅ | Yes | |
@@ -64,7 +65,7 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Find role by name | ✅ | Yes | Whatever its case |
 | User-role assignment | ✅ | Yes | By role ID |
 | `is_in_role`, assignment by name, batches | ❌ | - | |
-| User claims add, list, remove | ✅ | Yes | Removal is by claim ID, not type and value (SEC-17) |
+| User claims add, list, remove | ✅ | Yes | Removal is by user and claim ID, not type and value |
 | Replace claim, users for claim | ❌ | - | |
 | Role claims | ❌ | - | No entity or table |
 | Claims principal | ✅ | Yes | `Principal`: ID, name, email, roles, claims. Role names match whatever their case, claims exactly |

@@ -77,7 +77,7 @@ The duplicate checks are separate queries, so a concurrent insert is caught by t
 5. If that matches no row, the user changed during hashing: start again from step 1, at most 3 times, then return `ConcurrencyFailure`. The same hash is not verified twice.
 6. Confirmation required but missing: `NotAllowed`. Only after step 4, because it confirms the password.
 
-Hashing runs on Tokio's blocking threads, at most `hashing.max_concurrent` at a time for a manager and its clones (`services/identity/hashing.rs`). No database connection is held meanwhile.
+Hashing runs on Tokio's blocking threads, at most `hashing.max_concurrent` at a time for a manager and its clones, and `hashing.max_waiting` more may wait (`services/identity/hashing.rs`). The next gets `Busy`. No database connection is held meanwhile.
 
 `password_sign_in` does the same and returns only the result. `authenticate` also returns the user that was verified, which a host needs for a session: see [SEC-5](security-model.md). Neither issues a session: that is the next step. `sign_in` ignores `is_persistent`.
 
@@ -99,9 +99,9 @@ sequenceDiagram
     H-->>C: 200, or 401 / 403 from the extractor or authorize
 ```
 
-1. `create_session(&user)` checks the user again and stores the hash of a new random token.
-2. `find_session_user` accepts a token only if it has not expired, was issued under the user's current security stamp, and no administrator has locked the user.
-3. `authenticate` looks up the user on every request that carries a token: three queries. This is the price of revocations and role changes that apply at once; nothing is cached.
+1. `create_session_with(&user, start)` checks the user again and stores the hash of a new random token, when and how the user signed in, and an idle limit if there is one. `create_session` leaves the time and methods unknown.
+2. `find_session_user` accepts a token only if it has passed neither of its limits, was issued under the user's current security stamp, and no administrator has locked the user.
+3. `authenticate` looks up the user on every request that carries a token: three queries. With an idle limit, a write is added at most once per tenth of it. This is the price of revocations and role changes that apply at once; nothing is cached.
 4. It never refuses a request for a bad token. `AuthenticatedUser` and `authorize` do. A database error is a 500, and the route does not run.
 
 | Decision | Reason |
@@ -111,6 +111,15 @@ sequenceDiagram
 | The middleware's request extension has a private type | No other code can mark a request as signed in, and a missing layer means 401 |
 | Bearer header, no cookie | A browser never sends it by itself, so CSRF does not arise. Cookies are R-24 |
 | Policies see only the user | Rules about a record need the record, so they belong in the handler |
+
+### Proving one's identity again
+
+`confirm_password` and `change_password` of `SignInManager` work inside a session:
+
+1. Read the live session and its user, and take a place in the hashing queue. A full queue ends it here, uncounted.
+2. Count the attempt in the session, in one statement that refuses the sixth. Only then check the password.
+3. Wrong: the fifth deletes the session. A hasher that fails gives back this one attempt.
+4. One transaction locks or changes the user first and then gives the session a new token and a count of zero, on the condition that both are as they were. The new security stamp ends all other sessions.
 
 ### Password reset
 
@@ -133,7 +142,7 @@ Instances may call it at the same time. SQLite takes the write lock when a migra
 | To customize | Implement | Limits |
 | --- | --- | --- |
 | Password hashing | `PasswordHasher` | Synchronous. The managers call it on blocking threads, so it may take its time, and must not need the async runtime |
-| Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset, sessions) and `AuthorizationStore` (roles in the principal) | All nine `Repository` methods are required |
+| Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset), `SessionStore` (sessions) and `AuthorizationStore` (roles in the principal) | All nine `Repository` methods are required |
 | Authorization rule | `Policy::new` | Synchronous; sees only the principal |
 | Session check for Axum | `SessionAuthenticator` | One per application |
 | ID type | `IdentityId` (and `DbId<DB>` for the SQL stores) | The column types suit text IDs |

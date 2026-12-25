@@ -39,10 +39,13 @@ where
 
 	async fn remove_login(
 		&self,
+		user_id: &TId,
 		login_provider: &str,
 		provider_key: &str,
 	) -> Result<bool, Self::Error> {
-		self.store.remove_login(login_provider, provider_key).await
+		self.store
+			.remove_login(user_id, login_provider, provider_key)
+			.await
 	}
 
 	async fn get_logins(&self, user_id: &TId) -> Result<Vec<UserLogin<TId>>, Self::Error> {

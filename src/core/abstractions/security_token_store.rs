@@ -9,7 +9,8 @@ use crate::core::security_token::TokenPurpose;
 
 type StoreError<TId, S> = <S as Repository<UserAccount<TId>>>::Error;
 
-/// Stores password reset tokens and sessions.
+/// Stores password reset tokens and sessions. [`SessionStore`](super::session_store::SessionStore) adds
+/// what only sessions need.
 ///
 /// It extends the user store because a token is only as good as the user's security stamp: both
 /// have to be checked in one statement. A token is *live* while it has not expired and the user
@@ -24,7 +25,7 @@ pub trait SecurityTokenStore<TId: IdentityId>: UserAccountStore<TId> {
 		token: NewSecurityToken<'_, TId>,
 	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
 
-	/// Returns the owner of a live token.
+	/// Returns the owner of a live token. For a session, its idle limit counts too.
 	fn find_token_owner(
 		&self,
 		token_hash: &str,
@@ -56,7 +57,7 @@ pub trait SecurityTokenStore<TId: IdentityId>: UserAccountStore<TId> {
 		purpose: TokenPurpose,
 	) -> impl Future<Output = Result<u64, StoreError<TId, Self>>> + Send;
 
-	/// Deletes every token that has expired, and returns how many there were.
+	/// Deletes every token that has expired, and every session past its idle limit, and returns how many there were.
 	fn delete_expired_tokens(
 		&self,
 		now: i64,

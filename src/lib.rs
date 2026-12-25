@@ -24,6 +24,7 @@ pub use crate::core::entities::{
 };
 pub use crate::core::errors::{IdentityError, IdentityErrorDescription, IdentityResult};
 pub use crate::core::security_token::{SecretToken, TokenPurpose};
+pub use crate::core::session::{AuthMethod, SessionInfo, SessionStart};
 pub use crate::infra::identity_builder::IdentityBuilder;
 pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 
@@ -31,8 +32,8 @@ pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 pub use crate::infra::security::BcryptPasswordHasher;
 pub use crate::infra::security::{Argon2Options, Argon2PasswordHasher};
 pub use crate::services::identity::{
-	IdentityManager, RoleManager, SignInAttempt, SignInFailure, SignInManager, UserAccountManager,
-	UserClaimManager, UserLoginManager, UserRoleManager, UserTokenManager,
+	IdentityManager, RenormalizedUsers, RoleManager, SignInAttempt, SignInFailure, SignInManager,
+	UserAccountManager, UserClaimManager, UserLoginManager, UserRoleManager, UserTokenManager,
 };
 
 /// Compiles the Rust code in the README.

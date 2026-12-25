@@ -226,13 +226,25 @@ Role names match whatever their case: `admin` and `Admin` are one role. Claims m
 
 | Automatically | When you call |
 | --- | --- |
-| After `token.session_lifetime_secs` (8 hours), however active the user is | `revoke_session(token)`: sign out here |
+| After `token.session_lifetime_secs` (8 hours), however active the user is, and after `token.session_idle_secs` without use, if you set it | `revoke_session(token)`: sign out here |
 | A new, reset or removed password | `revoke_sessions(&user_id)`: sign out everywhere |
 | A changed email address or two-factor setting | `update_security_stamp(&mut user)`: also ends pending password resets |
 | An administrator's lockout, also after it is lifted | |
 | Deleting the user | |
+| The fifth wrong password in `confirm_password` or `change_password` | |
 
 An automatic lockout after failed sign-ins does not end sessions, because strangers can cause one.
+
+### Details of a session, and asking for the password again
+
+Start a session with `create_session_with(&user, SessionStart::new([AuthMethod::Password]))` to record when and how the user signed in. `Principal::session()` shows it. With `create_session`, both are unknown.
+
+| Call | Effect |
+| --- | --- |
+| `sign_in.confirm_password(token, password)` | Before something sensitive. The session then says that the user has just proved who they are with a password |
+| `sign_in.change_password(token, current, new)` | Changes the password and ends every other session |
+
+Both return a new token, and the old one stops working. **The crate does not yet refuse anything because a proof is old**: compare `authenticated_at()` with the current time in your handler, and treat `None` as too old.
 
 ### Password reset
 
@@ -314,8 +326,9 @@ Aggregate options with `#[serde(default)]`.
 | Option           | Default                       |
 | ---------------- | ----------------------------- |
 | `max_concurrent` | The number of available cores |
+| `max_waiting`    | `256`                         |
 
-How many passwords a manager and its clones hash at the same time, on Tokio's blocking threads. Others wait. Each takes a core and, with the default Argon2 settings, 19 MiB. Create one manager when the application starts and clone it: another manager has a limit of its own.
+How many passwords a manager and its clones hash at the same time, on Tokio's blocking threads, and how many more may wait. The next one fails at once with `IdentityError::Busy`, answered with 503. Each hash takes a core and, with the default Argon2 settings, 19 MiB. Create one manager when the application starts and clone it: another manager has a limit of its own.
 
 ### `UserOptions`
 
@@ -337,6 +350,7 @@ How many passwords a manager and its clones hash at the same time, on Tokio's bl
 | ------------------------------ | ------: |
 | `password_reset_lifetime_secs` |  `3600` |
 | `session_lifetime_secs`        | `28800` |
+| `session_idle_secs`            | `0` (no limit) |
 
 ### `IdentityConfig`
 
@@ -378,6 +392,7 @@ The following ASP.NET-style options are **Planned**:
 | `generate_password_reset_token` | `async fn generate_password_reset_token(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Issues a single-use, expiring reset token |
 | `reset_password` | `async fn reset_password(&mut UserAccount<TId>, token, new) -> Result<(), IdentityError<E>>` | Uses up the token and changes the password in one statement |
 | `delete_expired_tokens` | `async fn delete_expired_tokens() -> Result<u64, IdentityError<E>>` | Deletes rows of expired tokens and sessions |
+| `renormalize_users` | `async fn renormalize_users() -> Result<RenormalizedUsers<TId>, IdentityError<E>>` | Run [once after an upgrade](docs/upgrading.md#names-and-email-addresses) |
 
 The `_async` variants do the same as the methods of `TIdentityManager` below, without blocking the async runtime, and within `HashingOptions::max_concurrent`.
 
@@ -391,11 +406,11 @@ The methods for reset tokens need a store that implements `SecurityTokenStore`, 
 | `validate_password`                             | `fn validate_password(password) -> Result<(), IdentityError<E>>`                                  | Applies password policy                                    |
 | `validate_user_name`                            | `fn validate_user_name(name) -> Result<(), IdentityError<E>>`                                     | Applies username policy                                    |
 | `validate_email`                                | `fn validate_email(email) -> Result<(), IdentityError<E>>`                                        | Performs basic email validation                            |
-| `normalize_user_name` / `normalize_email`       | `fn normalize...(&self, value: &str) -> String`                                                   | Uppercases and trims normalized values                     |
+| `normalize_user_name` / `normalize_email`       | `fn normalize...(&self, value: &str) -> String`                                                   | Trims and uppercases. Letters outside ASCII never become ASCII |
 | `hash_password`                                 | `fn hash_password(password) -> Result<String, IdentityError<E>>`                                  | Validates and hashes a password                            |
 | `create`                                        | `async fn create(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`                | Creates and validates a user                               |
 | `check_password`                                | `fn check_password(&UserAccount<TId>, password) -> Result<bool, IdentityError<E>>`                | Checks password and lockout state                          |
-| `change_password`                               | `async fn change_password(&mut UserAccount<TId>, current, new) -> Result<(), IdentityError<E>>`   | Changes an existing password                               |
+| `change_password`                               | `async fn change_password(&mut UserAccount<TId>, current, new) -> Result<(), IdentityError<E>>`   | Changes an existing password. Counts no failures: in a session, use `SignInManager::change_password` |
 | `set_password`                                  | `async fn set_password(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`          | Replaces or adds a password                                |
 | `remove_password`                               | `async fn remove_password(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`                 | Removes the password and updates security state            |
 | `find_by_name` / `find_by_email` / `find_by_id` | `async fn find_*() -> Result<Option<UserAccount<TId>>, IdentityError<E>>`                         | Finds users by normalized name, email or ID                |
@@ -422,9 +437,12 @@ Planned methods: secure confirmation/change tokens, dedicated access-failed coun
 | `identity_manager` | `fn identity_manager(&self) -> &IdentityManager<...>`               | Returns the underlying identity manager |
 | `authenticate` | `async fn authenticate(name, password, lockout_on_failure) -> Result<SignInAttempt<TId>, IdentityError<E>>` | Like `password_sign_in`, and returns the verified user for the session |
 | `create_session` | `async fn create_session(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Starts a session for a user who has just proved who they are. Refuses users with two-factor on |
+| `create_session_with` | `async fn create_session_with(&UserAccount<TId>, SessionStart) -> Result<SecretToken, IdentityError<E>>` | The same, and records how the user signed in. With two-factor on, the methods must include `SecondFactor`, which **your** code has checked |
 | `create_session_after_two_factor` | `async fn create_session_after_two_factor(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | The same, once **your** code has checked the second factor |
 | `find_session_user` | `async fn find_session_user(token) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the owner of a valid session |
 | `authenticate_session` | `async fn authenticate_session(token) -> Result<Option<Principal<TId>>, IdentityError<E>>` | The same, with roles and claims. From the trait `SessionAuthenticator` |
+| `confirm_password` | `async fn confirm_password(token, password) -> Result<SecretToken, IdentityError<E>>` | Asks for the password again and renews the session. The fifth wrong one ends it |
+| `change_password` | `async fn change_password(token, current, new) -> Result<SecretToken, IdentityError<E>>` | Changes the password, keeps this session and ends the others. Counts like `confirm_password` |
 | `revoke_session` / `revoke_sessions` | `async fn revoke_session(token) -> Result<bool, ...>`, `revoke_sessions(&TId) -> Result<u64, ...>` | Ends one session, or all sessions of a user |
 | `validate_security_stamp` | `async fn validate_security_stamp(&TId, stamp) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the user if a session with this stamp is still valid. Only for hosts with sessions of their own |
 
@@ -436,7 +454,7 @@ Planned methods: secure confirmation/change tokens, dedicated access-failed coun
 | `sign_in`          | `async fn sign_in(&UserAccount<TId>, persistent) -> Result<SignInResult, IdentityError<E>>`               | Evaluates whether direct sign-in is allowed       |
 | `can_sign_in`      | `fn can_sign_in(&UserAccount<TId>) -> Result<bool, IdentityError<E>>`                                     | Applies configured email/phone confirmation rules |
 
-Planned: cookie sessions, sliding expiration, second-factor verification, external login sign-in, remembered 2FA client behavior.
+Planned: cookie sessions, second-factor verification, external login sign-in, remembered 2FA client behavior.
 
 ### `SignInResult`
 
@@ -474,7 +492,7 @@ Planned: `role_exists`, role claim add/remove/get.
 | --------------- | ------------------------------------------------------------- | ----------------------------- |
 | `add_claim`     | `async fn add_claim(&UserClaim<TId>) -> Result<(), E>`        | Adds a claim                  |
 | `get_claims`    | `async fn get_claims(&TId) -> Result<Vec<UserClaim<TId>>, E>` | Gets claims for a user        |
-| `remove_claim`  | `async fn remove_claim(&TId) -> Result<bool, E>`              | Removes a claim by claim ID   |
+| `remove_claim`  | `async fn remove_claim(user_id, claim_id) -> Result<bool, E>` | Removes a claim of this user  |
 | `remove_claims` | `async fn remove_claims(&TId) -> Result<usize, E>`            | Removes all claims for a user |
 
 Planned: add multiple, replace, remove by type/value and users-for-claim.
@@ -484,7 +502,7 @@ Planned: add multiple, replace, remove by type/value and users-for-claim.
 | Method          | Signature                                                                    | Description                  |
 | --------------- | ---------------------------------------------------------------------------- | ---------------------------- |
 | `add_login`     | `async fn add_login(&UserLogin<TId>) -> Result<(), E>`                       | Associates an external login |
-| `remove_login`  | `async fn remove_login(provider, key) -> Result<bool, E>`                    | Removes an external login    |
+| `remove_login`  | `async fn remove_login(user_id, provider, key) -> Result<bool, E>`           | Removes a login of this user |
 | `get_logins`    | `async fn get_logins(&TId) -> Result<Vec<UserLogin<TId>>, E>`                | Gets external logins         |
 | `find_by_login` | `async fn find_by_login(provider, key) -> Result<Option<UserLogin<TId>>, E>` | Finds a login association    |
 
@@ -523,6 +541,7 @@ Planned: role-name convenience methods, `is_in_role`, and batch add/remove.
 | `UserRoleStore<TId>`    | `add_to_role`, `remove_from_role`, `get_roles_for_user`, `get_users_in_role`                                        |
 | `UserTokenStore<TId>`   | `set_token`, `get_token`, `remove_token`, `remove_tokens`                                                           |
 | `SecurityTokenStore<TId>` | `issue_token`, `find_token_owner`, `reset_password`, `revoke_token`, `revoke_tokens`, `delete_expired_tokens`     |
+| `SessionStore<TId>` | `issue_session`, `find_session`, `extend_session`, `count_session_attempt`, `clear_session_attempts`, `end_exhausted_session`, `renew_session`, `change_password_in_session` |
 | `AuthorizationStore<TId>` | `find_role_names`, `find_claims`                                                                                  |
 
 ASP.NET-style separate password, email, phone, lockout, 2FA, security-stamp and role-claim store traits are **Planned**.
@@ -601,7 +620,7 @@ impl<TId: IdentityId> UserAccountStore<TId> for MyUserStore {
 
 A custom store can implement `Repository` plus the specialized store trait. Production implementations should enforce normalized lookup indexes and transaction semantics.
 
-For password reset, sessions and role checks, also implement `SecurityTokenStore` and `AuthorizationStore`.
+For password reset, sessions and role checks, also implement `SecurityTokenStore`, `SessionStore` and `AuthorizationStore`.
 
 ### Implement a custom password hasher
 
@@ -712,7 +731,8 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 - [ ] Complete role-name membership convenience methods — essential for v0.1
 - [ ] Complete claim replace/batch/users-for-claim APIs — essential for v0.1
 - [ ] Complete email and phone confirmation/change flows — essential for v0.1
-- [ ] Cookie sessions with CSRF protection, and sliding expiration — essential for v0.1
+- [x] Idle limit for sessions, and asking for the password again
+- [ ] Cookie sessions with CSRF protection — essential for v0.1
 - [ ] External login provider callback flows — post-v0.1
 - [ ] Authenticator, TOTP and recovery-code two-factor flows — post-v0.1
 - [ ] Role-claim entity, store and manager — post-v0.1

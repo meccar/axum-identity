@@ -15,9 +15,11 @@ use crate::infra::stores::db_id::DbId;
 
 /// Matches a token `t` that belongs to user `u` as the user is now. The caller adds the hash,
 /// purpose and time.
-const LIVE: &str = "t.user_id = u.id AND t.security_stamp = u.security_stamp";
+pub(super) const LIVE: &str = "t.user_id = u.id AND t.security_stamp = u.security_stamp";
 
-fn push_token<'a, DB>(
+/// Adds the hash, purpose and time to a statement about token `t`. Only a session can have an idle
+/// limit.
+pub(super) fn push_token<'a, DB>(
 	q: &mut QueryBuilder<DB>,
 	token_hash: &'a str,
 	purpose: TokenPurpose,
@@ -32,7 +34,10 @@ fn push_token<'a, DB>(
 		.push(" AND t.purpose = ")
 		.push_bind(purpose.as_str())
 		.push(" AND t.expires_at > ")
-		.push_bind(now);
+		.push_bind(now)
+		.push(" AND (t.idle_expires_at IS NULL OR t.idle_expires_at > ")
+		.push_bind(now)
+		.push(")");
 }
 
 impl<DB, TId> SecurityTokenStore<TId> for BaseStore<DB, UserAccount<TId>>
@@ -140,8 +145,15 @@ where
 	}
 
 	async fn delete_expired_tokens(&self, now: i64) -> Result<u64, sqlx::Error> {
-		let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE expires_at <= ");
-		q.push_bind(now);
-		Ok(q.build().execute(self.pool()).await?.rows_affected())
+		let mut deleted = 0;
+		// Two statements, because MySQL would read and lock the whole table for an `OR`. A session
+		// without an idle limit has NULL, which no comparison matches.
+		for column in ["expires_at", "idle_expires_at"] {
+			let mut q =
+				QueryBuilder::<DB>::new(format!("DELETE FROM security_tokens WHERE {column} <= "));
+			q.push_bind(now);
+			deleted += q.build().execute(self.pool()).await?.rows_affected();
+		}
+		Ok(deleted)
 	}
 }

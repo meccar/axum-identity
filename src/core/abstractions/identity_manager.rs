@@ -180,7 +180,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// Returns [`IdentityError::PasswordMismatch`] if the current password is wrong,
 	/// [`IdentityError::LockedOut`] if an administrator locked the user, or the errors of
 	/// [`Self::update`]. An automatic lockout does not stop the change, and a wrong password here is
-	/// not counted: offer this only to a signed-in user, and limit the attempts.
+	/// not counted. For a signed-in user, prefer
+	/// [`SignInManager::change_password`](crate::SignInManager::change_password), which limits them.
 	fn change_password(
 		&self,
 		user: &mut UserAccount<TId>,

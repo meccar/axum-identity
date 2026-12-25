@@ -641,7 +641,8 @@ async fn external_identities_match_exactly() {
 			None,
 			"{provider:?} {key:?}"
 		);
-		assert!(!logins.remove_login(provider, key).await.unwrap());
+		let removed = logins.remove_login(&alice.id, provider, key).await;
+		assert!(!removed.unwrap());
 		logins.add_login(&other).await.unwrap();
 		assert_eq!(
 			logins.find_by_login(provider, key).await.unwrap(),

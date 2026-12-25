@@ -69,6 +69,7 @@ where
 
 	async fn remove_login(
 		&self,
+		user_id: &TId,
 		login_provider: &str,
 		provider_key: &str,
 	) -> Result<bool, Self::Error> {
@@ -76,7 +77,9 @@ where
 			sqlx::QueryBuilder::<DB>::new("DELETE FROM user_logins WHERE login_provider = ");
 		q.push_bind(login_provider)
 			.push(" AND provider_key = ")
-			.push_bind(provider_key);
+			.push_bind(provider_key)
+			.push(" AND user_id = ")
+			.push_bind(user_id.clone());
 		let result = q.build().execute(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}

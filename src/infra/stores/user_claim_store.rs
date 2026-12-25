@@ -60,11 +60,13 @@ where
 			.await
 	}
 
-	async fn remove_claim(&self, claim_id: &TId) -> Result<bool, Self::Error> {
-		<Self as crate::core::abstractions::repository::Repository<UserClaim<TId>>>::delete(
-			self, claim_id,
-		)
-		.await
+	async fn remove_claim(&self, user_id: &TId, claim_id: &TId) -> Result<bool, Self::Error> {
+		let mut q = sqlx::QueryBuilder::<DB>::new("DELETE FROM user_claims WHERE id = ");
+		q.push_bind(claim_id.clone())
+			.push(" AND user_id = ")
+			.push_bind(user_id.clone());
+		let result = q.build().execute(self.pool()).await?;
+		Ok(result.rows_affected() > 0)
 	}
 
 	async fn remove_claims(&self, user_id: &TId) -> Result<usize, Self::Error> {

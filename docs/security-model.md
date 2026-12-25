@@ -48,7 +48,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 - The Axum layer fails closed: a missing layer, an unreadable header or a database error never counts as signed in.
 - A user is saved only if it has not changed since it was loaded, and a sign-in is accepted only if the user has not changed since the password was checked.
 - Failed sign-ins are counted in one SQL statement, so parallel guesses all count.
-- An unknown user, a wrong password and a locked account get the same answer after the same work.
+- An unknown user, a wrong password and a locked account get the same answer after one hash and the same statements.
 - Passwords are hashed away from the async threads, a limited number at a time.
 - An administrator's lockout is stored apart from automatic ones and always applies.
 - `unsafe` code is forbidden. CI runs `cargo audit`.
@@ -68,12 +68,12 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | SEC-9 | Fixed (was medium) | Hashing blocked the async runtime | Tested |
 | SEC-10 | Low | `BcryptPasswordHasher` always asks for a rehash | Tested |
 | SEC-11 | Fixed (was high) | Parallel guesses bypassed lockout | Tested |
-| SEC-12 | Medium | Unicode look-alike email finds another account | Tested |
+| SEC-12 | Fixed (was medium). [Existing users need one call](upgrading.md#names-and-email-addresses) | Unicode look-alike email found another account | Tested |
 | SEC-13 | Fixed (was medium) | `Deserialize` let a caller set protected fields | Tested |
 | SEC-14 | Fixed (was high) | An administrator's lockout could be ignored and erased | Tested |
 | SEC-15 | Fixed (was medium) | Email validation accepted line breaks and spaces | Tested |
 | SEC-16 | Fixed (was high) | README quick start had no real authentication | Tested |
-| SEC-17 | Low | Claims and logins are removed without an owner check | By reading |
+| SEC-17 | Fixed (was low) | Claims and logins were removed without an owner check | Tested |
 | SEC-18 | Low | Weak or ignored hashing settings | Tested |
 
 External logins match exactly on every database, and an identity that is linked cannot be linked again. `Repository::update` and `bulk_upsert` on `UserLogin` can still move it to another user, so use `add_login`.
@@ -97,8 +97,14 @@ On MySQL, IDs ignore case and accents. Compare the ID of the row you loaded, not
 
 - The lockout is short, and failures during it neither extend it nor count towards the next.
 - An automatic lockout does not end sessions, so a signed-in user is not affected.
-- Guessing cannot stop a signed-in user from changing the password: failures do not change `concurrency_stamp`, and `change_password` ignores an automatic lockout. It does not count wrong passwords either, so limit attempts there.
+- Guessing cannot stop a signed-in user from changing the password: failures do not change `concurrency_stamp`, and `change_password` ignores an automatic lockout. Inside a session, five wrong passwords end that session and nothing else, so a stolen one cannot be used for guessing: see [below](#guessing-inside-a-session).
 - An administrator can lift a lockout with `set_lockout_end(None)`.
+
+#### Guessing inside a session
+
+`SignInManager::change_password` and `confirm_password` take the session token. Each attempt is counted in the session before the password is checked, so parallel requests get no more than five checks between them. The count goes back to zero only together with a new token for the session. Requests that are given up still count. `IdentityManager::change_password` takes no session and counts nothing.
+
+Whoever guesses in one session can start another only by signing in, where the lockout applies.
 
 Alternatives considered:
 
@@ -172,21 +178,19 @@ Alternatives considered:
 
 **The cost.** A locked-out user is told that the password is wrong. Say in the message that the account may be locked for a while after several attempts, and tell the user by mail: `failure` is `LockedOut` on the attempt that starts the lockout. An attempt with an unknown name now costs as much as any other, so limits by IP address matter more.
 
-Median times on a busy laptop, release build, default Argon2 settings, 100 attempts each:
+Median times of 100 attempts each, with the default Argon2 settings, a release build, and the old and new code measured one after the other on the same laptop:
 
 | | SQLite before | SQLite now | PostgreSQL before | PostgreSQL now | MySQL before | MySQL now |
 | --- | --- | --- | --- | --- | --- | --- |
-| Unknown user | 0.05 ms | 23.4 ms | 1.5 ms | 36.6 ms | 0.9 ms | 35.0 ms |
-| Wrong password | 23.7 ms | 23.9 ms | 29.6 ms | 37.6 ms | 30.0 ms | 39.2 ms |
-| No password | 0.65 ms | 23.9 ms | 5.2 ms | 37.9 ms | 5.0 ms | 40.1 ms |
-| Locked | 0.05 ms | 23.3 ms | 1.6 ms | 37.6 ms | 0.9 ms | 36.1 ms |
-| Right password | 23.5 ms | 23.9 ms | 28.0 ms | 34.9 ms | 27.8 ms | 37.3 ms |
-
-Compare rows, not columns: the machine was busier during the second run on the servers.
+| Unknown user | 0.03 ms | 16.4 ms | 1.3 ms | 22.7 ms | 0.7 ms | 23.1 ms |
+| Wrong password | 15.8 ms | 17.0 ms | 22.9 ms | 23.4 ms | 22.1 ms | 26.5 ms |
+| No password | 0.5 ms | 16.5 ms | 4.7 ms | 22.9 ms | 3.6 ms | 26.7 ms |
+| Locked | 0.04 ms | 16.4 ms | 1.3 ms | 22.8 ms | 0.7 ms | 23.6 ms |
+| Right password | 15.7 ms | 16.5 ms | 20.8 ms | 21.2 ms | 20.9 ms | 23.6 ms |
 
 **What is left.**
 
-- A counted failure commits a changed row, which the others do not. That showed as 0.5 ms on SQLite and up to 4 ms on MySQL. A patient attacker can average it out, but after 5 attempts the account is locked and looks like an unknown one. Limits by IP address close this.
+- A counted failure commits a changed row, which the others do not. That showed as about 0.6 ms on SQLite and PostgreSQL and 3 ms on MySQL. A patient attacker can average it out, but after 5 attempts the account is locked and looks like an unknown one. Limits by IP address close this.
 - **Hashes with other settings take a different time**, because checking uses the settings in the hash. In one measurement on a busy machine an unknown user took 50 ms, a bcrypt hash of cost 12 took 649 ms, and Argon2 with 4 MiB and 1 iteration 12 ms. After an import, or a change of settings, one attempt shows that such a user exists. It ends for each user with the next successful sign-in, which upgrades the hash. For accounts that nobody uses, remove the password and let the owner reset it.
 - With `lockout_on_failure: false`, a wrong password takes no statement after the hash, so a right one that is overtaken by a lockout still takes longer.
 - Registration (`DuplicateUserName`, `DuplicateEmail`) still tells whether a name or address is taken. So does anything the host adds, such as a different message or a mail sent before answering.
@@ -258,13 +262,13 @@ Compare rows, not columns: the machine was busier during the second run on the s
 - A request that is dropped while waiting leaves the queue. A hash that has started cannot be stopped, so it keeps its place until it ends: hanging up does not get around the limit.
 - Hashers, stored hashes and errors are unchanged. A panic in a hasher still reaches the caller.
 
-With 4 workers on 8 cores, 256 simultaneous sign-ins made a 1 ms timer up to 436 ms late before, and up to 36 to 60 ms late now, in the same total time.
+With 4 workers on 8 cores, 256 simultaneous sign-ins made a 1 ms timer up to 194 ms late before, and up to 21 ms late now, in about the same total time. With other programs keeping the machine busy it was 436 ms and 60 ms.
 
 **What is left.**
 
 - `verify_password`, `hash_password` and `check_password` of the trait `TIdentityManager` are synchronous, and stay so to keep the API. They block the calling thread and do not count towards the limit. In async code use `verify_password_async`, `hash_password_async` and `check_password_async` of `IdentityManager`.
 - The limit belongs to a manager and its clones. A host that builds a manager for each request has no limit.
-- The queue has no maximum length, and sign-in, registration, password change and reset share it. Someone who sends more sign-ins than the machine can hash, with any names, makes all of them wait. Other requests are not affected. Set a timeout on requests, and limit them.
+- At most `hashing.max_waiting` requests wait, 256 by default. The next gets `IdentityError::Busy` at once: the same for known and unknown users, and nothing is counted. Sign-in, registration, password change and reset share the queue, so **someone who sends more sign-ins than the machine can hash still keeps others from signing in**, but not from anything else. Limit requests by IP address. A limiter is [planned](rate-limiting-design.md).
 
 ### SEC-10: `BcryptPasswordHasher` always asks for a rehash
 
@@ -276,11 +280,13 @@ If it is configured as the main hasher, every successful sign-in writes a new bc
 
 **Fix.** One SQL statement counts and locks. A correct guess is accepted only if the user is not locked at that moment, so guesses already in progress when the limit is reached are refused, right or wrong. They still cost a password hash each: limit concurrent sign-ins in the host.
 
-### SEC-12: Unicode look-alike email finds another account
+### SEC-12: Unicode look-alike email found another account (fixed)
 
-`to_uppercase` maps dotless `ı` to `I`, so looking up `mıke@x.com` returns `mike@x.com`. A host that sends a reset link to the address as typed sends it to the attacker.
+**Cause.** `to_uppercase` maps dotless `ı` to `I`, so looking up `mıke@x.com` returned `mike@x.com`. A host that sends a reset link to the address as typed sent it to the attacker.
 
-**Fix:** use a normalization that does not fold non-ASCII letters into ASCII, or accept only ASCII by default.
+**Fix.** User names, addresses and role names share one rule, by which no character outside ASCII ever becomes an ASCII one. A test tries every assigned character. It also covers the Kelvin sign `K`, which the Unicode normal form turns into a `K`, and which the rule for role names had missed. A stored row is found only if its own name or address gives the value searched for, so [data that has not been upgraded](upgrading.md#names-and-email-addresses) cannot lead to the wrong user.
+
+Letters that only look alike, such as a Cyrillic `а`, are different characters and belong to different users. The crate does not warn about them.
 
 ### SEC-13: `Deserialize` let a caller set protected fields (fixed)
 
@@ -314,9 +320,11 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 
 **Fix.** The README and [`examples/axum_auth.rs`](../examples/axum_auth.rs) issue and check real session tokens. All Rust code in the README is compiled with the tests, and a test runs the example from registration to sign-out, including user names and IDs sent as tokens, which get 401.
 
-### SEC-17: Claims and logins are removed without an owner check
+### SEC-17: Claims and logins were removed without an owner check (fixed)
 
-`remove_claim` and `remove_login` take no user ID. A host that passes request IDs straight through lets one user delete another's.
+**Cause.** `remove_claim` and `remove_login` took no user ID, so a host that passed request IDs straight through let one user delete another's.
+
+**Fix.** Both take the ID of the user, and the `DELETE` compares it. Pass the ID of the signed-in user, not one from the request.
 
 ### SEC-18: Weak or ignored hashing settings
 
@@ -327,7 +335,7 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 ## Checklist for host applications
 
 - [ ] After upgrading, turn lockout on for existing users, and always pass `lockout_on_failure: true`.
-- [ ] Call `create_session` only with the user that `authenticate` returned. It does not check a password.
+- [ ] Call `create_session` or `create_session_with` only with the user that `authenticate` returned. They do not check a password. Name only methods that the user has just passed.
 - [ ] Put `AuthenticatedUser` or `authorize` on every route that is not public, and test that each answers 401 without a token.
 - [ ] Between the password and the second factor, keep the user ID and security stamp on the server, and load the user with `validate_security_stamp`. If the client sends the ID, a code alone is enough to sign in.
 - [ ] Never accept `UserRole` or `UserClaim` from a request: they can still be deserialized, and storing one grants a privilege.
@@ -343,8 +351,9 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 - [ ] Never print `password_hash`, `security_stamp` or a token, and log database errors with `Display`, not `Debug`.
 - [ ] Treat `RequiresTwoFactor` as not signed in.
 - [ ] Give imported users a security stamp with `update_security_stamp`. Without one they can sign in, but cannot get a session or a reset token.
-- [ ] Limit attempts at `change_password`, which does not count wrong passwords.
+- [ ] For a signed-in user, call `SignInManager::change_password`. The method of `IdentityManager` does not count wrong passwords.
+- [ ] Before something sensitive, compare `Principal::session().authenticated_at()` with the current time, and ask with `confirm_password` if it is old or unknown.
 - [ ] On `ConcurrencyFailure` or a store error, load the user again and repeat the change. Do not save users through `UserAccountManager` or a store: those writes are unconditional.
 - [ ] Send reset and confirmation mail only to the stored address, never the one typed in.
-- [ ] Check that a claim or login belongs to the user before removing it.
+- [ ] When you remove a claim or login, pass the ID of the signed-in user, not one from the request.
 - [ ] Call `delete_expired_tokens` regularly.

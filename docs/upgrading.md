@@ -12,6 +12,7 @@ For databases created before the `20261225…` migrations, that is, by commit `6
 | `20261225000100` | New nullable column `auto_lockout_end` |
 | `20261225000200` | New table `security_tokens`. Existing tables do not change |
 | `20261225000300`, on MySQL to `…06` | `roles.normalized_name` is filled in. Unique indexes without a `WHERE` clause and an index on `user_roles.role_id` (SQLite, PostgreSQL). Exact comparison of names, emails, login keys, token names, stamps and token hashes (MySQL) |
+| `20261225000400` | New columns in `security_tokens` with details of a session, a unique index on `session_id` and an index on `idle_expires_at`. Existing sessions and reset tokens keep working |
 
 On MySQL, `…00` to `…04` rebuild `user_logins`, `user_tokens`, `user_accounts`, `security_tokens` and `roles`. Writes to a table wait until its rebuild ends.
 
@@ -29,7 +30,7 @@ SELECT UPPER(TRIM(name)), COUNT(*) FROM roles GROUP BY UPPER(TRIM(name)) HAVING 
 
 Rename one, or move its members to the other and delete it. Check who has each: **after the upgrade, a policy for `admin` also lets in members of a role called `Admin`.**
 
-**A name has other than ASCII characters.** SQL cannot normalize it like the crate does, so `normalized_name` stays empty and **the role grants nothing** until you save it once. **Do that before you start the application:** code that creates missing roles would not find it, and create a second one. Look at the names first: one that only looks like `admin` should not exist. An error means that another role has the name:
+**A name has other than ASCII characters.** SQL cannot normalize it like the crate does, so `normalized_name` stays empty and **the role grants nothing** until you save it once. A name with a Kelvin sign (`K`, not the letter K) needs the same, because the rule for it has changed. **Do that before you start the application:** code that creates missing roles would not find it, and create a second one. Look at the names first: one that only looks like `admin` should not exist. An error means that another role has the name:
 
 ```rust,ignore
 let mut names = Vec::new();
@@ -38,12 +39,33 @@ for page in 1.. {
     if page.items.is_empty() { break; }
     names.extend(page.items);
 }
-for role in names.iter().filter(|role| role.normalized_name.is_none()) {
+let outdated = |role: &&Role<String>| {
+    role.normalized_name != role.name.as_deref().map(normalize_role_name)
+};
+for role in names.iter().filter(outdated) {
     roles.update(role).await?;
 }
 ```
 
 Roles that you insert with SQL need `normalized_name` too, as `normalize_role_name` returns it.
+
+## Names and email addresses
+
+`mıke@x.com` used to find `mike@x.com`, because `ı` became `I`. A letter outside ASCII now never becomes an ASCII one, for user names too, and characters that can be written in two ways, such as `é`, have one form.
+
+The stored values were made by the old rule. **Until you compute them again, users whose name or address has such letters are not found**, and nobody else is found in their place. Users with only ASCII characters are not affected. Run this once, after `migrate` and before the application starts. Nothing else may change users meanwhile:
+
+```rust,ignore
+let result = identity_manager.renormalize_users().await?;
+for id in &result.collisions {
+    // Another user has the same name or address by the new rule. Decide which one keeps it, change
+    // the other with `set_email` or `set_user_name`, and run this again.
+}
+```
+
+**If strangers can register first, one of them can take such an address by the new rule**, and later lookups find that account instead of the original. If a collision is reported, the older account is usually the rightful one.
+
+It signs nobody out, and running it again does no harm. SQL cannot do this, because the databases disagree on upper case.
 
 ## Steps
 
@@ -81,7 +103,8 @@ Roles that you insert with SQL need `normalized_name` too, as `normalize_role_na
    ```
 
    Leave out accounts you exempt on purpose, such as service accounts.
-6. **Verify** a sign-in, then start the other instances.
+6. **Compute names and addresses again** with [`renormalize_users`](#names-and-email-addresses).
+7. **Verify** a sign-in, then start the other instances. Set `token.session_idle_secs` only once no older version runs: older ones neither check nor extend the limit.
 
 The account that migrates needs permission to change tables, and on MySQL to create them.
 
@@ -144,6 +167,8 @@ Code that compiles unchanged can still behave differently:
 - A stored Argon2 hash with missing parts is an error in `verify_password`, `check_password` and `change_password`, not a wrong password. A sign-in treats every damaged hash as a wrong password, and sets `failure` to `DamagedHash`.
 - An old hash is upgraded at sign-in also if the password no longer meets the policy.
 - Passwords are hashed on Tokio's blocking threads, at most `hashing.max_concurrent` at a time. A custom hasher that depends on the async worker thread, for example on thread-local data, has to change. Create one manager and clone it: each new one has a limit of its own.
+- `mıke@x.com` and `mike@x.com` are two addresses, and so are two names that differ like this. See [above](#names-and-email-addresses).
+- When `hashing.max_waiting` passwords wait (256 by default), the next request fails at once with `IdentityError::Busy`, which Axum answers with 503 and `Retry-After`. It used to wait without end.
 - Email addresses with spaces, line breaks or control characters are rejected. Stored ones stay.
 
 ## Code that no longer compiles
@@ -157,6 +182,9 @@ Code that compiles unchanged can still behave differently:
 | The password hasher may not live long enough | A `PasswordHasher` used in a manager has to be `'static`: let it own its data, or hold an `Arc` |
 | `Entity::id` returns a reference | Return the ID itself: `self.id.clone()`. Callers drop the `*` or `.clone()` |
 | `String` is not the `Entity::Id` of `UserRole`, `UserLogin` or `UserToken` | Custom stores for these take the key types |
-| `SecurityTokenStore` is not implemented for a custom user store | Implement it to use password reset and sessions. The rest works without |
+| `SecurityTokenStore` is not implemented for a custom user store | Implement it to use password reset. The rest works without |
+| `SessionStore` is not implemented for a custom user store | Implement it as well to use sessions |
+| `remove_login` or `remove_claim` takes one more argument | Pass the ID of the user who must own it first, as in `remove_claim(&user_id, &claim_id)`. A custom store has to check it in the same statement |
+| Non-exhaustive patterns in a `match` on `IdentityError` or `SignInResult` | Add a `_` arm. For `SignInResult`, let it refuse the sign-in |
 
 A user without a security stamp, such as an imported one, cannot get a session or a reset token. Call `update_security_stamp` once for each.

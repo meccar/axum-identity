@@ -1,10 +1,10 @@
 use serde::{Deserialize, Serialize};
 use sqlx::FromRow;
 use ulid::Ulid;
-use unicode_normalization::UnicodeNormalization;
 
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Entity;
+use crate::core::normalization::normalize;
 
 /// The form in which role names are compared and stored in `normalized_name`: without surrounding
 /// ASCII whitespace, in upper case, and with one representation for characters that have several.
@@ -18,18 +18,7 @@ use crate::core::abstractions::repository::Entity;
 /// ```
 #[must_use]
 pub fn normalize_role_name(name: &str) -> String {
-	let mut upper = String::with_capacity(name.len());
-	for c in name.trim_matches(|c: char| c.is_ascii_whitespace()).nfc() {
-		// Some letters outside ASCII have ASCII in upper case: `\u{131}` becomes `I`, and `\u{df}`
-		// becomes `SS`. Such a name could then pass for another role.
-		if !c.is_ascii() && c.to_uppercase().any(|u| u.is_ascii()) {
-			upper.push(c);
-		} else {
-			upper.extend(c.to_uppercase());
-		}
-	}
-	// Upper case can separate characters again.
-	upper.nfc().collect()
+	normalize(name)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
@@ -96,6 +85,7 @@ mod tests {
 			("\u{430}dmin", "admin"),
 			("\u{ff41}dmin", "admin"),
 			("\u{17f}upport", "support"),
+			("\u{212a}iosk", "kiosk"),
 			("stra\u{df}e", "strasse"),
 			("o\u{fb03}ce", "office"),
 			("\u{1f0}", "j"),

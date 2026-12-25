@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use axum_identity::core::abstractions::repository::Repository;
 use axum_identity::infra::stores::role_store::SqlRoleStore;
-use axum_identity::{MigrationError, RoleManager, export_migrations, migrate};
+use axum_identity::{
+	MigrationError, RoleManager, SessionAuthenticator, export_migrations, migrate,
+};
 use sqlx::Pool;
 use sqlx::migrate::Migrator;
 
@@ -170,10 +172,14 @@ async fn exported_files_build_the_same_schema() {
 
 /// Creates a database with only the first migration, as an existing deployment has it.
 async fn first_version(pool: &Pool<Db>) {
+	up_to(FIRST_VERSION, pool).await;
+}
+
+async fn up_to(version: i64, pool: &Pool<Db>) {
 	let all = Migrator::new(source_directory().as_path()).await.unwrap();
 	let first = all
 		.iter()
-		.filter(|m| m.version == FIRST_VERSION)
+		.filter(|m| m.version <= version)
 		.cloned()
 		.collect();
 	let mut first = Migrator::with_migrations(first);
@@ -300,6 +306,66 @@ async fn existing_roles_get_their_normalized_names() {
 		scalar(&db.pool, "SELECT COUNT(*) FROM user_logins").await,
 		0
 	);
+}
+
+/// The last version whose sessions had no details.
+const BEFORE_SESSION_DETAILS: i64 = 20_261_225_000_399;
+
+#[tokio::test]
+async fn sessions_and_reset_tokens_survive_the_upgrade_to_session_details() {
+	let db = db!(backend::empty());
+	up_to(BEFORE_SESSION_DETAILS, &db.pool).await;
+	let mut alice = crate::common::full_user("alice");
+	alice.two_factor_enabled = false;
+	Users::new(db.pool.clone()).create(&alice).await.unwrap();
+	// The stored hashes of a session token `abc` and a reset token `abc`.
+	for (hash, purpose) in [
+		(
+			"cb61287a59987eb0d3b6357e5b48944abbdee296f4bf364b6fa78a6b5ee22e77",
+			"session",
+		),
+		(
+			"0464818a4e12bc1069a700844f5a36e49b9a3cee8b67c2231b9b2abf225485ab",
+			"password-reset",
+		),
+	] {
+		let sql = format!(
+			"INSERT INTO security_tokens (token_hash, user_id, purpose, security_stamp, \
+			 created_at, expires_at) VALUES ('{hash}', '{}', '{purpose}', 'security', 1, 9999999999)",
+			alice.id
+		);
+		sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	}
+	migrate(&db.pool).await.unwrap();
+	let mut options = axum_identity::IdentityOptions::default();
+	options.token.session_idle_secs = 60;
+	let sign_in = crate::common::sign_in_with(&db.pool, options);
+	let user = sign_in.authenticate_session("abc").await.unwrap().unwrap();
+	assert_eq!(user.id(), &alice.id);
+	let session = user.session().unwrap();
+	assert_eq!(
+		(session.id(), session.authenticated_at(), session.methods()),
+		(None, None, None)
+	);
+	assert_eq!(session.expires_at(), 9_999_999_999);
+	// A new session next to it, and the reset token.
+	let new = sign_in.create_session(&alice).await.unwrap();
+	assert!(
+		sign_in
+			.find_session_user(new.expose())
+			.await
+			.unwrap()
+			.is_some()
+	);
+	let users = sign_in.identity_manager();
+	users
+		.reset_password(&mut alice, "abc", crate::common::PASSWORD)
+		.await
+		.unwrap();
+	assert!(sign_in.find_session_user("abc").await.unwrap().is_none());
 }
 
 /// Which of two such roles is meant is the operator's decision, so the upgrade has to stop.

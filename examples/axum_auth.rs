@@ -23,8 +23,9 @@ use axum::{Json, Router};
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::web::auth::{AuthenticatedUser, BearerToken, authenticate, authorize};
 use axum_identity::{
-	Argon2PasswordHasher, IdentityError, IdentityOptions, Policy, SecretToken, SignInManager,
-	SignInResult, TIdentityManager, UserAccount, UserAccountManager, UserProfile,
+	Argon2PasswordHasher, AuthMethod, IdentityError, IdentityOptions, Policy, SecretToken,
+	SessionStart, SignInManager, SignInResult, TIdentityManager, UserAccount, UserAccountManager,
+	UserProfile,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -80,7 +81,8 @@ async fn login(
 		.await?;
 	let user = match (attempt.result, attempt.user) {
 		(SignInResult::Success, Some(user)) => user,
-		// Verify the second factor here, then call `create_session_after_two_factor`.
+		// Verify the second factor here, then call `create_session_with`
+		// and name both methods.
 		(SignInResult::RequiresTwoFactor, _) => {
 			return Ok((StatusCode::FORBIDDEN, "second factor required").into_response());
 		}
@@ -89,7 +91,8 @@ async fn login(
 		_ => return Ok((StatusCode::UNAUTHORIZED, "sign-in failed").into_response()),
 	};
 	// The user `authenticate` returned, not one loaded again.
-	let token = state.sign_in.create_session(&user).await?;
+	let start = SessionStart::new([AuthMethod::Password]);
+	let token = state.sign_in.create_session_with(&user, start).await?;
 	let session = Session {
 		token: token.expose().to_owned(),
 	};
@@ -132,21 +135,17 @@ struct PasswordChange {
 	new: String,
 }
 
-/// Ends every session of the user, and answers with a new one.
+/// Ends every other session of the user, and answers with a new token for this one.
 async fn change_password(
 	State(state): State<AppState>,
-	AuthenticatedUser(user): AuthenticatedUser,
+	BearerToken(session): BearerToken,
 	Json(input): Json<PasswordChange>,
 ) -> Result<Json<Session>, Error> {
-	let users = state.sign_in.identity_manager();
-	let account = users.find_by_id(user.id()).await?;
-	let mut account = account.ok_or(IdentityError::UserNotFound)?;
-	users
-		.change_password(&mut account, &input.current, &input.new)
+	// Checks the session itself, and ends it after five wrong passwords.
+	let token = state
+		.sign_in
+		.change_password(session.expose(), &input.current, &input.new)
 		.await?;
-	// Whoever has a session has passed the second factor, if there is one.
-	let sign_in = &state.sign_in;
-	let token = sign_in.create_session_after_two_factor(&account).await?;
 	Ok(Json(Session {
 		token: token.expose().to_owned(),
 	}))
