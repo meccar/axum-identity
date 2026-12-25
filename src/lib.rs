@@ -25,6 +25,6 @@ pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 pub use crate::infra::security::BcryptPasswordHasher;
 pub use crate::infra::security::{Argon2Options, Argon2PasswordHasher};
 pub use crate::services::identity::{
-	IdentityManager, RoleManager, SignInManager, UserAccountManager, UserClaimManager,
-	UserLoginManager, UserRoleManager, UserTokenManager,
+	IdentityManager, RoleManager, SignInAttempt, SignInManager, UserAccountManager,
+	UserClaimManager, UserLoginManager, UserRoleManager, UserTokenManager,
 };

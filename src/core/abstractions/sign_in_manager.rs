@@ -16,6 +16,16 @@ pub enum SignInResult {
 pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 
+	/// Checks a user name and password.
+	///
+	/// This returns only the result. To start a session, use
+	/// [`SignInManager::authenticate`](crate::SignInManager::authenticate), which also returns the
+	/// user that was checked. Loading the user after this call is not safe: if the password has just
+	/// changed, the session would get the new security stamp from the old password.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::ConcurrencyFailure`] if the user kept changing during the attempt,
+	/// or an error if the store or the password hasher fails.
 	fn password_sign_in(
 		&self,
 		user_name: &str,
@@ -23,6 +33,13 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 		lockout_on_failure: bool,
 	) -> impl std::future::Future<Output = Result<SignInResult, IdentityError<Self::Error>>> + Send;
 
+	/// Checks whether a user may sign in without a password, for example after an external login.
+	///
+	/// Decides on the stored user, not on `user`.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::UserNotFound`] if the user is gone,
+	/// [`IdentityError::SecurityStampMismatch`] if `user` is out of date, or a store error.
 	fn sign_in(
 		&self,
 		user: &UserAccount<TId>,

@@ -18,6 +18,10 @@ pub trait Repository<E: Entity>: Send + Sync {
 		&self,
 		entity: &E,
 	) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
+	/// Writes every column, whatever changed since `entity` was loaded.
+	///
+	/// For users, prefer `IdentityManager::update`: an outdated copy written here brings back an old
+	/// password, security stamp or lockout.
 	fn update(
 		&self,
 		entity: &E,

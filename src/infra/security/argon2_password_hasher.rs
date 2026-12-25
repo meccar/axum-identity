@@ -179,17 +179,67 @@ mod tests {
 		);
 	}
 
+	#[test]
+	fn changed_parameters_ask_for_a_rehash() {
+		let options = Argon2Options {
+			memory_kib: 16,
+			iterations: 1,
+			..Default::default()
+		};
+		let old = Argon2PasswordHasher::new(options.clone()).expect("valid options");
+		let hash = old
+			.hash_password("Strong1!Password")
+			.expect("hash should succeed");
+		let changes: [fn(&mut Argon2Options); 3] = [
+			|options| options.memory_kib = 32,
+			|options| options.iterations = 2,
+			|options| options.parallelism = 2,
+		];
+		for change in changes {
+			let mut options = options.clone();
+			change(&mut options);
+			let hasher = Argon2PasswordHasher::new(options).expect("valid options");
+			let verify = |password| hasher.verify_password(password, &hash);
+			let result = verify("Strong1!Password");
+			assert_eq!(result, Ok(PasswordVerificationResult::SuccessRehashNeeded));
+			assert_eq!(verify("wrong"), Ok(PasswordVerificationResult::Failed));
+		}
+	}
+
+	#[test]
+	fn invalid_parameters_are_rejected() {
+		let options = Argon2Options {
+			iterations: 0,
+			..Default::default()
+		};
+		assert!(Argon2PasswordHasher::new(options).is_err());
+	}
+
+	#[test]
+	fn hashes_are_salted() {
+		let hasher = Argon2PasswordHasher::default();
+		let hash = || {
+			hasher
+				.hash_password("Strong1!Password")
+				.expect("hash should succeed")
+		};
+		assert_ne!(hash(), hash());
+	}
+
 	#[cfg(feature = "bcrypt")]
 	#[test]
 	fn bcrypt_hash_returns_rehash_needed() {
 		let hasher = Argon2PasswordHasher::default();
-		let bcrypt_hash =
-			bcrypt::hash("Strong1!Password", bcrypt::DEFAULT_COST).expect("bcrypt hash");
+		let bcrypt_hash = bcrypt::hash("Strong1!Password", 4).expect("bcrypt hash");
 		assert_eq!(
 			hasher
 				.verify_password("Strong1!Password", &bcrypt_hash)
 				.expect("verify should succeed"),
 			PasswordVerificationResult::SuccessRehashNeeded
+		);
+		assert_eq!(
+			hasher.verify_password("wrong", &bcrypt_hash),
+			Ok(PasswordVerificationResult::Failed)
 		);
 	}
 }

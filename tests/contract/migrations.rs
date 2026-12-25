@@ -1,0 +1,307 @@
+use std::path::Path;
+use std::time::Duration;
+
+use axum_identity::core::abstractions::repository::Repository;
+use axum_identity::{MigrationError, export_migrations, migrate};
+use sqlx::Pool;
+use sqlx::migrate::Migrator;
+
+use crate::backend::{self, Db};
+use crate::common::{Users, db, migrated};
+
+/// The schema as first released, before any later migration.
+const FIRST_VERSION: i64 = 20_260_101_000_000;
+
+async fn scalar(pool: &Pool<Db>, sql: &'static str) -> i64 {
+	sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
+}
+
+async fn run(pool: &Pool<Db>, sql: &'static str) {
+	sqlx::raw_sql(sql).execute(pool).await.unwrap();
+}
+
+/// `migrate` with a deadline, so that a lock left behind fails the test instead of hanging it.
+async fn migrate_soon(pool: &Pool<Db>) -> Result<(), MigrationError> {
+	tokio::time::timeout(Duration::from_secs(5), migrate(pool))
+		.await
+		.expect("migrate() answers within 5 seconds")
+}
+
+#[tokio::test]
+async fn migrating_again_does_nothing() {
+	let db = db!(migrated());
+	let applied = "SELECT COUNT(*) FROM _sqlx_identity_migrations";
+	let before = scalar(&db.pool, applied).await;
+	migrate(&db.pool).await.unwrap();
+	assert!(before >= 1);
+	assert_eq!(scalar(&db.pool, applied).await, before);
+}
+
+#[tokio::test]
+async fn application_migrations_keep_their_own_history() {
+	let db = db!(backend::empty());
+	let dir = std::env::temp_dir().join(format!("axum-identity-app-{}", uuid::Uuid::new_v4()));
+	std::fs::create_dir(&dir).unwrap();
+	std::fs::write(
+		dir.join("20300101000000_app.sql"),
+		"CREATE TABLE app (id INTEGER)",
+	)
+	.unwrap();
+	let app = Migrator::new(dir.as_path()).await.unwrap();
+	std::fs::remove_dir_all(&dir).unwrap();
+	app.run(&db.pool).await.unwrap();
+	migrate(&db.pool).await.unwrap();
+	app.run(&db.pool).await.unwrap();
+	assert_eq!(
+		scalar(&db.pool, "SELECT COUNT(*) FROM _sqlx_migrations").await,
+		1
+	);
+}
+
+#[tokio::test]
+async fn simultaneous_instances_all_succeed() {
+	for round in 0..6 {
+		let db = db!(backend::empty());
+		// Half the rounds install from scratch, half upgrade an existing database.
+		if round % 2 == 1 {
+			first_version(&db.pool).await;
+		}
+		let mut pools = Vec::new();
+		for _ in 0..8 {
+			pools.push(db.second_pool().await);
+		}
+		let start = std::sync::Arc::new(tokio::sync::Barrier::new(pools.len()));
+		let tasks: Vec<_> = pools
+			.into_iter()
+			.map(|pool| {
+				let start = start.clone();
+				tokio::spawn(async move {
+					start.wait().await;
+					migrate(&pool).await
+				})
+			})
+			.collect();
+		for task in tasks {
+			task.await.unwrap().unwrap();
+		}
+	}
+}
+
+/// Creates the schema conflict used below: the application already owns a `roles` table.
+async fn fail_first_migration(pool: &Pool<Db>) {
+	run(pool, "CREATE TABLE roles (id INTEGER)").await;
+	let error = migrate(pool).await.unwrap_err();
+	assert!(matches!(error, MigrationError::Sqlx(_)), "{error}");
+	run(pool, "DROP TABLE roles").await;
+}
+
+/// `MySQL` cannot roll back `CREATE TABLE`, so an operator has to repair it first. The other
+/// backends recover as soon as the cause is gone.
+#[tokio::test]
+async fn other_instances_recover_after_a_failure() {
+	let db = db!(backend::empty());
+	fail_first_migration(&db.pool).await;
+	// The first pool stays open, as it would in a running application.
+	let other = db.second_pool().await;
+	if <Db as sqlx::Database>::NAME == "MySQL" {
+		for pool in [&other, &db.pool] {
+			let error = migrate_soon(pool).await.unwrap_err();
+			assert!(
+				matches!(
+					error,
+					MigrationError::PartiallyApplied {
+						version: FIRST_VERSION
+					}
+				),
+				"{error}"
+			);
+			assert!(
+				error.to_string().contains("_sqlx_identity_migrations"),
+				"{error}"
+			);
+		}
+		// The documented repair.
+		run(&db.pool, "DROP TABLE user_accounts").await;
+		run(
+			&db.pool,
+			"DELETE FROM _sqlx_identity_migrations WHERE success = FALSE",
+		)
+		.await;
+	}
+	migrate_soon(&other).await.unwrap();
+	migrate_soon(&db.pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn a_cancelled_migration_does_not_block_others() {
+	let db = db!(backend::empty());
+	for _ in 0..10 {
+		let _ = tokio::time::timeout(Duration::from_millis(3), migrate(&db.pool)).await;
+	}
+	let result = migrate_soon(&db.second_pool().await).await;
+	let partial = matches!(result, Err(MigrationError::PartiallyApplied { .. }));
+	// Only MySQL can be left half-migrated; what matters here is that it answers.
+	assert!(
+		result.is_ok() || (partial && <Db as sqlx::Database>::NAME == "MySQL"),
+		"{result:?}"
+	);
+}
+
+#[tokio::test]
+async fn exported_files_build_the_same_schema() {
+	let db = db!(backend::empty());
+	let dir = std::env::temp_dir().join(format!("axum-identity-out-{}", uuid::Uuid::new_v4()));
+	export_migrations::<Db>(&dir).unwrap();
+	let exported = Migrator::new(dir.as_path()).await.unwrap();
+	std::fs::remove_dir_all(&dir).unwrap();
+	let source = Migrator::new(source_directory().as_path()).await.unwrap();
+	let list = |migrator: &Migrator| {
+		let row =
+			|m: &sqlx::migrate::Migration| (m.version, m.description.clone(), m.checksum.clone());
+		migrator.iter().map(row).collect::<Vec<_>>()
+	};
+	assert_eq!(list(&exported), list(&source));
+	exported.run(&db.pool).await.unwrap();
+	let user = crate::common::full_user("alice");
+	Users::new(db.pool.clone()).create(&user).await.unwrap();
+}
+
+/// Creates a database with only the first migration, as an existing deployment has it.
+async fn first_version(pool: &Pool<Db>) {
+	let all = Migrator::new(source_directory().as_path()).await.unwrap();
+	let first = all
+		.iter()
+		.filter(|m| m.version == FIRST_VERSION)
+		.cloned()
+		.collect();
+	let mut first = Migrator::with_migrations(first);
+	first.dangerous_set_table_name("_sqlx_identity_migrations");
+	first.run(pool).await.unwrap();
+}
+
+#[tokio::test]
+async fn existing_lockouts_survive_the_upgrade() {
+	// 2099-01-01T00:00:00Z
+	const END: i64 = 4_070_908_800;
+	let db = db!(backend::empty());
+	first_version(&db.pool).await;
+	let cases: &[(&str, Option<i64>)] = match <Db as sqlx::Database>::NAME {
+		"PostgreSQL" => &[
+			("NULL", None),
+			("'2099-01-01 02:00:00.9+02'", Some(END)),
+			("'1969-12-31 23:59:59.5+00'", Some(-1)),
+			("'infinity'", Some(i64::MAX)),
+			("'-infinity'", None),
+		],
+		"MySQL" => &[
+			("NULL", None),
+			("'2099-01-01 00:00:00.9'", Some(END)),
+			("'1969-12-31 23:59:59.5'", Some(-1)),
+		],
+		_ => &[
+			("NULL", None),
+			("'4070908800'", Some(END)),
+			("'+4070908800'", Some(END)),
+			("'2099-01-01T00:00:00Z'", Some(END)),
+			("'2099-01-01T02:00:00+02:00'", Some(END)),
+			("''", None),
+			("'garbage'", None),
+		],
+	};
+	for (id, (value, _)) in cases.iter().enumerate() {
+		let sql = format!(
+			"INSERT INTO user_accounts (id, user_name, email_confirmed, phone_number_confirmed, \
+			 two_factor_enabled, lockout_end, lockout_enabled, access_failed_count) \
+			 VALUES ('{id}', 'kept', TRUE, FALSE, TRUE, {value}, TRUE, 3)"
+		);
+		sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	}
+	migrate(&db.pool).await.unwrap();
+	let users = Users::new(db.pool.clone());
+	for (id, (value, expected)) in cases.iter().enumerate() {
+		let user = users.find_by_id(&id.to_string()).await.unwrap().unwrap();
+		assert_eq!(user.lockout_end, *expected, "{value}");
+		assert_eq!(
+			(user.user_name.as_deref(), user.access_failed_count),
+			(Some("kept"), 3)
+		);
+	}
+}
+
+fn source_directory() -> std::path::PathBuf {
+	let name = match <Db as sqlx::Database>::NAME {
+		"PostgreSQL" => "postgres",
+		"MySQL" => "mysql",
+		_ => "sqlite",
+	};
+	Path::new(env!("CARGO_MANIFEST_DIR"))
+		.join("migrations")
+		.join(name)
+}
+
+/// An application may use its pool, for example for its own migrations, before calling `migrate`.
+#[tokio::test]
+async fn connections_opened_before_an_upgrade_see_the_new_columns() {
+	let db = db!(backend::empty());
+	first_version(&db.pool).await;
+	let mut early = db.pool.acquire().await.unwrap();
+	sqlx::query("SELECT id FROM user_accounts")
+		.fetch_all(&mut *early)
+		.await
+		.unwrap();
+	migrate(&db.second_pool().await).await.unwrap();
+	drop(early);
+	let user = crate::common::full_user("alice");
+	let users = Users::new(db.pool.clone());
+	users.create(&user).await.unwrap();
+	for _ in 0..2 {
+		assert_eq!(
+			users.find_by_id(&user.id).await.unwrap(),
+			Some(user.clone())
+		);
+	}
+}
+
+/// The process died after a statement took effect but before that was recorded.
+#[tokio::test]
+async fn a_completed_but_unrecorded_mysql_migration_can_be_marked_done() {
+	let db = db!(backend::empty());
+	if <Db as sqlx::Database>::NAME != "MySQL" {
+		return;
+	}
+	migrate(&db.pool).await.unwrap();
+	let last = "SELECT MAX(version) FROM _sqlx_identity_migrations";
+	let last = scalar(&db.pool, last).await;
+	let mark = async |success: bool| {
+		let sql = format!(
+			"UPDATE _sqlx_identity_migrations SET success = {success} WHERE version = {last}"
+		);
+		sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	};
+	mark(false).await;
+	let error = migrate_soon(&db.pool).await.unwrap_err();
+	assert!(
+		matches!(error, MigrationError::PartiallyApplied { version } if version == last),
+		"{error}"
+	);
+	mark(true).await;
+	migrate_soon(&db.pool).await.unwrap();
+}
+
+/// `SQLite` would otherwise store the text, and every later read of that user would fail.
+#[tokio::test]
+async fn lockout_end_rejects_text() {
+	let db = db!(migrated());
+	let user = crate::common::full_user("alice");
+	let users = Users::new(db.pool.clone());
+	users.create(&user).await.unwrap();
+	let sql = "UPDATE user_accounts SET lockout_end = '2099-01-01T00:00:00Z'";
+	assert!(sqlx::raw_sql(sql).execute(&db.pool).await.is_err());
+	assert_eq!(users.find_by_id(&user.id).await.unwrap(), Some(user));
+}

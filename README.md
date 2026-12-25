@@ -78,7 +78,9 @@ Backend-specific migration directories are included under `migrations/sqlite`, `
 IdentityBuilder::new(pool).export_migrations("./migrations")?;
 ```
 
-Identity migrations are tracked separately in `_sqlx_identity_migrations`, rather than `_sqlx_migrations`.
+Identity migrations are tracked separately in `_sqlx_identity_migrations`, rather than `_sqlx_migrations`. Use either `migrate` or the exported files on a database, not both.
+
+To upgrade an existing database, follow [docs/upgrading.md](docs/upgrading.md). Stop every old instance first.
 
 For SQLite in-memory databases, use a shared connection pool:
 
@@ -233,6 +235,7 @@ Aggregate options with `#[serde(default)]`.
 | Option                 | Default |
 | ---------------------- | ------: |
 | `enabled`              |  `true` |
+| `allowed_for_new_users` | `true` |
 | `max_failed_attempts`  |     `5` |
 | `default_lockout_secs` |   `300` |
 
@@ -304,15 +307,16 @@ The following ASP.NET-style options are **Planned**:
 | `set_password`                                  | `async fn set_password(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`          | Replaces or adds a password                                |
 | `remove_password`                               | `async fn remove_password(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`                 | Removes the password and updates security state            |
 | `find_by_name` / `find_by_email` / `find_by_id` | `async fn find_*() -> Result<Option<UserAccount<TId>>, IdentityError<E>>`                         | Finds users by normalized name, email or ID                |
-| `update` / `delete`                             | `async fn update/delete(...) -> Result<...>`                                                      | Updates or deletes a user                                  |
+| `update` / `delete` | `async fn update/delete(...) -> Result<...>` | Updates or deletes a user. `update` returns `ConcurrencyFailure` if the user changed since it was loaded |
 | `set_email` / `confirm_email`                   | `async fn set/confirm_email(...) -> Result<(), IdentityError<E>>`                                 | Changes or confirms email                                  |
 | `set_phone_number` / `confirm_phone_number`     | `async fn set/confirm_phone_number(...) -> Result<(), IdentityError<E>>`                          | Changes or confirms phone number                           |
 | `set_two_factor_enabled`                        | `async fn set_two_factor_enabled(&mut UserAccount<TId>, enabled) -> Result<(), IdentityError<E>>` | Stores the two-factor enabled flag                         |
 | `update_security_stamp`                         | `async fn update_security_stamp(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`           | Generates a new security stamp                             |
-| `access_failed`                                 | `async fn access_failed(&mut UserAccount<TId>) -> Result<bool, IdentityError<E>>`                 | Records failure and reports lockout                        |
-| `reset_access_failed_count`                     | `async fn reset_access_failed_count(...) -> Result<(), IdentityError<E>>`                         | Clears failures and lockout end                            |
+| `access_failed` | `async fn access_failed(&mut UserAccount<TId>) -> Result<bool, IdentityError<E>>` | Counts a failed sign-in and reports whether the user is locked out |
+| `reset_access_failed_count` | `async fn reset_access_failed_count(...) -> Result<(), IdentityError<E>>` | Clears failures and the automatic lockout, never an administrator's |
 | `is_locked_out`                                 | `fn is_locked_out(&UserAccount<TId>) -> bool`                                                     | Reports active lockout                                     |
-| `set_lockout_enabled` / `set_lockout_end`       | `async fn set_lockout_(...) -> Result<(), IdentityError<E>>`                                      | Configures lockout state                                   |
+| `set_lockout_enabled` | `async fn set_lockout_enabled(&mut UserAccount<TId>, enabled) -> Result<(), IdentityError<E>>` | Chooses whether failures can lock the user out |
+| `set_lockout_end` | `async fn set_lockout_end(&mut UserAccount<TId>, Option<i64>) -> Result<(), IdentityError<E>>` | Administrator's lockout, in Unix seconds; `None` lifts every lockout |
 
 Available methods: `has_password`, `add_password`, and `set_user_name`.
 
@@ -324,6 +328,8 @@ Planned methods: `generate_password_reset_token`, secure confirmation/change tok
 | ------------------ | ------------------------------------------------------------------- | --------------------------------------- |
 | `new`              | `fn new(user_manager, hasher: H, options: IdentityOptions) -> Self` | Constructs a sign-in manager            |
 | `identity_manager` | `fn identity_manager(&self) -> &IdentityManager<...>`               | Returns the underlying identity manager |
+| `authenticate` | `async fn authenticate(name, password, lockout_on_failure) -> Result<SignInAttempt<TId>, IdentityError<E>>` | Like `password_sign_in`, and returns the verified user for the session |
+| `validate_security_stamp` | `async fn validate_security_stamp(&TId, stamp) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the user if a session with this stamp is still valid |
 
 ### `TSignInManager<TId>`
 
@@ -333,7 +339,7 @@ Planned methods: `generate_password_reset_token`, secure confirmation/change tok
 | `sign_in`          | `async fn sign_in(&UserAccount<TId>, persistent) -> Result<SignInResult, IdentityError<E>>`               | Evaluates whether direct sign-in is allowed       |
 | `can_sign_in`      | `fn can_sign_in(&UserAccount<TId>) -> Result<bool, IdentityError<E>>`                                     | Applies configured email/phone confirmation rules |
 
-Planned: cookie or session issuance, `sign_out`, refresh sign-in, 2FA sign-in variants, external login sign-in, security-stamp validation, remembered 2FA client behavior.
+Planned: cookie or session issuance, `sign_out`, refresh sign-in, 2FA sign-in variants, external login sign-in, remembered 2FA client behavior.
 
 ### `SignInResult`
 
@@ -436,8 +442,12 @@ Available: `PasswordVerificationResult` has `Failed`, `Success`, and `SuccessReh
 Implement the narrow store trait for the entity you need, and propagate a concrete error type implementing `std::error::Error + Send + Sync + 'static`:
 
 ```rust
-use axum_identity::{UserAccount, UserAccountStore, IdentityId};
+use axum_identity::UserAccount;
+use axum_identity::core::abstractions::identity_id::IdentityId;
 use axum_identity::core::abstractions::repository::Repository;
+use axum_identity::core::abstractions::user_account_store::{
+    FailedAccess, SignInCompletion, UserAccountStore,
+};
 
 struct MyUserStore;
 
@@ -470,6 +480,13 @@ impl<TId: IdentityId> Repository<UserAccount<TId>> for MyUserStore {
 impl<TId: IdentityId> UserAccountStore<TId> for MyUserStore {
     async fn find_by_email(&self, _email: &str) -> Result<Option<UserAccount<TId>>, std::io::Error> { todo!() }
     async fn find_by_name(&self, _name: &str) -> Result<Option<UserAccount<TId>>, std::io::Error> { todo!() }
+    // Each of these must check and write in one atomic step. Their documentation says what.
+    async fn update_if_unchanged(&self, _user: &UserAccount<TId>, _expected_stamp: Option<&str>) -> Result<bool, std::io::Error> { todo!() }
+    async fn record_failed_access(&self, _user_id: &TId, _failure: FailedAccess) -> Result<(), std::io::Error> { todo!() }
+    async fn reset_failed_access(&self, _user_id: &TId) -> Result<bool, std::io::Error> { todo!() }
+    async fn set_lockout_end(&self, _user_id: &TId, _lockout_end: Option<i64>) -> Result<bool, std::io::Error> { todo!() }
+    async fn upgrade_password_hash(&self, _verified: &UserAccount<TId>, _password_hash: &str) -> Result<bool, std::io::Error> { todo!() }
+    async fn complete_sign_in(&self, _verified: &UserAccount<TId>, _completion: SignInCompletion) -> Result<bool, std::io::Error> { todo!() }
 }
 ```
 
@@ -547,9 +564,10 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 - Existing bcrypt hashes verify successfully and receive `SuccessRehashNeeded`; successful sign-in automatically replaces the hash with Argon2id.
 - Configure Argon2id memory, iterations, parallelism, salt length and hash length through `Argon2Options`.
 - Never log plaintext passwords or password hashes.
-- Lockout is disabled by default only when `IdentityOptions.lockout.enabled` is false; individual users may also disable lockout with `lockout_enabled`.
+- Lockout is on for users created with `IdentityManager::create`: 5 failures lock the account for 5 minutes. Anyone who knows a user name can cause this, so also limit sign-ins by IP address. See [the security model](docs/security-model.md) for the trade-off.
+- Store the `security_stamp` of the user returned by `authenticate` in the session, and check it with `validate_security_stamp` on each request. Otherwise a session outlives a password change.
 - Password-reset tokens are not currently cryptographically secure token providers. The current `reset_password` API compares the supplied token with the security stamp; it is **not** a substitute for expiring signed reset tokens.
-- Security stamps are generated on account creation and updated on password changes/removal. Full cookie principal validation is **Planned**.
+- Security stamps are generated on account creation and updated on password changes/removal.
 - Email/phone confirmation options can prevent sign-in through `SignInOptions`; confirmation fields are persisted but secure confirmation/change token providers are **Planned**.
 
 ## Roadmap

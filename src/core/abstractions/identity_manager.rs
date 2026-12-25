@@ -40,7 +40,7 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	///
 	/// # Errors
 	///
-	/// Returns [`IdentityError::InvalidPassword`] if the password does not meet the policy requirements.
+	/// Returns [`IdentityError::PasswordValidation`] if the password does not meet the policy requirements.
 	fn validate_password(&self, password: &str) -> Result<(), IdentityError<Self::StoreError>>;
 
 	/// Validates a username against the username policy.
@@ -112,6 +112,10 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 
 	/// Creates a new user account.
 	///
+	/// Sets `lockout_enabled`, whatever its value in `user`, unless
+	/// `LockoutOptions::allowed_for_new_users` is false. To exempt one user, call
+	/// [`Self::set_lockout_enabled`] afterwards.
+	///
 	/// # Arguments
 	///
 	/// * `user` - The user account to create.
@@ -164,7 +168,10 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the password change fails.
+	/// Returns [`IdentityError::PasswordMismatch`] if the current password is wrong,
+	/// [`IdentityError::LockedOut`] if an administrator locked the user, or the errors of
+	/// [`Self::update`]. An automatic lockout does not stop the change, and a wrong password here is
+	/// not counted: offer this only to a signed-in user, and limit the attempts.
 	fn change_password(
 		&self,
 		user: &mut UserAccount<TId>,
@@ -292,19 +299,19 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		Output = Result<Option<UserAccount<TId>>, IdentityError<Self::StoreError>>,
 	> + Send;
 
-	/// Updates the user account with the current values.
+	/// Saves the user, except `access_failed_count`, `auto_lockout_end` and `lockout_end`, which have
+	/// methods of their own.
 	///
-	/// # Arguments
-	///
-	/// * `user` - The user account to update.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the account is updated successfully, or an error otherwise.
+	/// `user` must be as recent as the stored row: load it, change it, save it. Every save renews
+	/// `concurrency_stamp`, and so invalidates other copies.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the update fails.
+	/// Returns [`IdentityError::ConcurrencyFailure`] if the user changed since `user` was loaded, and
+	/// [`IdentityError::UserNotFound`] if it no longer exists. Nothing is written in either case: load
+	/// the user again and repeat the change. Do the same after a store error, because `user` keeps the
+	/// values that were not saved. The other methods that change a user can return these too,
+	/// except those for failed access and `set_lockout_end`.
 	fn update(
 		&self,
 		user: &mut UserAccount<TId>,
@@ -442,37 +449,30 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		user: &mut UserAccount<TId>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Increments the access failed count for the user.
+	/// Counts a failed sign-in, and locks the user out when the limit is reached.
 	///
-	/// # Arguments
+	/// The count goes back to zero when a lockout starts, so the user has every attempt again once it
+	/// ends. Failures during a lockout neither count nor extend it. Users with `lockout_enabled` off
+	/// are not counted, and an administrator's lockout is never changed.
 	///
-	/// * `user` - The user account.
-	///
-	/// # Returns
-	///
-	/// `true` if the access failed count was incremented, or `false` if the user is not found.
+	/// Returns `true` if the user is now locked out, for whatever reason.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the operation fails.
+	/// Returns [`IdentityError::UserNotFound`] if the user no longer exists, or a store error.
 	fn access_failed(
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> impl std::future::Future<Output = Result<bool, IdentityError<Self::StoreError>>> + Send;
 
-	/// Resets the access failed count for the user.
+	/// Clears the failure count and any lockout caused by failed sign-ins.
 	///
-	/// # Arguments
-	///
-	/// * `user` - The user account.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the access failed count is reset successfully, or an error otherwise.
+	/// An administrator's lockout stays: use [`Self::set_lockout_end`] to lift it. With two-factor on,
+	/// call this after the second step succeeds, because a password alone does not clear the count.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the reset fails.
+	/// Returns [`IdentityError::UserNotFound`] if the user no longer exists, or a store error.
 	fn reset_access_failed_count(
 		&self,
 		user: &mut UserAccount<TId>,
@@ -489,7 +489,7 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// `true` if the user is locked out, or `false` otherwise.
 	fn is_locked_out(&self, user: &UserAccount<TId>) -> bool;
 
-	/// Enables or disables lockout for the user.
+	/// Chooses whether failed sign-ins can lock the user out.
 	///
 	/// # Arguments
 	///
@@ -509,24 +509,23 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		enabled: bool,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Sets the lockout end time for the user.
+	/// Locks the user out until `lockout_end`, as an administrator's decision.
 	///
-	/// # Arguments
+	/// The time is in **seconds** since the Unix epoch. `Some(i64::MAX)` locks permanently, and a time
+	/// in the past locks nobody. It applies even if lockout is turned off for the user or in the
+	/// options. `None` lifts every lockout, including one caused by failed sign-ins.
 	///
-	/// * `user` - The user account.
-	/// * `lockout_end` - The new lockout end time, or `None` to remove the lockout.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the lockout end time is set successfully, or an error otherwise.
+	/// This does not change the security stamp. `SignInManager::validate_security_stamp` rejects
+	/// sessions of a user locked this way.
 	///
 	/// # Errors
 	///
-	/// Returns an error if the operation fails.
+	/// Returns [`IdentityError::UserNotFound`] if the user no longer exists, or a store error. It
+	/// works from an outdated copy of the user, because a lockout must not depend on other changes.
 	fn set_lockout_end(
 		&self,
 		user: &mut UserAccount<TId>,
-		lockout_end: Option<&str>,
+		lockout_end: Option<i64>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
 	/// Reports whether the user has a password hash.

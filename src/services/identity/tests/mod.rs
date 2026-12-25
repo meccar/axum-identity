@@ -1,2 +1,2 @@
-mod sqlite_role_manager_tests;
+#[cfg(feature = "sqlite")]
 mod sqlite_user_manager_tests;

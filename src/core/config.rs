@@ -101,8 +101,14 @@ impl Default for PasswordOptions {
 #[serde(default)]
 #[non_exhaustive]
 pub struct LockoutOptions {
+	/// Whether failed sign-ins can lock anyone out. An administrator's lockout always applies.
 	pub enabled: bool,
+	/// Whether `IdentityManager::create` turns lockout on for the new user.
+	pub allowed_for_new_users: bool,
+	/// The number of failures that starts a lockout.
 	pub max_failed_attempts: u32,
+	/// How long a lockout caused by failures lasts. Keep it short: anyone who knows a user name
+	/// can cause one.
 	pub default_lockout_secs: u64,
 }
 
@@ -110,6 +116,7 @@ impl Default for LockoutOptions {
 	fn default() -> Self {
 		Self {
 			enabled: true,
+			allowed_for_new_users: true,
 			max_failed_attempts: 5,
 			default_lockout_secs: 300,
 		}
