@@ -1,6 +1,6 @@
 # axum-identity
 
-Rust library crate modelled on ASP.NET Core Identity: users, roles, claims, external logins, tokens, password policy and lockout over SQLx (SQLite, PostgreSQL, MySQL). Version 0.1.0, unstable API. There is no cookie/session/bearer layer yet; the `web` feature only maps errors to HTTP responses.
+Rust library crate modelled on ASP.NET Core Identity: users, roles, claims, external logins, tokens, password policy and lockout over SQLx (SQLite, PostgreSQL, MySQL). Version 0.1.0, unstable API. Sessions are opaque bearer tokens; the `web` feature adds Axum middleware, extractors and error responses. No cookie sessions yet.
 
 ## Commands
 
@@ -27,7 +27,7 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 | `src/services/identity` | Manager implementations: business rules live here |
 | `src/infra/stores` | `BaseStore<DB, E>` (generic SQL) and one file per entity |
 | `src/infra/{security,helpers,migrations.rs}` | Hashers, dialect glue, embedded migrator |
-| `src/web` | `IntoResponse` for `IdentityError` (feature `web`) |
+| `src/web` | Session middleware, extractors, `authorize`, `IntoResponse` for `IdentityError` (feature `web`) |
 | `migrations/{sqlite,postgres,mysql}` | One schema per backend, kept in step |
 | `tests/contract` | Behaviour every backend must share, compiled into each `tests/<backend>.rs` |
 
@@ -48,15 +48,15 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 - `SqlEntity::ID_COLUMN` defaults to `"id"`. `UserRole`, `UserLogin` and `UserToken` have composite keys and no `id`, so the generic by-id methods are broken for them (DB-3).
 - A SQLite pass does not show that PostgreSQL or MySQL works: SQLite ignores most type mismatches. Quote SQLite names with `DB::quote` (backticks): it reads an unknown `"column"` as a string literal.
 - **Never decide on a user you read earlier.** Save through `IdentityManager::update`, which checks `concurrency_stamp`. Put counters and security checks in the same SQL statement as the write (`complete_sign_in`, `record_failed_access`).
-- `lockout_end` belongs to administrators, `auto_lockout_end` to failed sign-ins. Failure handling must never write `lockout_end`, and neither it nor a hash upgrade may renew `concurrency_stamp`: that would let anyone make other changes fail.
-- Never log, return or serialize `password_hash` or `security_stamp`. `UserAccount` derives `Serialize` and `Debug` with both included, so map it to a response type.
+- `lockout_end` belongs to administrators, `auto_lockout_end` to failed sign-ins. Failure handling must never write `lockout_end`, and neither it nor a hash upgrade may renew `concurrency_stamp`: that would let anyone make other changes fail. An administrator's lockout renews both stamps, so that lifting it revives nothing.
+- Never log, return or serialize `password_hash`, `security_stamp` or a token. `UserAccount` and `UserToken` must not implement `Serialize` or `Deserialize`, and redact secrets in `Debug`; return `UserProfile`. A new secret type does the same.
+- Tokens are issued with `issue_token` and a `TokenPurpose`, and only their hash is stored. A credential is checked and used up in one statement. Whatever should end sessions and pending resets rotates `security_stamp`.
+- `tests/sqlite/example.rs` runs `examples/axum_auth.rs`, and README Rust blocks are doctests: keep both on real APIs.
 - New security behaviour needs a negative test (wrong, expired, reused, locked).
 
 ## Known critical defects
 
-Check these before building on the affected area. Remove an entry when its fix lands.
-
-- **SEC-2**: The password reset token is the user's security stamp: no expiry or purpose.
+None open. High ones include SEC-3, DB-3 to DB-6 and DB-10; see the documents below.
 
 ## Documentation
 
@@ -67,4 +67,4 @@ Check these before building on the affected area. Remove an entry when its fix l
 - [docs/upgrading.md](docs/upgrading.md): upgrade steps, backups, mixed versions
 - [docs/implementation-roadmap.md](docs/implementation-roadmap.md): prioritized work (R-*), dependencies, acceptance criteria
 
-`README.md` is out of date in places (listed in the feature matrix). When it disagrees with the code, trust the code.
+When `README.md` disagrees with the code, trust the code.

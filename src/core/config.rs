@@ -68,6 +68,7 @@ pub struct IdentityOptions {
 	pub lockout: LockoutOptions,
 	pub user: UserOptions,
 	pub sign_in: SignInOptions,
+	pub token: TokenOptions,
 	pub auto_migrate: bool,
 }
 
@@ -147,4 +148,24 @@ impl Default for UserOptions {
 pub struct SignInOptions {
 	pub require_confirmed_email: bool,
 	pub require_confirmed_phone_number: bool,
+}
+
+/// How long the credentials issued by this crate last.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct TokenOptions {
+	/// Lifetime of a password reset token. Keep it short: it is as good as the password.
+	pub password_reset_lifetime_secs: u64,
+	/// Lifetime of a session, counted from sign-in. Using a session does not extend it.
+	pub session_lifetime_secs: u64,
+}
+
+impl Default for TokenOptions {
+	fn default() -> Self {
+		Self {
+			password_reset_lifetime_secs: 3600,
+			session_lifetime_secs: 8 * 3600,
+		}
+	}
 }

@@ -11,6 +11,7 @@ erDiagram
     user_accounts ||--o{ user_claims : has
     user_accounts ||--o{ user_logins : has
     user_accounts ||--o{ user_tokens : has
+    user_accounts ||--o{ security_tokens : has
 ```
 
 | Table | Primary key | Other indexes |
@@ -21,8 +22,11 @@ erDiagram
 | `user_claims` | `id` | `user_id` |
 | `user_logins` | `login_provider`, `provider_key` | `user_id` |
 | `user_tokens` | `user_id`, `login_provider`, `name` | None |
+| `security_tokens` | `token_hash` | `user_id`, `expires_at` |
 
 All child tables cascade when the user or role is deleted. There is no role-claims table.
+
+`security_tokens` holds password reset tokens and sessions, as hashes. It has no entity: `SecurityTokenStore` reads and writes it in statements that also check the user. See [SEC-2](security-model.md).
 
 ## Column types
 
@@ -31,6 +35,7 @@ All child tables cascade when the user or role is deleted. There is no role-clai
 | ID (`TId`) | `TEXT` | `TEXT` | `VARCHAR(36)` |
 | `Option<String>` text | `TEXT` | `TEXT` | `VARCHAR(256)`; `TEXT` for `password_hash`, claim and token values |
 | `lockout_end`, `auto_lockout_end`: `Option<i64>`, seconds since the Unix epoch | `INTEGER`, checked | `BIGINT` | `BIGINT` |
+| `created_at`, `expires_at` in `security_tokens`: `i64`, seconds since the Unix epoch | `INTEGER` | `BIGINT` | `BIGINT` |
 | `bool` | `BOOLEAN` | `BOOLEAN` | `TINYINT(1)` |
 | `i32` | `INTEGER` | `INTEGER` | `INTEGER` |
 
@@ -49,6 +54,8 @@ All child tables cascade when the user or role is deleted. There is no role-clai
 | Update user (password, email, lockout, any field) | ✅ | ✅ | ✅ |
 | Lockout after repeated failures, also in parallel | ✅ | ✅ | ✅ |
 | Password change during a sign-in | ✅ | ✅ | ✅ |
+| Password reset: once per token, also in parallel | ✅ | ✅ | ✅ |
+| Sessions, roles and claims on protected routes | ✅ | ✅ | ✅ |
 | Read a user whose `lockout_end` is set | ✅ | ✅ | ✅ |
 | External logins, emails and IDs match exactly | ✅ | ✅ | ❌ DB-10 |
 | Password sign-in | ✅ | ✅ | ✅ |

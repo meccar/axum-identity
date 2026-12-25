@@ -1,3 +1,4 @@
+pub mod authorization_store;
 pub mod identity_id;
 pub mod identity_key;
 pub mod identity_manager;
@@ -8,6 +9,8 @@ pub mod role_manager;
 pub mod role_store;
 pub mod rows_affected;
 pub mod security;
+pub mod security_token_store;
+pub mod session_authenticator;
 pub mod sign_in_manager;
 pub mod sql_entity;
 pub mod user_account_manager;

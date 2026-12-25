@@ -179,28 +179,6 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		new_password: &str,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Resets the password for the user using a token.
-	///
-	/// # Arguments
-	///
-	/// * `user` - The user account.
-	/// * `token` - The password reset token.
-	/// * `new_password` - The new plaintext password.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the password is reset successfully, or an error otherwise.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the password reset fails.
-	fn reset_password(
-		&self,
-		user: &mut UserAccount<TId>,
-		token: &str,
-		new_password: &str,
-	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
-
 	/// Sets a new password for the user, replacing any existing password.
 	///
 	/// # Arguments
@@ -305,6 +283,14 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// `user` must be as recent as the stored row: load it, change it, save it. Every save renews
 	/// `concurrency_stamp`, and so invalidates other copies.
 	///
+	/// A changed user name or email address is validated, and a new address becomes unconfirmed. A
+	/// changed email address or two-factor setting also renews the security stamp, which ends every
+	/// session and pending password reset of the user.
+	///
+	/// To change a password, use [`Self::set_password`]. A `password_hash` other than the stored one
+	/// is refused with [`IdentityError::ConcurrencyFailure`], unless `security_stamp` is new too:
+	/// set both to import a hash.
+	///
 	/// # Errors
 	///
 	/// Returns [`IdentityError::ConcurrencyFailure`] if the user changed since `user` was loaded, and
@@ -335,7 +321,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		user: &UserAccount<TId>,
 	) -> impl std::future::Future<Output = Result<bool, IdentityError<Self::StoreError>>> + Send;
 
-	/// Sets the email address for the user.
+	/// Sets the email address for the user. A new address is unconfirmed, and ends every session and
+	/// pending password reset of the user.
 	///
 	/// # Arguments
 	///
@@ -411,7 +398,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		user: &mut UserAccount<TId>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Enables or disables two-factor authentication for the user.
+	/// Enables or disables two-factor authentication for the user. A change ends every session and
+	/// pending password reset of the user.
 	///
 	/// # Arguments
 	///
@@ -515,8 +503,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// in the past locks nobody. It applies even if lockout is turned off for the user or in the
 	/// options. `None` lifts every lockout, including one caused by failed sign-ins.
 	///
-	/// This does not change the security stamp. `SignInManager::validate_security_stamp` rejects
-	/// sessions of a user locked this way.
+	/// `Some` renews both stamps. That ends every session and pending password reset for good, also
+	/// once the lockout is over, and copies of the user loaded earlier can no longer be saved. The
+	/// same goes for `user` if it holds changes that are not saved yet.
 	///
 	/// # Errors
 	///

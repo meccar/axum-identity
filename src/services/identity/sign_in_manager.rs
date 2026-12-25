@@ -1,14 +1,19 @@
 use subtle::ConstantTimeEq;
 
-use crate::core::abstractions::PasswordVerificationResult;
+use crate::core::abstractions::authorization_store::AuthorizationStore;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::security_token_store::SecurityTokenStore;
+use crate::core::abstractions::session_authenticator::SessionAuthenticator;
 use crate::core::abstractions::sign_in_manager::{SignInResult, TSignInManager};
 use crate::core::abstractions::user_account_store::{SignInCompletion, UserAccountStore};
+use crate::core::abstractions::{PasswordHasher, PasswordVerificationResult};
+use crate::core::authorization::Principal;
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
 use crate::core::errors::IdentityError;
+use crate::core::security_token::{SecretToken, TokenPurpose, hash_token};
 use crate::infra::security::Argon2PasswordHasher;
 
 use super::{IdentityManager, UserAccountManager};
@@ -53,8 +58,21 @@ pub struct SignInManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 impl<TId: IdentityId, TStore, H> SignInManager<TId, TStore, H>
 where
 	TStore: UserAccountStore<TId>,
-	H: crate::core::abstractions::security::PasswordHasher + Clone,
+	H: PasswordHasher + Clone,
 {
+	/// Reads the user again, and refuses a copy from before a security change.
+	async fn read_current(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<UserAccount<TId>, IdentityError<StoreError<TId, TStore>>> {
+		let stored = self.manager.find_by_id(&user.id).await?;
+		let stored = stored.ok_or(IdentityError::UserNotFound)?;
+		if stored.security_stamp != user.security_stamp {
+			return Err(IdentityError::SecurityStampMismatch);
+		}
+		Ok(stored)
+	}
+
 	pub fn new(
 		user_manager: UserAccountManager<TId, TStore>,
 		hasher: H,
@@ -72,10 +90,12 @@ where
 	/// Checks a user name and password, and returns the user they were checked against.
 	///
 	/// Success means the password, security stamp, lockout and two-factor setting were all still
-	/// in force when the result was recorded. They can change right afterwards, so build the
-	/// session from the returned user, keep its `security_stamp` in the session, and check it with
-	/// [`Self::validate_security_stamp`] on later requests. Do not load the user again to get the
-	/// stamp: after a password change that would tie the old password to the new stamp.
+	/// in force when the result was recorded. They can change right afterwards, so pass the
+	/// returned user to [`Self::create_session`], which then refuses it. Do not load the user again:
+	/// after a password change that would start a session for someone who knows only the old one.
+	///
+	/// If you keep sessions of your own, store the returned user's `security_stamp` in them, and
+	/// check it with [`Self::validate_security_stamp`] on later requests.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::ConcurrencyFailure`] if the user kept changing during the
@@ -194,11 +214,160 @@ where
 	}
 }
 
+impl<TId, TStore, H> SignInManager<TId, TStore, H>
+where
+	TId: IdentityId,
+	TStore: SecurityTokenStore<TId>,
+	H: PasswordHasher + Clone,
+{
+	/// Starts a session for a user who has just proved who they are, and returns its token.
+	///
+	/// Pass the user returned by [`Self::authenticate`]. The session ends after
+	/// `TokenOptions::session_lifetime_secs`, or as soon as it is revoked, the password, email
+	/// address, two-factor setting or security stamp changes, an administrator locks the user, or the
+	/// user is deleted. An automatic lockout does not matter here.
+	///
+	/// This does not check a password. Never call it with a user found by name alone.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::NotAllowed`] if two-factor is on, because the second step is still
+	/// missing: see [`Self::create_session_after_two_factor`]. Also `NotAllowed` if a required
+	/// confirmation is missing, [`IdentityError::LockedOut`], [`IdentityError::UserNotFound`],
+	/// [`IdentityError::SecurityStampMismatch`] if `user` is out of date, or a store error.
+	pub async fn create_session(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		self.issue_session(user, false).await
+	}
+
+	/// Like [`Self::create_session`], for a user whose password **and** second factor the host has
+	/// verified. This crate has no second factor of its own and cannot check either here.
+	///
+	/// Between the two steps, keep the user ID and the `security_stamp` of the user returned by
+	/// [`Self::authenticate`] on the server. Do not take the ID from the second request: then a code
+	/// alone would be enough. Load the user with [`Self::validate_security_stamp`].
+	///
+	/// # Errors
+	/// The same as [`Self::create_session`], except for two-factor.
+	pub async fn create_session_after_two_factor(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		self.issue_session(user, true).await
+	}
+
+	async fn issue_session(
+		&self,
+		user: &UserAccount<TId>,
+		two_factor_verified: bool,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		let stored = self.read_current(user).await?;
+		// Not an automatic lockout: strangers can cause one, and the user has proved who they are.
+		if IdentityManager::<TId, TStore, H>::is_locked_by_administrator(&stored) {
+			return Err(IdentityError::LockedOut);
+		}
+		if !self.can_sign_in(&stored)? || (stored.two_factor_enabled && !two_factor_verified) {
+			return Err(IdentityError::NotAllowed);
+		}
+		let lifetime = self.manager.options().token.session_lifetime_secs;
+		self.manager
+			.issue_token(user, TokenPurpose::Session, lifetime)
+			.await
+	}
+
+	/// Returns the owner of a session, or `None` if the session is not valid.
+	///
+	/// # Errors
+	/// Returns an error if the store fails. Treat that as not signed in.
+	pub async fn find_session_user(
+		&self,
+		token: &str,
+	) -> Result<Option<UserAccount<TId>>, IdentityError<StoreError<TId, TStore>>> {
+		let owner = self
+			.manager
+			.manager()
+			.store()
+			.find_token_owner(
+				&hash_token(TokenPurpose::Session, token),
+				TokenPurpose::Session,
+				IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
+			)
+			.await
+			.map_err(IdentityError::Store)?;
+		Ok(owner
+			.filter(|user| !IdentityManager::<TId, TStore, H>::is_locked_by_administrator(user)))
+	}
+
+	/// Signs out: ends one session. Returns `false` if there was none.
+	///
+	/// # Errors
+	/// Returns an error if the store fails. The session is then still valid.
+	pub async fn revoke_session(
+		&self,
+		token: &str,
+	) -> Result<bool, IdentityError<StoreError<TId, TStore>>> {
+		let hash = hash_token(TokenPurpose::Session, token);
+		let store = self.manager.manager().store();
+		store
+			.revoke_token(&hash, TokenPurpose::Session)
+			.await
+			.map_err(IdentityError::Store)
+	}
+
+	/// Signs the user out everywhere, and returns how many sessions were deleted.
+	///
+	/// A sign-in that finishes at the same moment can start a new session. If the password may be
+	/// known to someone else, change it instead.
+	///
+	/// # Errors
+	/// Returns an error if the store fails. The sessions are then still valid.
+	pub async fn revoke_sessions(
+		&self,
+		user_id: &TId,
+	) -> Result<u64, IdentityError<StoreError<TId, TStore>>> {
+		let store = self.manager.manager().store();
+		store
+			.revoke_tokens(user_id, TokenPurpose::Session)
+			.await
+			.map_err(IdentityError::Store)
+	}
+}
+
+impl<TId, TStore, H> SessionAuthenticator for SignInManager<TId, TStore, H>
+where
+	TId: IdentityId,
+	TStore: SecurityTokenStore<TId> + AuthorizationStore<TId> + Clone + 'static,
+	H: PasswordHasher + Clone + 'static,
+{
+	type Id = TId;
+	type Error = StoreError<TId, TStore>;
+
+	/// Reads the user, roles and claims from the database each time, so a removed role or a
+	/// revoked session takes effect with the next request.
+	async fn authenticate_session(
+		&self,
+		token: &str,
+	) -> Result<Option<Principal<TId>>, IdentityError<Self::Error>> {
+		let Some(user) = self.find_session_user(token).await? else {
+			return Ok(None);
+		};
+		let store = self.manager.manager().store();
+		let roles = store.find_role_names(&user.id).await;
+		let claims = store.find_claims(&user.id).await;
+		Ok(Some(Principal::new(
+			&user,
+			roles.map_err(IdentityError::Store)?,
+			claims.map_err(IdentityError::Store)?,
+		)))
+	}
+}
+
 impl<TId, TStore, H> TSignInManager<TId> for SignInManager<TId, TStore, H>
 where
 	TId: IdentityId,
 	TStore: UserAccountStore<TId>,
-	H: crate::core::abstractions::security::PasswordHasher + Clone,
+	H: PasswordHasher + Clone,
 {
 	type Error = <TStore as Repository<UserAccount<TId>>>::Error;
 
@@ -218,12 +387,7 @@ where
 		user: &UserAccount<TId>,
 		_is_persistent: bool,
 	) -> Result<SignInResult, IdentityError<Self::Error>> {
-		let Some(stored) = self.manager.find_by_id(&user.id).await? else {
-			return Err(IdentityError::UserNotFound);
-		};
-		if stored.security_stamp != user.security_stamp {
-			return Err(IdentityError::SecurityStampMismatch);
-		}
+		let stored = self.read_current(user).await?;
 		if self.manager.is_locked_out(&stored) {
 			Ok(SignInResult::LockedOut)
 		} else if !self.can_sign_in(&stored)? {

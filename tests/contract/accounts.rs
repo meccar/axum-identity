@@ -208,42 +208,6 @@ async fn changing_the_password_needs_the_current_one() {
 }
 
 #[tokio::test]
-async fn resetting_the_password_needs_a_valid_token() {
-	let db = db!(migrated());
-	let sign_in = sign_in(&db.pool);
-	let users = sign_in.identity_manager();
-	let mut alice = register(&sign_in, "alice").await;
-	let token = alice.security_stamp.clone().unwrap();
-	for wrong in ["", "wrong"] {
-		let error = users
-			.reset_password(&mut alice, wrong, OTHER_PASSWORD)
-			.await
-			.unwrap_err();
-		assert!(matches!(error, IdentityError::InvalidToken), "{error}");
-	}
-	assert_eq!(
-		attempt(&sign_in, "alice", PASSWORD).await,
-		SignInResult::Success
-	);
-	users
-		.reset_password(&mut alice, &token, OTHER_PASSWORD)
-		.await
-		.unwrap();
-	assert_eq!(
-		attempt(&sign_in, "alice", OTHER_PASSWORD).await,
-		SignInResult::Success
-	);
-	let error = users
-		.reset_password(&mut alice, &token, PASSWORD)
-		.await
-		.unwrap_err();
-	assert!(
-		matches!(error, IdentityError::InvalidToken),
-		"reused token: {error}"
-	);
-}
-
-#[tokio::test]
 async fn passwords_can_be_removed_and_added_once() {
 	let db = db!(migrated());
 	let sign_in = sign_in(&db.pool);
@@ -324,6 +288,7 @@ async fn sign_in_upgrades_an_outdated_hash() {
 	)
 	.unwrap();
 	alice.password_hash = Some(old.clone());
+	alice.security_stamp = Some("imported".into());
 	users.update(&mut alice).await.unwrap();
 	assert_eq!(
 		attempt(&sign_in, "alice", OTHER_PASSWORD).await,

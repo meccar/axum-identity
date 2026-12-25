@@ -2,6 +2,9 @@
 
 mod common;
 mod contract;
+#[cfg(feature = "web")]
+#[path = "sqlite/example.rs"]
+mod example;
 
 mod backend {
 	use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
@@ -28,10 +31,11 @@ mod sqlite_only {
 	use std::time::{Duration, Instant};
 
 	use axum_identity::core::abstractions::repository::Repository;
+	use axum_identity::{IdentityError, TIdentityManager, UserAccount};
 	use sqlx::Connection;
 	use sqlx::sqlite::SqlitePoolOptions;
 
-	use crate::common::{Users, db, full_user, migrated};
+	use crate::common::{OTHER_PASSWORD, PASSWORD, Users, db, full_user, migrated};
 
 	/// An in-memory database lives in its connection, so `migrate` must not close it.
 	#[tokio::test]
@@ -111,5 +115,33 @@ mod sqlite_only {
 			.await
 			.unwrap();
 		assert!(axum_identity::migrate(&db.pool).await.is_err());
+	}
+
+	/// Someone changes the password again between the reset and the read that follows it. Whoever
+	/// did the reset must not get a session for that later password.
+	#[tokio::test]
+	async fn a_reset_does_not_return_a_later_password_change() {
+		let db = db!(migrated());
+		let sign_in = crate::common::sign_in(&db.pool);
+		let users = sign_in.identity_manager();
+		let mut alice = UserAccount::<String>::create("alice");
+		users.create(&mut alice, PASSWORD).await.unwrap();
+		let token = users.generate_password_reset_token(&alice).await.unwrap();
+		sqlx::raw_sql(
+			"CREATE TRIGGER later AFTER UPDATE OF password_hash ON user_accounts BEGIN \
+			 UPDATE user_accounts SET security_stamp = 'later' WHERE id = NEW.id; END",
+		)
+		.execute(&db.pool)
+		.await
+		.unwrap();
+		users
+			.reset_password(&mut alice, token.expose(), OTHER_PASSWORD)
+			.await
+			.unwrap();
+		let error = sign_in.create_session(&alice).await.unwrap_err();
+		assert!(
+			matches!(error, IdentityError::SecurityStampMismatch),
+			"{error}"
+		);
 	}
 }

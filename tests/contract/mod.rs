@@ -3,10 +3,15 @@
 
 mod accounts;
 mod bulk;
+#[cfg(feature = "web")]
+mod http;
+mod issued_sessions;
 mod lockout;
 mod memberships;
 mod migrations;
 mod races;
+mod reset;
 mod roles;
+mod secrets;
 mod sessions;
 mod users;

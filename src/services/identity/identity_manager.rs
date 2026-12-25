@@ -5,9 +5,15 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::security::{PasswordHasher, PasswordVerificationResult};
-use crate::core::abstractions::user_account_store::{FailedAccess, UserAccountStore};
+use crate::core::abstractions::security_token_store::{
+	NewSecurityToken, PasswordReset, SecurityTokenStore,
+};
+use crate::core::abstractions::user_account_store::{
+	AdministratorLockout, FailedAccess, UserAccountStore,
+};
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
+use crate::core::security_token::{SecretToken, TokenPurpose, hash_token};
 use crate::infra::security::Argon2PasswordHasher;
 
 use super::UserAccountManager;
@@ -125,6 +131,153 @@ where
 	}
 }
 
+impl<TId, TStore, H> IdentityManager<TId, TStore, H>
+where
+	TId: IdentityId,
+	TStore: SecurityTokenStore<TId>,
+	H: PasswordHasher + Clone,
+{
+	/// Stores a new token for the user and returns it in plain text.
+	pub(super) async fn issue_token(
+		&self,
+		user: &UserAccount<TId>,
+		purpose: TokenPurpose,
+		lifetime_secs: u64,
+	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let token = SecretToken::generate();
+		let now = Self::seconds_since_epoch();
+		let lifetime = i64::try_from(lifetime_secs).unwrap_or(i64::MAX);
+		let issued = match user.security_stamp.as_deref() {
+			Some(security_stamp) => {
+				let token = NewSecurityToken {
+					token_hash: &hash_token(purpose, token.expose()),
+					user_id: &user.id,
+					purpose,
+					security_stamp,
+					created_at: now,
+					expires_at: now.saturating_add(lifetime),
+				};
+				let store = self.manager.store();
+				store.issue_token(token).await.map_err(Self::store_error)?
+			}
+			None => false,
+		};
+		if issued {
+			Ok(token)
+		} else if self.find_by_id(&user.id).await?.is_some() {
+			Err(IdentityError::SecurityStampMismatch)
+		} else {
+			Err(IdentityError::UserNotFound)
+		}
+	}
+
+	/// Creates a token that lets whoever holds it set a new password with
+	/// [`Self::reset_password`], once, within `TokenOptions::password_reset_lifetime_secs`.
+	///
+	/// Send it only to the address stored for the user, never to one taken from the request. Answer
+	/// a reset request in the same way whether or not the user exists, and limit how often one can
+	/// be made: this method does neither.
+	///
+	/// The token stops working when the password, email address, two-factor setting or security
+	/// stamp changes, and when an administrator locks the user. Asking
+	/// for another token does not invalidate earlier ones, because anyone can ask.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::SecurityStampMismatch`] if `user` is out of date or has no security
+	/// stamp, [`IdentityError::UserNotFound`] if the user is gone, or a store error.
+	pub async fn generate_password_reset_token(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let lifetime = self.options.token.password_reset_lifetime_secs;
+		self.issue_token(user, TokenPurpose::PasswordReset, lifetime)
+			.await
+	}
+
+	/// Sets a new password with a token from [`Self::generate_password_reset_token`].
+	///
+	/// Works once per token, also when requests arrive together, and ends every session and every
+	/// other reset token of the user. A password that fails the policy leaves the token usable.
+	///
+	/// It does not lift a lockout. If the token went to the user's own mailbox, the host may call
+	/// `reset_access_failed_count` afterwards.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidToken`] if the token is wrong, expired, used, or belongs to
+	/// another user or purpose, or if an administrator has locked the user since;
+	/// [`IdentityError::PasswordValidation`] if the password is refused; or a hashing or store error.
+	pub async fn reset_password(
+		&self,
+		user: &mut UserAccount<TId>,
+		token: &str,
+		new_password: &str,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let store = self.manager.store();
+		let token_hash = hash_token(TokenPurpose::PasswordReset, token);
+		// Only to answer early, before an expensive hash. The statement below decides.
+		let owner = store
+			.find_token_owner(
+				&token_hash,
+				TokenPurpose::PasswordReset,
+				Self::seconds_since_epoch(),
+			)
+			.await
+			.map_err(Self::store_error)?;
+		let Some(owner) = owner.filter(|owner| owner.id == user.id) else {
+			return Err(IdentityError::InvalidToken);
+		};
+		let password_hash = self.hash_password(new_password)?;
+		let security_stamp = Ulid::generate().to_string();
+		let concurrency_stamp = Ulid::generate().to_string();
+		let reset = PasswordReset {
+			token_hash: &token_hash,
+			user_id: &user.id,
+			now: Self::seconds_since_epoch(),
+			password_hash: &password_hash,
+			security_stamp: &security_stamp,
+			concurrency_stamp: &concurrency_stamp,
+		};
+		if !store
+			.reset_password(reset)
+			.await
+			.map_err(Self::store_error)?
+		{
+			return Err(IdentityError::InvalidToken);
+		}
+		// The token is already unusable, so a failure here only leaves a dead row.
+		let _ = store
+			.revoke_token(&token_hash, TokenPurpose::PasswordReset)
+			.await;
+		// If someone changed the password again, this caller has not proved to know that one, so its
+		// copy must not look current. Nor may `owner`, where another field may have changed.
+		*user = match self.find_by_id(&user.id).await {
+			Ok(Some(stored)) if stored.security_stamp.as_ref() == Some(&security_stamp) => stored,
+			_ => UserAccount {
+				password_hash: Some(password_hash),
+				security_stamp: Some(security_stamp),
+				..owner
+			},
+		};
+		Ok(())
+	}
+
+	/// Deletes expired reset tokens and sessions, and returns how many there were.
+	///
+	/// They are refused either way. Call this from time to time to keep the table small.
+	///
+	/// # Errors
+	/// Returns an error if the store fails.
+	pub async fn delete_expired_tokens(
+		&self,
+	) -> Result<u64, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.manager
+			.store()
+			.delete_expired_tokens(Self::seconds_since_epoch())
+			.await
+			.map_err(Self::store_error)
+	}
+}
+
 impl<TId, TStore, H> TIdentityManager<TId> for IdentityManager<TId, TStore, H>
 where
 	TId: IdentityId,
@@ -188,7 +341,9 @@ where
 			&& email.contains('@')
 			&& !email.starts_with('@')
 			&& !email.ends_with('@')
-			&& email.split('@').count() == 2;
+			&& email.split('@').count() == 2
+			// A line break could add headers to a mail sent to this address.
+			&& !email.contains(|c: char| c.is_whitespace() || c.is_control());
 		if valid {
 			Ok(())
 		} else {
@@ -322,7 +477,7 @@ where
 		new_password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
 		let matches = self.password_matches(user, current_password)?;
-		// Read again, because a lockout does not renew the concurrency stamp. Only an
+		// Read again, to report a lockout that the caller's copy does not show. Only an
 		// administrator's counts: anyone can cause an automatic one, and it must not stop the
 		// owner from changing a password that is under attack.
 		let Some(stored) = self.find_by_id(&user.id).await? else {
@@ -333,22 +488,6 @@ where
 		}
 		if !matches {
 			return Err(IdentityError::PasswordMismatch);
-		}
-		self.set_password(user, new_password).await
-	}
-
-	async fn reset_password(
-		&self,
-		user: &mut UserAccount<TId>,
-		token: &str,
-		new_password: &str,
-	) -> Result<(), IdentityError<Self::StoreError>> {
-		let stamp_matches = user
-			.security_stamp
-			.as_deref()
-			.is_some_and(|stamp| stamp == token);
-		if !stamp_matches {
-			return Err(IdentityError::InvalidToken);
 		}
 		self.set_password(user, new_password).await
 	}
@@ -409,6 +548,37 @@ where
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
+		let Some(stored) = self.find_by_id(&user.id).await? else {
+			return Err(IdentityError::UserNotFound);
+		};
+		if stored.concurrency_stamp != user.concurrency_stamp {
+			return Err(IdentityError::ConcurrencyFailure);
+		}
+		// A sign-in can upgrade the hash without renewing the concurrency stamp. Saving would bring
+		// the old hash back. The methods that set a password also set a new security stamp.
+		if stored.password_hash != user.password_hash
+			&& stored.security_stamp == user.security_stamp
+		{
+			return Err(IdentityError::ConcurrencyFailure);
+		}
+		let new_email = user.email != stored.email;
+		if new_email {
+			if let Some(email) = &user.email {
+				self.validate_email(email)?;
+			}
+			user.normalized_email = None;
+			user.email_confirmed = false;
+		}
+		if user.user_name != stored.user_name {
+			if let Some(name) = &user.user_name {
+				self.validate_user_name(name)?;
+			}
+			user.normalized_user_name = None;
+		}
+		let new_two_factor = user.two_factor_enabled != stored.two_factor_enabled;
+		if (new_email || new_two_factor) && user.security_stamp == stored.security_stamp {
+			user.security_stamp = Some(Ulid::generate().to_string());
+		}
 		let read_stamp = user.concurrency_stamp.replace(Ulid::generate().to_string());
 		if let Some(name) = &user.user_name {
 			user.normalized_user_name = Some(self.normalize_user_name(name));
@@ -472,6 +642,7 @@ where
 				user.email_confirmed = false;
 			}
 		}
+		// This also renews the security stamp: a pending reset token may be in the old mailbox.
 		self.update(user).await
 	}
 
@@ -585,9 +756,16 @@ where
 		user: &mut UserAccount<TId>,
 		lockout_end: Option<i64>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
+		let security_stamp = Ulid::generate().to_string();
+		let concurrency_stamp = Ulid::generate().to_string();
+		let lockout = lockout_end.map(|end| AdministratorLockout {
+			end,
+			security_stamp: &security_stamp,
+			concurrency_stamp: &concurrency_stamp,
+		});
 		let store = self.manager.store();
 		if !store
-			.set_lockout_end(&user.id, lockout_end)
+			.set_lockout_end(&user.id, lockout)
 			.await
 			.map_err(Self::store_error)?
 		{
@@ -597,6 +775,20 @@ where
 		if lockout_end.is_none() {
 			user.access_failed_count = 0;
 			user.auto_lockout_end = None;
+		} else if let Ok(Some(stored)) = self.find_by_id(&user.id).await {
+			// Take the new stamps only if the copy is otherwise current. If not, saving it has to
+			// fail.
+			let renewed = UserAccount {
+				security_stamp: stored.security_stamp.clone(),
+				concurrency_stamp: stored.concurrency_stamp.clone(),
+				lockout_end: stored.lockout_end,
+				auto_lockout_end: stored.auto_lockout_end,
+				access_failed_count: stored.access_failed_count,
+				..user.clone()
+			};
+			if renewed == stored {
+				*user = stored;
+			}
 		}
 		Ok(())
 	}

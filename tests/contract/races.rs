@@ -105,6 +105,7 @@ async fn register(sign_in: &SignIn) -> UserAccount<String> {
 /// Stores alice's password hashed with settings other than the ones `sign_in` uses.
 async fn outdate_hash(sign_in: &SignIn, alice: &mut UserAccount<String>) {
 	alice.password_hash = Some(outdated_hasher().hash_password(PASSWORD).unwrap());
+	alice.security_stamp = Some("imported".into());
 	sign_in.identity_manager().update(alice).await.unwrap();
 }
 
@@ -369,19 +370,23 @@ async fn a_password_can_be_replaced_only_once_from_the_same_state() {
 	let db = db!(migrated());
 	let sign_in = sign_in(&db.pool);
 	let alice = register(&sign_in).await;
-	let token = alice.security_stamp.clone().unwrap();
-	let mut resets = tokio::task::JoinSet::new();
+	let mut changes = tokio::task::JoinSet::new();
 	for _ in 0..8 {
-		let (sign_in, mut alice, token) = (sign_in.clone(), alice.clone(), token.clone());
-		resets.spawn(async move {
+		let (sign_in, mut alice) = (sign_in.clone(), alice.clone());
+		changes.spawn(async move {
 			let users = sign_in.identity_manager();
 			users
-				.reset_password(&mut alice, &token, OTHER_PASSWORD)
+				.change_password(&mut alice, PASSWORD, OTHER_PASSWORD)
 				.await
 				.is_ok()
 		});
 	}
-	let succeeded = resets.join_all().await.into_iter().filter(|ok| *ok).count();
+	let succeeded = changes
+		.join_all()
+		.await
+		.into_iter()
+		.filter(|ok| *ok)
+		.count();
 	assert_eq!(succeeded, 1);
 }
 
@@ -493,14 +498,26 @@ async fn an_administrator_lockout_works_from_a_stale_copy() {
 	let end = in_an_hour();
 	users.set_lockout_end(&mut stale, Some(end)).await.unwrap();
 	assert_eq!(attempt(&sign_in, PASSWORD).await, SignInResult::LockedOut);
-	// Neither copy knows about the other's change, and neither undoes it.
+	// Neither copy knows about the other's change, so neither can be saved and undo it.
+	let locked = stored(&sign_in, &stale).await;
+	for copy in [&mut current, &mut stale] {
+		let error = users.set_phone_number(copy, None).await.unwrap_err();
+		assert!(
+			matches!(error, IdentityError::ConcurrencyFailure),
+			"{error}"
+		);
+	}
+	assert_eq!(locked.lockout_end, Some(end));
+	assert_eq!(stored(&sign_in, &stale).await, locked);
+	// A copy that was current stays usable.
+	let mut current = locked;
+	users
+		.set_lockout_end(&mut current, Some(end + 1))
+		.await
+		.unwrap();
+	assert_eq!(current, stored(&sign_in, &stale).await);
 	users.set_phone_number(&mut current, None).await.unwrap();
-	assert_eq!(stored(&sign_in, &stale).await.lockout_end, Some(end));
-	let error = users.set_phone_number(&mut stale, None).await.unwrap_err();
-	assert!(
-		matches!(error, IdentityError::ConcurrencyFailure),
-		"{error}"
-	);
+	assert_eq!(stored(&sign_in, &stale).await.lockout_end, Some(end + 1));
 	users.delete(&stale).await.unwrap();
 	let error = users.set_lockout_end(&mut stale, None).await.unwrap_err();
 	assert!(matches!(error, IdentityError::UserNotFound), "{error}");
@@ -524,7 +541,6 @@ async fn a_late_hash_upgrade_does_not_restore_an_old_password() {
 	assert_password_changed(&sign_in).await;
 }
 
-/// A lockout renews no stamp, so the write alone would not notice it.
 #[tokio::test]
 async fn an_administrator_lockout_stops_a_password_change_from_a_stale_copy() {
 	let db = db!(migrated());

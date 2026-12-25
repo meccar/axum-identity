@@ -10,6 +10,7 @@ For databases created before the `20261225…` migrations, that is, by commit `6
 | --- | --- |
 | `20261225000000` to `…02` | `lockout_end` becomes seconds since the Unix epoch (`BIGINT`, or `INTEGER` on SQLite). MySQL needs three files |
 | `20261225000100` | New nullable column `auto_lockout_end` |
+| `20261225000200` | New table `security_tokens`. Existing tables do not change |
 
 Existing `lockout_end` values keep their meaning: they become administrator lockouts. The old schema cannot tell the two kinds apart, and treating all of them this way never lifts a restriction. Automatic ones still end at their original time.
 
@@ -69,7 +70,7 @@ It starts normally, because its `migrate` ignores migrations it does not know. N
 | Save a copy loaded before an administrator locked the user | **Removes the administrator's lockout** | Fails |
 | Lock a user after failures | Writes `lockout_end`, so the new code treats it as an administrator's lockout until it ends | Fails |
 
-It also ignores `concurrency_stamp`, so while one old instance runs, SEC-5 is open for every user.
+It also ignores `concurrency_stamp`, so while one old instance runs, SEC-5 is open for every user. **It still accepts the security stamp as a password reset token** (SEC-2), whatever the new instances do.
 
 ### New code on the old schema
 
@@ -87,4 +88,19 @@ Code that compiles unchanged can still behave differently:
 - With two-factor on, a correct password no longer clears the failure count. Call `reset_access_failed_count` after the second step.
 - `create` sets `lockout_enabled = true` unless `lockout.allowed_for_new_users` is false.
 - `sign_in` reads the user from the database, and returns `SecurityStampMismatch` or `UserNotFound` for a stale copy.
-- `lockout_end` is a number, or `null`, in JSON. It used to be a string.
+- `reset_password` accepts only tokens from `generate_password_reset_token`. Links sent before the upgrade, which carried the security stamp, stop working.
+- `set_email` and `set_two_factor_enabled` rotate the security stamp, which signs the user out everywhere. Start a new session if the user should stay signed in.
+- `IdentityManager::update` does the same if the email address or two-factor setting differs from the stored one. It refuses a different `password_hash` with `ConcurrencyFailure`, unless `security_stamp` is new too: use `set_password`, or set both to import a hash. It also validates a new name or address, and marks a new address unconfirmed, so set `email_confirmed` with `confirm_email` afterwards. It reads the user first, which costs one query.
+- `set_lockout_end(Some(_))` ends all sessions, and copies of the user loaded earlier can no longer be saved. A custom `UserAccountStore` receives both new stamps there and has to write them.
+- Email addresses with spaces, line breaks or control characters are rejected. Stored ones stay.
+
+## Code that no longer compiles
+
+| Error | Do this |
+| --- | --- |
+| `UserAccount` or `UserToken` is not `Serialize` | Return `UserProfile::from(&user)`, or a type of your own |
+| `UserAccount` or `UserToken` is not `Deserialize` | Accept a type with only the fields the caller may set. A cache or export needs its own type, stored as carefully as the database |
+| `reset_password` not found, in code generic over `TIdentityManager`, or a mock that implements it | Use `IdentityManager`, or bound the store with `SecurityTokenStore` |
+| `SecurityTokenStore` is not implemented for a custom user store | Implement it to use password reset and sessions. The rest works without |
+
+A user without a security stamp, such as an imported one, cannot get a session or a reset token. Call `update_security_stamp` once for each.

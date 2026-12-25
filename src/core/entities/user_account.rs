@@ -1,12 +1,31 @@
-use serde::{Deserialize, Serialize};
+use std::fmt;
+
 use sqlx::FromRow;
 use ulid::Ulid;
 
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Entity;
 
+use super::redacted;
+
+/// A user as stored, including the password hash and the security stamp.
+///
+/// It implements neither `Serialize` nor `Deserialize`: a handler that returned one would publish
+/// the secrets, and a handler that accepted one would let the caller confirm its own email address
+/// or choose its own ID. Return a [`UserProfile`](super::UserProfile), and accept a type with only
+/// the fields the caller may set.
+///
+/// ```compile_fail,E0277
+/// fn send<T: serde::Serialize>(_: T) {}
+/// send(axum_identity::UserAccount::<String>::create("alice"));
+/// ```
+///
+/// ```compile_fail,E0277
+/// fn receive<T: serde::de::DeserializeOwned>() {}
+/// receive::<axum_identity::UserAccount<String>>();
+/// ```
 #[allow(clippy::struct_excessive_bools)]
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
+#[derive(Clone, PartialEq, Eq, FromRow)]
 pub struct UserAccount<TId> {
 	pub id: TId,
 	pub user_name: Option<String>,
@@ -54,6 +73,30 @@ impl<TId: IdentityId> UserAccount<TId> {
 
 	pub fn create(user_name: impl Into<String>) -> Self {
 		Self::new(TId::generate(), user_name)
+	}
+}
+
+/// Hides the password hash and the security stamp.
+impl<TId: fmt::Debug> fmt::Debug for UserAccount<TId> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("UserAccount")
+			.field("id", &self.id)
+			.field("user_name", &self.user_name)
+			.field("normalized_user_name", &self.normalized_user_name)
+			.field("email", &self.email)
+			.field("normalized_email", &self.normalized_email)
+			.field("email_confirmed", &self.email_confirmed)
+			.field("password_hash", &redacted(self.password_hash.as_ref()))
+			.field("security_stamp", &redacted(self.security_stamp.as_ref()))
+			.field("concurrency_stamp", &self.concurrency_stamp)
+			.field("phone_number", &self.phone_number)
+			.field("phone_number_confirmed", &self.phone_number_confirmed)
+			.field("two_factor_enabled", &self.two_factor_enabled)
+			.field("lockout_end", &self.lockout_end)
+			.field("auto_lockout_end", &self.auto_lockout_end)
+			.field("lockout_enabled", &self.lockout_enabled)
+			.field("access_failed_count", &self.access_failed_count)
+			.finish()
 	}
 }
 
