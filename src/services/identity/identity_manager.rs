@@ -5,7 +5,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::security::{PasswordHasher, PasswordVerificationResult};
-use crate::core::abstractions::user_account_store::UserAccountStore;
+use crate::core::abstractions::user_account_store::{FailedAccess, UserAccountStore};
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
 use crate::infra::security::Argon2PasswordHasher;
@@ -99,7 +99,24 @@ where
 		IdentityError::Store(error)
 	}
 
-	fn seconds_since_epoch() -> i64 {
+	/// Whether an administrator's lockout is in force.
+	pub(super) fn is_locked_by_administrator(user: &UserAccount<TId>) -> bool {
+		user.lockout_end
+			.is_some_and(|end| end > Self::seconds_since_epoch())
+	}
+
+	fn password_matches(
+		&self,
+		user: &UserAccount<TId>,
+		password: &str,
+	) -> Result<bool, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let Some(hash) = &user.password_hash else {
+			return Ok(false);
+		};
+		Ok(self.verify_password(password, hash)? != PasswordVerificationResult::Failed)
+	}
+
+	pub(super) fn seconds_since_epoch() -> i64 {
 		std::time::SystemTime::now()
 			.duration_since(std::time::UNIX_EPOCH)
 			.map_or(0, |duration| {
@@ -232,6 +249,9 @@ where
 		user.password_hash = Some(password_hash);
 		user.security_stamp = Some(Ulid::generate().to_string());
 		user.concurrency_stamp = Some(Ulid::generate().to_string());
+		if self.options.lockout.allowed_for_new_users {
+			user.lockout_enabled = true;
+		}
 		self.manager
 			.store()
 			.create(user)
@@ -247,14 +267,7 @@ where
 		if self.is_locked_out(user) {
 			return Err(IdentityError::LockedOut);
 		}
-		let Some(hash) = &user.password_hash else {
-			return Ok(false);
-		};
-		match self.verify_password(password, hash)? {
-			PasswordVerificationResult::Failed => Ok(false),
-			PasswordVerificationResult::Success
-			| PasswordVerificationResult::SuccessRehashNeeded => Ok(true),
-		}
+		self.password_matches(user, password)
 	}
 
 	fn has_password(&self, user: &UserAccount<TId>) -> bool {
@@ -308,7 +321,17 @@ where
 		current_password: &str,
 		new_password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		if !self.check_password(user, current_password)? {
+		let matches = self.password_matches(user, current_password)?;
+		// Read again, because a lockout does not renew the concurrency stamp. Only an
+		// administrator's counts: anyone can cause an automatic one, and it must not stop the
+		// owner from changing a password that is under attack.
+		let Some(stored) = self.find_by_id(&user.id).await? else {
+			return Err(IdentityError::UserNotFound);
+		};
+		if Self::is_locked_by_administrator(&stored) {
+			return Err(IdentityError::LockedOut);
+		}
+		if !matches {
 			return Err(IdentityError::PasswordMismatch);
 		}
 		self.set_password(user, new_password).await
@@ -386,18 +409,26 @@ where
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.concurrency_stamp = Some(Ulid::generate().to_string());
+		let read_stamp = user.concurrency_stamp.replace(Ulid::generate().to_string());
 		if let Some(name) = &user.user_name {
 			user.normalized_user_name = Some(self.normalize_user_name(name));
 		}
 		if let Some(email) = &user.email {
 			user.normalized_email = Some(self.normalize_email(email));
 		}
-		self.manager
-			.store()
-			.update(user)
-			.await
-			.map_err(Self::store_error)
+		let store = self.manager.store();
+		let result = store.update_if_unchanged(user, read_stamp.as_deref()).await;
+		if matches!(result, Ok(true)) {
+			return Ok(());
+		}
+		// Not written, so the caller's copy must not look current.
+		user.concurrency_stamp = read_stamp;
+		result.map_err(Self::store_error)?;
+		if self.find_by_id(&user.id).await?.is_some() {
+			Err(IdentityError::ConcurrencyFailure)
+		} else {
+			Err(IdentityError::UserNotFound)
+		}
 	}
 
 	async fn delete(
@@ -491,40 +522,53 @@ where
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<bool, IdentityError<Self::StoreError>> {
-		if !self.options.lockout.enabled || !user.lockout_enabled {
-			return Ok(false);
+		let options = &self.options.lockout;
+		if options.enabled {
+			let now = Self::seconds_since_epoch();
+			let seconds = i64::try_from(options.default_lockout_secs).unwrap_or(i64::MAX);
+			let failure = FailedAccess {
+				now,
+				max_attempts: i32::try_from(options.max_failed_attempts).unwrap_or(i32::MAX),
+				lockout_end: now.saturating_add(seconds),
+			};
+			self.manager
+				.store()
+				.record_failed_access(&user.id, failure)
+				.await
+				.map_err(Self::store_error)?;
 		}
-		user.access_failed_count = user.access_failed_count.saturating_add(1);
-		let max_attempts =
-			i32::try_from(self.options.lockout.max_failed_attempts).unwrap_or(i32::MAX);
-		let locked = user.access_failed_count >= max_attempts;
-		if locked {
-			let seconds =
-				i64::try_from(self.options.lockout.default_lockout_secs).unwrap_or(i64::MAX);
-			user.lockout_end =
-				Some((Self::seconds_since_epoch().saturating_add(seconds)).to_string());
-		}
-		self.update(user).await?;
-		Ok(locked)
+		let Some(stored) = self.find_by_id(&user.id).await? else {
+			return Err(IdentityError::UserNotFound);
+		};
+		user.access_failed_count = stored.access_failed_count;
+		user.auto_lockout_end = stored.auto_lockout_end;
+		Ok(self.is_locked_out(&stored))
 	}
 
 	async fn reset_access_failed_count(
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
+		let store = self.manager.store();
+		if !store
+			.reset_failed_access(&user.id)
+			.await
+			.map_err(Self::store_error)?
+		{
+			return Err(IdentityError::UserNotFound);
+		}
 		user.access_failed_count = 0;
-		user.lockout_end = None;
-		self.update(user).await
+		user.auto_lockout_end = None;
+		Ok(())
 	}
 
 	fn is_locked_out(&self, user: &UserAccount<TId>) -> bool {
-		if !self.options.lockout.enabled || !user.lockout_enabled {
-			return false;
-		}
-		user.lockout_end
-			.as_deref()
-			.and_then(|value| value.parse::<i64>().ok())
-			.is_some_and(|end| end > Self::seconds_since_epoch())
+		Self::is_locked_by_administrator(user)
+			|| (self.options.lockout.enabled
+				&& user.lockout_enabled
+				&& user
+					.auto_lockout_end
+					.is_some_and(|end| end > Self::seconds_since_epoch()))
 	}
 
 	async fn set_lockout_enabled(
@@ -539,9 +583,21 @@ where
 	async fn set_lockout_end(
 		&self,
 		user: &mut UserAccount<TId>,
-		lockout_end: Option<&str>,
+		lockout_end: Option<i64>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.lockout_end = lockout_end.map(ToOwned::to_owned);
-		self.update(user).await
+		let store = self.manager.store();
+		if !store
+			.set_lockout_end(&user.id, lockout_end)
+			.await
+			.map_err(Self::store_error)?
+		{
+			return Err(IdentityError::UserNotFound);
+		}
+		user.lockout_end = lockout_end;
+		if lockout_end.is_none() {
+			user.access_failed_count = 0;
+			user.auto_lockout_end = None;
+		}
+		Ok(())
 	}
 }

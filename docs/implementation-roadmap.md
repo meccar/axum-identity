@@ -1,0 +1,357 @@
+# Implementation roadmap
+
+**Progress:** R-01 to R-07 are done. Next is R-08, which includes the last open critical finding, SEC-2.
+
+Based on an audit of commit `6e110b8` covering features, implementation, database, security, testing and API design.
+
+Finding IDs point to the detail: SEC-* in [security-model.md](security-model.md), DB-* in [database-design.md](database-design.md), IMP-* in [feature-matrix.md](feature-matrix.md), API-* in [architecture.md](architecture.md).
+
+## Summary
+
+The crate has a sound structure, but it is not safe to use for sign-in yet, and it does not sign anyone in: there are no sessions. Work falls into five milestones.
+
+| Milestone | Goal | Items |
+| --- | --- | --- |
+| 0. Safety net | Tests that notice when security breaks | R-01 to R-03 |
+| 1. Safe core | No critical or high security or data defects in existing features | R-04 to R-11 |
+| 2. Consistent storage | Same behaviour on all three databases | R-12 to R-15 |
+| 3. Stable API | Breaking changes made before the first release | R-16 to R-19 |
+| 4. Usable 0.1 | Tokens, roles, sessions and guards | R-20 to R-27 |
+
+## How to read this
+
+**Severity:** Critical = account takeover, or a core function that does not work at all. High = serious weakness or wrong result in normal use. Medium = limited or conditional. Low = minor.
+
+**Complexity** is about scope and risk, not time:
+
+| Size | Meaning |
+| --- | --- |
+| S | One area, no schema change, little or no public API change |
+| M | Several files, or one schema or public API change |
+| L | A new subsystem, or a change that cuts across layers and backends |
+| XL | Several subsystems plus outside standards |
+
+## Decisions needed
+
+These change the design, so they are the maintainer's to make. Each has a recommendation.
+
+| ID | Decision | Recommendation | Needed by |
+| --- | --- | --- | --- |
+| D1 | Type of `lockout_end` | Implemented as recommended, open to change until release: `Option<i64>` epoch seconds in `BIGINT` | R-05 |
+| D2 | Keep `require_unique_email = false`? | Remove the option. Supporting it means dropping the unique index, and email lookup becomes ambiguous | R-09 |
+| D3 | Support `Uuid` IDs? | Remove until tested on every backend; add back later without breaking anyone | R-15 |
+| D4 | Keep the `T*` manager traits? | Remove them and use inherent methods. This changes a project convention | R-16 |
+| D5 | How managers reach several stores | Decide between one combined store and a service that composes them. Role names and the principal need user, role and claim stores together | R-16 |
+| D6 | Bearer tokens in 0.1? | Defer. Cookie sessions make the crate usable on their own | R-26 |
+
+## Order and dependencies
+
+```mermaid
+flowchart LR
+    R01[R-01 Test harness] --> R02[R-02 Manager tests]
+    R01 --> R03[R-03 CI databases]
+    R03 --> R04[R-04 Migration runner]
+    R04 --> R05[R-05 lockout_end]
+    R02 --> R06[R-06 Safe writes]
+    R05 --> R06
+    R06 --> R07[R-07 Lockout rules]
+    R06 --> R09[R-09 Manager rules]
+    R02 --> R10[R-10 Sign-in hardening]
+    R04 --> R12[R-12 Schema]
+    R06 --> R16[R-16 Manager shape]
+    R09 --> R20[R-20 Token provider]
+    R12 --> R21[R-21 Role names]
+    R16 --> R21
+    R21 --> R23[R-23 Principal]
+    R23 --> R24[R-24 Sessions]
+    R20 --> R27[R-27 Release]
+    R24 --> R25[R-25 Guards]
+    R25 --> R27
+```
+
+Three orderings matter most:
+
+1. **R-06 before R-07.** Turning lockout on by default (SEC-1) while SEC-5 is open would let anyone undo a password change by sending wrong passwords.
+2. **R-04 before any new migration.** R-05 and R-12 add migrations, and a failed one can block other instances or need manual repair on MySQL.
+3. **Role normalization before the MySQL collation change**, both in R-12. Role lookup on MySQL works today only because matching is loose.
+
+R-08 depends on nothing and closes several easy attacks, so it can go first.
+
+## Milestone 0: Safety net
+
+### R-01: Test harness and store contract suite
+
+**Severity:** High · **Complexity:** M · **Depends on:** nothing
+
+One set of store checks, generic over the backend, called from each backend's test file. Replaces the skip-as-pass behaviour.
+
+- [x] Every check runs as its own named test per backend.
+- [x] Update, delete and lookup tests use at least two rows and confirm the other row is unchanged.
+- [x] PostgreSQL and MySQL use separate variables. With `REQUIRE_DB_TESTS=1`, a missing URL fails the run.
+- [x] Each server test uses its own database and removes it afterwards.
+
+### R-02: Tests for the managers
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-01
+
+- [x] Sign-in is tested for right, wrong, unknown user, no password, unconfirmed and locked, with exact results.
+- [x] Change, set, add and remove password read the row back from the database.
+- [x] Every `IdentityError` variant has a test for its HTTP status and body, and none exposes store or hash detail.
+- [x] Tests for known defects are written with the fix, not ignored or weakened to pass.
+
+### R-03: CI on real databases
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-01
+
+- [x] CI runs the contract suite on SQLite, PostgreSQL and MySQL.
+- [x] Clippy and tests run for each backend alone, and for SQLite without `bcrypt` and without `web`.
+- [x] The MSRV job's log shows Rust 1.94, overriding `rust-toolchain.toml`.
+- [x] The obsolete `RUSTSEC-2026-0459` exception is removed and yanked `serde` versions are updated.
+
+## Milestone 1: Safe core
+
+### R-04: Reliable migrations
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-03 · **Closes:** DB-11, DB-12, DB-14, DB-15
+
+- [x] After a failed migration, a second instance gets an answer within 5 seconds on every backend, and succeeds once the cause is removed.
+- [x] Each new MySQL migration file holds one statement, and the repair procedure is documented.
+- [x] Eight simultaneous `migrate()` calls all succeed, in 20 repeated runs on SQLite.
+- [x] `export_migrations` writes every migration, not one named file, and its use alongside `migrate()` is documented.
+
+### R-05: One representation for `lockout_end`
+
+**Severity:** Critical · **Complexity:** M · **Depends on:** R-04, D1 · **Closes:** DB-1, DB-2, part of SEC-6
+
+- [x] Creating, reading, updating and deleting a user works on all three backends with `lockout_end` both empty and set.
+- [x] `set_lockout_end` cannot be given an unparseable value.
+- [x] A database created by the current migration upgrades with existing lockout values intact.
+
+### R-06: Writes that cannot undo each other
+
+**Severity:** Critical · **Complexity:** L · **Depends on:** R-02, R-05 · **Closes:** SEC-5, SEC-11, IMP-1 (users)
+
+Sign-in updates only its own columns. The failure count is changed in one SQL statement. Other updates check `concurrency_stamp`. This adds methods to the store trait. On MySQL, assign `lockout_end` before the count, because assignments run left to right.
+
+- [x] In 100 rounds of password change against parallel sign-ins, with right and wrong old passwords, the old password never works afterwards.
+- [x] 200 parallel wrong guesses leave the account locked, and a correct password in the same burst fails once the limit is reached.
+- [x] A stale update returns `ConcurrencyFailure` and changes nothing.
+- [x] Updating a deleted user returns `UserNotFound`.
+- [x] All of the above pass on every backend.
+
+### R-07: Lockout rules
+
+**Severity:** Critical · **Complexity:** S · **Depends on:** R-06 · **Closes:** SEC-1, SEC-6, SEC-14
+
+- [x] A user created with default options locks on the fifth failure. An option can turn this off for new users.
+- [x] After a lockout expires, the user has the full number of attempts again.
+- [x] An explicit lockout applies whatever the user's flag says, and resetting the count does not remove it.
+- [x] With two-factor on, a correct password alone does not reset the count.
+
+### R-08: Close the easy leaks
+
+**Severity:** Critical · **Complexity:** S · **Depends on:** nothing · **Closes:** SEC-4, SEC-13, SEC-15, SEC-16, part of SEC-2; IMP-7
+
+- [ ] `reset_password` no longer accepts the security stamp. It is unavailable until R-20.
+- [ ] `Debug` and any serialized form of `UserAccount` and `UserToken` contain no hash, stamp or token value.
+- [ ] A request body cannot set the ID, confirmation flags, stamps or failure count.
+- [ ] Email addresses with whitespace or control characters are rejected.
+- [ ] The README has no route that accepts a user name as proof of identity.
+- [ ] Two-factor cannot be enabled while no second step exists.
+
+### R-09: Manager rules applied consistently
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-06, D2 · **Closes:** IMP-2, IMP-3, IMP-4, SEC-8, SEC-12, part of SEC-7
+
+- [ ] `update` applies the same validation, uniqueness and confirmation rules as the setters. Removing an email frees the address.
+- [ ] After any failed method, the caller's `UserAccount` equals its earlier value (tested with a store that rejects writes).
+- [ ] Changing the name, email, phone or two-factor setting rotates the security stamp.
+- [ ] Confirming a missing email or phone returns an error.
+- [ ] The managers use `PasswordValidator` and `LookupNormalizer`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
+- [ ] Password length counts characters, and names and passwords have maximum lengths.
+- [ ] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
+
+### R-10: Sign-in hardening
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10, SEC-18, IMP-5
+
+Moves hashing off the async threads, which makes `check_password` async and breaks callers.
+
+- [ ] Every sign-in path runs exactly one password verification, including unknown users and users with no password (checked with a counting hasher).
+- [ ] `NotAllowed` is returned only after a correct password.
+- [ ] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers.
+- [ ] A weak legacy hash is upgraded even if its password fails the current policy.
+- [ ] Unsupported or damaged hashes return an error. Argon2 settings below a safe minimum are rejected.
+
+### R-11: Ownership checks on removal
+
+**Severity:** Low · **Complexity:** S · **Depends on:** R-01 · **Closes:** SEC-17
+
+- [ ] Removing a claim or login requires the user ID, and does nothing when it belongs to someone else.
+
+## Milestone 2: Consistent storage
+
+### R-12: Schema corrections
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-04 · **Closes:** DB-5, DB-9, DB-10, DB-13
+
+In this order: role normalization, full unique indexes, `role_id` index, MySQL collation.
+
+- [ ] "Admin" and "ADMIN" cannot both exist, and either finds the role, on every backend.
+- [ ] Login keys `aBc` and `ABC` can belong to different users, and `JOSE` does not find `JOSÉ`.
+- [ ] Upsert on `normalized_name` works on every backend.
+- [ ] Databases with existing data upgrade, with a clear error if duplicates block it.
+
+### R-13: Composite keys and a smaller `Repository`
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-01 · **Closes:** DB-3, DB-4, API-7
+
+Move the by-ID methods to a trait that only single-key entities implement, and bulk operations and paging out of the required set.
+
+- [ ] Calling a by-ID method on a user-role, login or token store does not compile.
+- [ ] Paging those stores works on every backend.
+- [ ] A second `set_token` for the same key replaces the value.
+- [ ] A custom user store needs no more than six methods, plus those R-06 adds.
+
+### R-14: Safe upserts and limits
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-12, R-13 · **Closes:** DB-6, DB-16
+
+- [ ] An upsert never changes a row other than the one matched by the named columns, on every backend.
+- [ ] Values that are too long are rejected by the managers with the same error everywhere.
+- [ ] Repeated keys in one batch give the same result on every backend.
+- [ ] A bulk insert of 16,000 rows of 1 KB succeeds on MySQL with a 4 MB packet limit.
+
+### R-15: Resolve `Uuid` support
+
+**Severity:** Medium · **Complexity:** S to remove, M to support · **Depends on:** R-01, D3 · **Closes:** DB-7
+
+- [ ] Either `Uuid` passes the whole contract suite on every backend, or it does not compile as an ID.
+
+## Milestone 3: Stable API
+
+These break callers, so they belong before the first published release.
+
+### R-16: One clear manager
+
+**Severity:** High · **Complexity:** L · **Depends on:** R-06, D4, D5 · **Closes:** API-2, API-3
+
+- [ ] No public manager can create a user without validation and normalization.
+- [ ] Register and sign-in need no trait imports (if D4 is accepted).
+- [ ] The chosen design lets one service read a user's roles and claims.
+- [ ] `examples/basic.rs` registers a user and signs in.
+
+### R-17: A builder that builds
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-16 · **Closes:** API-4, API-9
+
+- [ ] Getting from a pool to a working manager is one expression with no type annotations.
+- [ ] Options given to the builder change behaviour. `auto_migrate` works or is gone.
+- [ ] An unsupported ID type fails to compile where it is chosen.
+
+### R-18: Errors callers can act on
+
+**Severity:** High · **Complexity:** M · **Depends on:** R-16 · **Closes:** API-1, API-5, DB-8
+
+- [ ] Of two simultaneous registrations with one name, exactly one succeeds and the other gets `DuplicateUserName` (409).
+- [ ] A weak password returns 400 with a stable code for each failed rule.
+- [ ] Error enums are `#[non_exhaustive]`, and store errors keep their source.
+- [ ] Adding a password when one exists has its own error.
+
+### R-19: Deliberate public surface
+
+**Severity:** Medium · **Complexity:** M · **Depends on:** R-13, R-16 to R-18 · **Closes:** API-6, API-8, API-10, API-12
+
+- [ ] Internal modules are private, and custom stores, IDs and hashers can be written using documented exports only.
+- [ ] `use axum_identity::*` does not shadow `core`.
+- [ ] Adding an entity field or option does not break callers.
+- [ ] No public option, type or dependency is unused.
+
+## Milestone 4: Usable 0.1
+
+### R-20: Token provider with reset and confirmation
+
+**Severity:** Critical (missing) · **Complexity:** L · **Depends on:** R-08, R-09 · **Closes:** SEC-2, rest of SEC-7
+
+- [ ] Tokens expire and fail for another user, purpose or email address, after use, and after a security stamp change.
+- [ ] The database never holds a usable token, and comparison is constant-time.
+- [ ] Email confirmation, email change and password reset all require a token.
+
+### R-21: Roles by name
+
+**Severity:** High (missing) · **Complexity:** M · **Depends on:** R-12, R-16
+
+- [ ] Users can be added to, removed from and checked against roles by name, in any case.
+- [ ] `role_exists` works, and a user's roles are returned as names.
+
+### R-22: Complete claim operations
+
+**Severity:** Medium (missing) · **Complexity:** S · **Depends on:** R-16
+
+- [ ] Claims can be added in batches, replaced and removed by type and value, and users can be found by claim.
+- [ ] A failed batch changes nothing.
+
+### R-23: Claims principal
+
+**Severity:** High (missing) · **Complexity:** S · **Depends on:** R-21, R-22
+
+- [ ] The principal holds the ID, name, email, roles and claims, and never the password hash.
+
+### R-24: Cookie sessions
+
+**Severity:** Critical (missing) · **Complexity:** L · **Depends on:** R-07, R-10, R-17, R-23
+
+- [ ] Sign-in sets an `HttpOnly`, `Secure`, `SameSite` cookie; sign-out makes it unusable; a changed or expired cookie gives 401.
+- [ ] Changing the password ends other sessions within the configured interval and keeps the current one.
+- [ ] `is_persistent` takes effect. `RequiresTwoFactor` never creates a full session.
+- [ ] An extractor gives handlers the current user.
+
+### R-25: Role and claim guards
+
+**Severity:** High (missing) · **Complexity:** S · **Depends on:** R-24
+
+- [ ] A guarded route returns 401 when signed out, 403 without the role or claim, and 200 with it.
+
+### R-26: Bearer tokens (deferred if D6 is accepted)
+
+**Severity:** Medium (missing) · **Complexity:** M · **Depends on:** R-20, R-23
+
+- [ ] Expired tokens are rejected, and refresh fails after a security stamp change.
+
+### R-27: Documentation and release
+
+**Severity:** High · **Complexity:** M · **Depends on:** all 0.1 items · **Closes:** API-11
+
+- [ ] All README Rust code compiles in CI, and rustdoc builds without warnings.
+- [ ] Both licence files exist. The package contains no databases, editor or tool output.
+- [ ] The `release-readiness` skill returns GO.
+
+## After 0.1
+
+| Item | Complexity | Depends on | Main acceptance test |
+| --- | --- | --- | --- |
+| TOTP, recovery codes, remembered device | L | R-13, R-24 | RFC 6238 examples pass; no code works twice; wrong codes count toward lockout |
+| External login (OAuth/OIDC) | L | R-12, R-24, creating users without a password | Bad state is rejected; accounts are never linked by email alone |
+| Role claims | M | R-23 | A role's claims appear in the principal on every backend |
+| Phone number change by code | M | R-20 | A code works once, for one number |
+| Personal data export | S | R-21 | Includes profile, logins and claims; excludes secrets |
+| Ready-made endpoints | L | R-20, R-24 | Reset gives the same response for known and unknown emails |
+| Passkeys | XL | R-24 | A replayed challenge is rejected |
+
+## Exit checks
+
+| Milestone | Done when |
+| --- | --- |
+| 0 | CI runs real tests on all three databases, and a missing database fails the run |
+| 1 | No open Critical or High SEC-*, DB-1, DB-2, DB-11 or DB-12, except SEC-2, whose unsafe path is removed. All 22 deliberate bugs from the audit are caught |
+| 2 | The compatibility matrix has no ❌ for a supported feature |
+| 3 | The register and sign-in app compiles with root imports only, and no further breaking change is planned |
+| 4 | R-27 is complete |
+
+## How the findings were checked
+
+Six agents audited separately. The serious new findings were then reproduced with a second, separate test program: SEC-5, SEC-11 to SEC-15, IMP-1, IMP-2, IMP-4, DB-6 and DB-10 to DB-14. DB-1 to DB-5 and SEC-1 to SEC-3 had been reproduced earlier.
+
+Resting on one agent's run: SEC-9, SEC-10, SEC-18, IMP-3, IMP-5, DB-15, DB-16 and the mutation results. Findings marked "by reading" were not run.
+
+Not covered: MariaDB, older database versions, sign-in and lockout on PostgreSQL (blocked by DB-1), and ASP.NET Core Identity's own documentation, which was compared from memory.

@@ -13,7 +13,11 @@ pub(crate) fn quote_list<DB: Dialect>(idents: &[&str]) -> String {
 #[derive(Debug, Clone, Copy)]
 enum Mode {
 	Insert,
-	Update { id_column: &'static str },
+	Update {
+		id_column: &'static str,
+		/// Other columns to leave alone.
+		except: &'static [&'static str],
+	},
 }
 
 pub struct ColumnBinder<'qb, DB: Dialect> {
@@ -34,9 +38,18 @@ impl<'qb, 'args, DB: Dialect> ColumnBinder<'qb, DB> {
 
 	#[must_use]
 	pub fn update(qb: &'qb mut QueryBuilder<DB>, id_column: &'static str) -> Self {
+		Self::update_except(qb, id_column, &[])
+	}
+
+	#[must_use]
+	pub(crate) fn update_except(
+		qb: &'qb mut QueryBuilder<DB>,
+		id_column: &'static str,
+		except: &'static [&'static str],
+	) -> Self {
 		Self {
 			qb,
-			mode: Mode::Update { id_column },
+			mode: Mode::Update { id_column, except },
 			first: true,
 		}
 	}
@@ -45,7 +58,9 @@ impl<'qb, 'args, DB: Dialect> ColumnBinder<'qb, DB> {
 	where
 		T: 'args + Encode<'args, DB> + Type<DB>,
 	{
-		if matches!(self.mode, Mode::Update { id_column } if id_column == column) {
+		if let Mode::Update { id_column, except } = self.mode
+			&& (id_column == column || except.contains(&column))
+		{
 			return self;
 		}
 		if !self.first {

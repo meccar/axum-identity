@@ -39,3 +39,52 @@ impl<T> IntoResponse for IdentityError<T> {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	async fn respond(error: IdentityError<&str>) -> (u16, String) {
+		let response = error.into_response();
+		let status = response.status().as_u16();
+		let body = axum::body::to_bytes(response.into_body(), 1024)
+			.await
+			.unwrap();
+		(status, String::from_utf8(body.to_vec()).unwrap())
+	}
+
+	#[tokio::test]
+	async fn every_error_has_a_fixed_status_and_a_body_without_detail() {
+		for (error, status, body) in [
+			(IdentityError::UserNotFound, 404, "resource not found"),
+			(IdentityError::PasswordMismatch, 401, "invalid credentials"),
+			(IdentityError::InvalidToken, 401, "invalid credentials"),
+			(IdentityError::LockedOut, 423, "account is locked out"),
+			(IdentityError::DuplicateUserName, 409, "conflict"),
+			(IdentityError::DuplicateEmail, 409, "conflict"),
+			(IdentityError::ConcurrencyFailure, 409, "conflict"),
+			(IdentityError::InvalidUserName, 400, "invalid request"),
+			(IdentityError::InvalidEmail, 400, "invalid request"),
+			(
+				IdentityError::PasswordValidation(vec!["rule".into()]),
+				400,
+				"invalid request",
+			),
+			(IdentityError::NotAllowed, 403, "operation not allowed"),
+			(
+				IdentityError::SecurityStampMismatch,
+				409,
+				"security state changed",
+			),
+			(
+				IdentityError::PasswordHash("secret".into()),
+				500,
+				"internal server error",
+			),
+			(IdentityError::Store("secret"), 500, "internal server error"),
+		] {
+			let name = format!("{error:?}");
+			assert_eq!(respond(error).await, (status, body.to_owned()), "{name}");
+		}
+	}
+}

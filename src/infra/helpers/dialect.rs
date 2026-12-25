@@ -20,8 +20,10 @@ impl Dialect for sqlx::Sqlite {
 		"?".into()
 	}
 
+	/// Backticks, because `SQLite` reads an unknown name in double quotes as a string. A mistake
+	/// would then match rows instead of failing.
 	fn quote(i: &str) -> String {
-		format!("\"{}\"", i.replace('"', "\"\""))
+		format!("`{}`", i.replace('`', "``"))
 	}
 
 	const SUPPORTS_RETURNING: bool = true; // SQLite 3.35+

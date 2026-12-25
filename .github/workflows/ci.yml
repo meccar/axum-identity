@@ -18,7 +18,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RUST_TOOLCHAIN: 1.94.0
 
 jobs:
   quality:
@@ -27,17 +26,56 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: ${{ env.RUST_TOOLCHAIN }}
-          components: rustfmt, clippy
+      # Installs the toolchain and components pinned in rust-toolchain.toml.
+      - run: rustup toolchain install
 
       - uses: Swatinem/rust-cache@v2
 
       - run: make format-check
       - run: make lint
       - run: make check
-      - run: make test
+
+  databases:
+    name: Tests on every database
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_PASSWORD: test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s --health-timeout 5s --health-retries 20
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: test
+        ports: ["3306:3306"]
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 -ptest"
+          --health-interval 5s --health-timeout 5s --health-retries 30
+    env:
+      TEST_POSTGRES_URL: postgres://postgres:test@127.0.0.1:5432/postgres
+      TEST_MYSQL_URL: mysql://root:test@127.0.0.1:3306/mysql
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: make test-databases
+
+  msrv:
+    name: Minimum Rust version
+    runs-on: ubuntu-latest
+    env:
+      # Takes precedence over rust-toolchain.toml. Keep equal to rust-version in Cargo.toml.
+      RUSTUP_TOOLCHAIN: 1.94.0
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install 1.94.0 --profile minimal
+      - uses: Swatinem/rust-cache@v2
+      - run: rustc --version | grep -F 'rustc 1.94.'
+      - run: make check
 
   security:
     name: Dependency Security Audit

@@ -1,15 +1,39 @@
 #![cfg(feature = "mysql")]
 
 mod common;
+mod contract;
 
-#[cfg(feature = "mysql")]
-#[tokio::test]
-async fn mysql_migrations_are_idempotent() {
-	if std::env::var("TEST_DATABASE_URL").is_err() {
-		return;
+mod backend {
+	use std::str::FromStr;
+
+	use sqlx::mysql::{MySqlConnectOptions, MySqlConnection};
+	use sqlx::{AssertSqlSafe, Connection};
+
+	use crate::common::{TestDb, server_url};
+
+	pub(crate) type Db = sqlx::MySql;
+
+	pub(crate) async fn empty() -> Option<TestDb> {
+		let server =
+			MySqlConnectOptions::from_str(&server_url("TEST_MYSQL_URL")?).expect("TEST_MYSQL_URL");
+		let name = format!("axum_identity_{}", uuid::Uuid::new_v4().simple());
+		run(&server, format!("CREATE DATABASE {name}")).await;
+		let options = server.clone().database(&name);
+		let cleanup = move || {
+			tokio::runtime::Runtime::new()
+				.expect("start the cleanup runtime")
+				.block_on(run(&server, format!("DROP DATABASE {name}")));
+		};
+		Some(TestDb::new(options, cleanup).await)
 	}
-	let pool = sqlx::MySqlPool::connect(&std::env::var("TEST_DATABASE_URL").unwrap())
-		.await
-		.unwrap();
-	common::migrate_twice(&pool).await;
+
+	async fn run(server: &MySqlConnectOptions, sql: String) {
+		let mut connection = MySqlConnection::connect_with(server)
+			.await
+			.expect("connect to the server");
+		sqlx::raw_sql(AssertSqlSafe(sql))
+			.execute(&mut connection)
+			.await
+			.expect("manage the test database");
+	}
 }

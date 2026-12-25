@@ -84,6 +84,26 @@ mod tests {
 	}
 
 	#[test]
+	fn validator_reports_exactly_the_broken_rule() {
+		let options = PasswordOptions {
+			required_unique_chars: 5,
+			..Default::default()
+		};
+		for (password, expected) in [
+			("Aa1!bcd", "at least 8 characters"),
+			("Strong!!Pass", "a digit"),
+			("STRONG1!PASS", "a lowercase"),
+			("strong1!pass", "an uppercase"),
+			("Strong11Pass", "a non-alphanumeric"),
+			("Aa1!Aa1!Aa1!", "at least 5 unique"),
+		] {
+			let failures = DefaultPasswordValidator.validate(password, &options);
+			assert_eq!(failures.len(), 1, "{password}: {failures:?}");
+			assert!(failures[0].contains(expected), "{password}: {failures:?}");
+		}
+	}
+
+	#[test]
 	fn validator_accepts_a_strong_password() {
 		let failures =
 			DefaultPasswordValidator.validate("Strong1!Pass", &PasswordOptions::default());

@@ -22,6 +22,10 @@ pub trait TUserAccountManager<TId: IdentityId>: Send + Sync {
 		user: &UserAccount<TId>,
 	) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 
+	/// Writes every column, whatever changed since `user` was loaded.
+	///
+	/// An outdated copy brings back an old password, security stamp or lockout. Use
+	/// `IdentityManager::update`, which refuses one.
 	fn update(
 		&self,
 		user: &UserAccount<TId>,

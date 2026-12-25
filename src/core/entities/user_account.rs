@@ -20,7 +20,12 @@ pub struct UserAccount<TId> {
 	pub phone_number: Option<String>,
 	pub phone_number_confirmed: bool,
 	pub two_factor_enabled: bool,
-	pub lockout_end: Option<String>,
+	/// When an administrator's lockout ends, in seconds since the Unix epoch. `None` means there
+	/// is none. It applies whatever [`Self::lockout_enabled`] says.
+	pub lockout_end: Option<i64>,
+	/// When the lockout caused by failed sign-ins ends, in seconds since the Unix epoch.
+	pub auto_lockout_end: Option<i64>,
+	/// Whether failed sign-ins can lock this user out.
 	pub lockout_enabled: bool,
 	pub access_failed_count: i32,
 }
@@ -41,6 +46,7 @@ impl<TId: IdentityId> UserAccount<TId> {
 			phone_number_confirmed: false,
 			two_factor_enabled: false,
 			lockout_end: None,
+			auto_lockout_end: None,
 			lockout_enabled: false,
 			access_failed_count: 0,
 		}
