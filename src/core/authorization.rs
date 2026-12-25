@@ -3,7 +3,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use crate::core::entities::{UserAccount, UserClaim};
+use crate::core::entities::{UserAccount, UserClaim, normalize_role_name};
 
 /// The signed-in user, with the roles and claims stored for them when the session was checked.
 ///
@@ -62,10 +62,12 @@ impl<TId> Principal<TId> {
 		&self.claims
 	}
 
-	/// Whether the user has a role with exactly this name. `admin` and `Admin` are two roles.
+	/// Whether the user has the role with this name. Names are compared like everywhere else, by
+	/// [`normalize_role_name`](crate::normalize_role_name): `admin` and `Admin` are one role.
 	#[must_use]
 	pub fn has_role(&self, role: &str) -> bool {
-		self.roles.iter().any(|r| r == role)
+		let role = normalize_role_name(role);
+		self.roles.iter().any(|r| normalize_role_name(r) == role)
 	}
 
 	/// Whether the user has a claim with exactly this type and value.
@@ -168,10 +170,15 @@ mod tests {
 	}
 
 	#[test]
-	fn roles_and_claims_must_match_exactly() {
-		let user = user(&["admin"], &[(Some("dept"), Some("it")), (Some("x"), None)]);
-		assert!(Policy::role("admin").allows(&user));
-		for role in ["Admin", "admin ", "adm", ""] {
+	fn roles_match_by_normalized_name_and_claims_exactly() {
+		let user = user(
+			&["Admin", "R\u{e9}dacteur"],
+			&[(Some("dept"), Some("it")), (Some("x"), None)],
+		);
+		for role in ["admin", "Admin", "ADMIN", " admin ", "re\u{301}dacteur"] {
+			assert!(Policy::role(role).allows(&user), "{role}");
+		}
+		for role in ["adm", "admins", "ad min", "redacteur", ""] {
 			assert!(!Policy::role(role).allows(&user), "{role}");
 		}
 		assert!(Policy::claim("dept", "it").allows(&user));

@@ -26,6 +26,7 @@ sqlx = { version = "0.9.1", features = ["runtime-tokio", "tls-rustls", "uuid", "
 tokio = { version = "1.54.1", features = ["rt", "sync"] }
 thiserror = "2.0.18"
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
+unicode-normalization = "0.1"
 ulid = { version = "3.0.0", features = ["serde"] }
 argon2 = "0.5"
 rand = "0.9"

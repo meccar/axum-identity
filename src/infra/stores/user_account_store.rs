@@ -23,6 +23,8 @@ where
 	for<'q> i32: Encode<'q, DB> + Type<DB>,
 {
 	const TABLE: &'static str = "user_accounts";
+	const UNIQUE_KEYS: &'static [&'static [&'static str]] =
+		&[&["normalized_user_name"], &["normalized_email"]];
 	const COLUMNS: &'static [&'static str] = &[
 		"id",
 		"user_name",

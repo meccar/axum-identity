@@ -19,7 +19,8 @@ pub use crate::core::config::{
 	PasswordOptions, SignInOptions, TokenOptions, UserOptions,
 };
 pub use crate::core::entities::{
-	Role, UserAccount, UserClaim, UserLogin, UserProfile, UserRole, UserToken,
+	Role, UserAccount, UserClaim, UserLogin, UserLoginKey, UserProfile, UserRole, UserRoleKey,
+	UserToken, UserTokenKey, normalize_role_name,
 };
 pub use crate::core::errors::{IdentityError, IdentityErrorDescription, IdentityResult};
 pub use crate::core::security_token::{SecretToken, TokenPurpose};

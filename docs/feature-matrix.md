@@ -13,11 +13,11 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Create, find, delete user | ✅ | Yes | Creating a user requires a password |
-| Update user | ⚠️ | Yes | A duplicate surfaces as a store error (IMP-2) |
+| Update user | ⚠️ | Yes | IMP-2 |
 | Change user name | ⚠️ | Yes | Does not rotate the security stamp; accepts no name at all |
 | User name validation | ⚠️ | Yes | Allowed-character list; no length limit |
 | Email validation | ⚠️ | Yes | Checks length, a single inner `@`, and no spaces or control characters |
-| Unique email | ⚠️ | Default setting | `require_unique_email = false` has no effect: the unique index still applies |
+| Unique email | ⚠️ | Default setting | `require_unique_email = false` only skips the first check: the unique index still applies |
 | Password policy | ⚠️ | Yes | `required_unique_chars` ignored (SEC-8) |
 | Argon2id hashing | ✅ | Yes | 19 MiB, 2 iterations, parallelism 1 |
 | bcrypt verify and upgrade | ⚠️ | Yes | Never upgraded if the password fails the current policy (SEC-18) |
@@ -35,7 +35,7 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Email and phone confirmed flags | ⚠️ | Yes | `confirm_*` take no token (SEC-7) |
 | Token generation and validation | ⚠️ | Yes | Password reset and sessions only; none for email or phone |
 | Change email or phone by token | ❌ | - | |
-| Stored user tokens | ⚠️ | Yes, except replacement | `set_token` cannot replace a value (DB-4) |
+| Stored user tokens | ✅ | Yes, also in parallel | Values are stored as given, without expiry |
 
 ## Sign-in
 
@@ -48,7 +48,7 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Two-factor flag | ⚠️ | Yes | No session is issued until the host, which has to check the second factor itself, calls `create_session_after_two_factor` |
 | TOTP, recovery codes, remembered device | ❌ | - | |
 | Passkeys | ❌ | - | |
-| External login records | ⚠️ | Yes, except case | Storage only; no owner check on removal (SEC-17); loose matching on MySQL (DB-10) |
+| External login records | ⚠️ | Yes, also in parallel | Storage only; no owner check on removal (SEC-17) |
 | External login sign-in (OAuth/OIDC) | ❌ | - | |
 | Sessions as bearer tokens | ✅ | Yes | Absolute expiry; no idle timeout or renewal |
 | Cookie authentication | ❌ | - | |
@@ -60,14 +60,14 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Role create, update, delete, find by ID | ⚠️ | Yes | No normalization or validation, so duplicates are allowed (DB-5) |
-| Find role by name | ⚠️ | Exact name | Exact match on `name`; normalization missing (DB-5) |
+| Role create, update, delete, find by ID | ⚠️ | Yes | Names are unique whatever their case. No validation; a duplicate is a store error |
+| Find role by name | ✅ | Yes | Whatever its case |
 | User-role assignment | ✅ | Yes | By role ID |
 | `is_in_role`, assignment by name, batches | ❌ | - | |
 | User claims add, list, remove | ✅ | Yes | Removal is by claim ID, not type and value (SEC-17) |
 | Replace claim, users for claim | ❌ | - | |
 | Role claims | ❌ | - | No entity or table |
-| Claims principal | ✅ | Yes | `Principal`: ID, name, email, roles, claims. Role names match exactly |
+| Claims principal | ✅ | Yes | `Principal`: ID, name, email, roles, claims. Role names match whatever their case, claims exactly |
 
 ## Axum integration
 
@@ -83,8 +83,8 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Bulk create, upsert, update, delete | ⚠️ | Yes | Not for composite-key entities (DB-3) |
-| Paging | ⚠️ | Yes | Fails for composite keys outside SQLite (DB-3) |
+| Bulk create, upsert, update, delete | ⚠️ | Yes | Limits differ between databases (DB-16) |
+| Paging | ✅ | Yes | |
 | Embedded migrations | ✅ | Yes | A failure on MySQL needs manual repair (DB-12) |
 | Automatic migration option | ❌ | - | `auto_migrate` is never read |
 

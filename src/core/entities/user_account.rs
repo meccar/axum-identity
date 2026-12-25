@@ -100,9 +100,9 @@ impl<TId: fmt::Debug> fmt::Debug for UserAccount<TId> {
 	}
 }
 
-impl<TId> Entity for UserAccount<TId> {
+impl<TId: Clone> Entity for UserAccount<TId> {
 	type Id = TId;
-	fn id(&self) -> &TId {
-		&self.id
+	fn id(&self) -> TId {
+		self.id.clone()
 	}
 }

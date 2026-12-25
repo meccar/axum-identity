@@ -19,10 +19,13 @@ mod backend {
 		let name = format!("axum_identity_{}", uuid::Uuid::new_v4().simple());
 		run(&server, format!("CREATE DATABASE {name}")).await;
 		let options = server.clone().database(&name);
+		// After a failed test a connection can still hold a lock on the database, and it cannot be
+		// closed while cleanup blocks the runtime. Rather leave the database than wait forever.
+		let drop = format!("SET lock_wait_timeout = 10; DROP DATABASE {name}");
 		let cleanup = move || {
 			tokio::runtime::Runtime::new()
 				.expect("start the cleanup runtime")
-				.block_on(run(&server, format!("DROP DATABASE {name}")));
+				.block_on(run(&server, drop));
 		};
 		Some(TestDb::new(options, cleanup).await)
 	}

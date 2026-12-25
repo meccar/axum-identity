@@ -5,6 +5,7 @@ mod accounts;
 mod bulk;
 #[cfg(feature = "web")]
 mod http;
+mod integrity;
 mod issued_sessions;
 mod lockout;
 mod memberships;

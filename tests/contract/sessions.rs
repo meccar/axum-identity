@@ -153,3 +153,20 @@ async fn a_user_without_stamps_can_sign_in_but_has_no_valid_session() {
 	let session = sign_in.validate_security_stamp(&alice.id, &stamp).await;
 	assert!(session.unwrap().is_some());
 }
+
+/// `set_lockout_end` renews the stamp as well, but a host may lock a user with SQL.
+#[tokio::test]
+async fn a_lockout_that_keeps_the_stamp_still_makes_it_invalid() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let alice = register(&sign_in).await;
+	let stamp = alice.security_stamp.as_deref().unwrap();
+	let current = sign_in.validate_security_stamp(&alice.id, stamp).await;
+	assert!(current.unwrap().is_some());
+	sqlx::raw_sql("UPDATE user_accounts SET lockout_end = 9999999999")
+		.execute(&db.pool)
+		.await
+		.unwrap();
+	let locked = sign_in.validate_security_stamp(&alice.id, stamp).await;
+	assert!(locked.unwrap().is_none());
+}

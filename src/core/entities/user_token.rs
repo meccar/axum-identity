@@ -69,10 +69,22 @@ impl<TId: fmt::Debug> fmt::Debug for UserToken<TId> {
 	}
 }
 
-impl<TId: IdentityId> Entity for UserToken<TId> {
-	type Id = TId;
+/// The composite primary key of a [`UserToken`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UserTokenKey<TId> {
+	pub user_id: TId,
+	pub login_provider: String,
+	pub name: String,
+}
 
-	fn id(&self) -> &TId {
-		&self.user_id
+impl<TId: IdentityId> Entity for UserToken<TId> {
+	type Id = UserTokenKey<TId>;
+
+	fn id(&self) -> Self::Id {
+		UserTokenKey {
+			user_id: self.user_id.clone(),
+			login_provider: self.login_provider.clone(),
+			name: self.name.clone(),
+		}
 	}
 }

@@ -112,6 +112,7 @@ dependencies = [
  "tokio",
  "tower",
  "ulid",
+ "unicode-normalization",
  "uuid",
 ]
 

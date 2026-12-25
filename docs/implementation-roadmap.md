@@ -1,6 +1,8 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-08 are done, and with them the last critical finding. R-08 also delivered R-23 and most of R-20, R-24 and R-25. **Next:** R-10 (SEC-3), R-12 (DB-5, DB-10) and R-14 (DB-6), which hold the high findings that can affect security, and R-09.
+**Progress:** R-01 to R-08 and R-12 are done, and the main parts of R-13, R-14 and R-18. No critical finding is open, and the only high ones left are SEC-3, API design and missing features. **Next:** R-10 (SEC-3), then R-09.
+
+The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules" and still open.
 
 Based on an audit of commit `6e110b8` covering features, implementation, database, security, testing and API design.
 
@@ -42,6 +44,7 @@ These change the design, so they are the maintainer's to make. Each has a recomm
 | D3 | Support `Uuid` IDs? | Remove until tested on every backend; add back later without breaking anyone | R-15 |
 | D4 | Keep the `T*` manager traits? | Remove them and use inherent methods. This changes a project convention | R-16 |
 | D5 | How managers reach several stores | Decide between one combined store and a service that composes them. Role names and the principal need user, role and claim stores together | R-16 |
+| D7 | Exact IDs on MySQL (DB-17)? | Decide before the first release. For new databases the first migration could create them exact. For existing ones, hosts with foreign keys to these tables would have to drop those first | R-15 |
 | D6 | Refresh tokens in 0.1? | Defer. Sessions already work as bearer tokens, and can be revoked | R-26 |
 
 ## Order and dependencies
@@ -73,7 +76,7 @@ Three orderings matter most:
 
 1. **R-06 before R-07.** Turning lockout on by default (SEC-1) while SEC-5 is open would let anyone undo a password change by sending wrong passwords.
 2. **R-04 before any new migration.** R-05 and R-12 add migrations, and a failed one can block other instances or need manual repair on MySQL.
-3. **Role normalization before the MySQL collation change**, both in R-12. Role lookup on MySQL works today only because matching is loose.
+3. **Role normalization before the MySQL collation change**, both in R-12. Done in that order: role lookup on MySQL used to work only because matching was loose.
 
 ## Milestone 0: Safety net
 
@@ -194,33 +197,33 @@ Moves hashing off the async threads, which makes `check_password` async and brea
 
 ## Milestone 2: Consistent storage
 
-### R-12: Schema corrections
+### R-12: Schema corrections (done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-04 · **Closes:** DB-5, DB-9, DB-10, DB-13
 
-In this order: role normalization, full unique indexes, `role_id` index, MySQL collation.
+IDs on MySQL stay as they are: see D7.
 
-- [ ] "Admin" and "ADMIN" cannot both exist, and either finds the role, on every backend.
-- [ ] Login keys `aBc` and `ABC` can belong to different users, and `JOSE` does not find `JOSÉ`.
-- [ ] Upsert on `normalized_name` works on every backend.
-- [ ] Databases with existing data upgrade, with a clear error if duplicates block it.
+- [x] "Admin" and "ADMIN" cannot both exist, and either finds the role, on every backend.
+- [x] Login keys `aBc` and `ABC` can belong to different users, and `JOSE` does not find `JOSÉ`.
+- [x] Upsert on `normalized_name` works on every backend.
+- [x] Databases with existing data upgrade, with a clear error if duplicates block it.
 
 ### R-13: Composite keys and a smaller `Repository`
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-01 · **Closes:** DB-3, DB-4, API-7
+**Severity:** High · **Complexity:** M · **Depends on:** R-01 · **Closes:** DB-3 and DB-4 (done), API-7
 
-Move the by-ID methods to a trait that only single-key entities implement, and bulk operations and paging out of the required set.
+Composite keys are done. What is left is API-7: bulk operations and paging are still required methods.
 
-- [ ] Calling a by-ID method on a user-role, login or token store does not compile.
-- [ ] Paging those stores works on every backend.
-- [ ] A second `set_token` for the same key replaces the value.
+- [x] The by-ID methods of the user-role, login and token stores work, and need the whole composite key: a user ID alone does not compile. This replaces "do not exist", because deleting or checking one row by its key is useful.
+- [x] Paging those stores works on every backend.
+- [x] A second `set_token` for the same key replaces the value.
 - [ ] A custom user store needs no more than six methods, plus those R-06 adds.
 
 ### R-14: Safe upserts and limits
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-12, R-13 · **Closes:** DB-6, DB-16
+**Severity:** High · **Complexity:** M · **Depends on:** R-12, R-13 · **Closes:** DB-6 (done), DB-16
 
-- [ ] An upsert never changes a row other than the one matched by the named columns, on every backend.
+- [x] An upsert never changes a row other than the one matched by the named columns, on every backend.
 - [ ] Values that are too long are rejected by the managers with the same error everywhere.
 - [ ] Repeated keys in one batch give the same result on every backend.
 - [ ] A bulk insert of 16,000 rows of 1 KB succeeds on MySQL with a 4 MB packet limit.
@@ -254,9 +257,9 @@ These break callers, so they belong before the first published release.
 
 ### R-18: Errors callers can act on
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-16 · **Closes:** API-1, API-5, DB-8
+**Severity:** High · **Complexity:** M · **Depends on:** R-16 · **Closes:** API-1, API-5, DB-8 (done)
 
-- [ ] Of two simultaneous registrations with one name, exactly one succeeds and the other gets `DuplicateUserName` (409).
+- [x] Of two simultaneous registrations with one name, exactly one succeeds and the other gets `DuplicateUserName` (409).
 - [ ] A weak password returns 400 with a stable code for each failed rule.
 - [ ] Error enums are `#[non_exhaustive]`, and store errors keep their source.
 - [ ] Adding a password when one exists has its own error.

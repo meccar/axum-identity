@@ -20,10 +20,20 @@ impl<TId: IdentityId> UserRole<TId> {
 	}
 }
 
-impl<TId: IdentityId> Entity for UserRole<TId> {
-	type Id = TId;
+/// The composite primary key of a [`UserRole`].
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UserRoleKey<TId> {
+	pub user_id: TId,
+	pub role_id: TId,
+}
 
-	fn id(&self) -> &TId {
-		&self.user_id
+impl<TId: IdentityId> Entity for UserRole<TId> {
+	type Id = UserRoleKey<TId>;
+
+	fn id(&self) -> Self::Id {
+		UserRoleKey {
+			user_id: self.user_id.clone(),
+			role_id: self.role_id.clone(),
+		}
 	}
 }

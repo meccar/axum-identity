@@ -105,6 +105,28 @@ where
 		IdentityError::Store(error)
 	}
 
+	/// Explains why `user` could not be saved: another user may have taken the name or email address
+	/// since it was checked, and only the unique index in the database noticed.
+	async fn duplicate_or(
+		&self,
+		user: &UserAccount<TId>,
+		error: TStore::Error,
+	) -> IdentityError<TStore::Error> {
+		let store = self.manager.store();
+		let taken = |found: Result<Option<UserAccount<TId>>, _>| matches!(found, Ok(Some(other)) if other.id != user.id);
+		if let Some(name) = &user.normalized_user_name
+			&& taken(store.find_by_name(name).await)
+		{
+			return IdentityError::DuplicateUserName;
+		}
+		if let Some(email) = &user.normalized_email
+			&& taken(store.find_by_email(email).await)
+		{
+			return IdentityError::DuplicateEmail;
+		}
+		Self::store_error(error)
+	}
+
 	/// Whether an administrator's lockout is in force.
 	pub(super) fn is_locked_by_administrator(user: &UserAccount<TId>) -> bool {
 		user.lockout_end
@@ -407,11 +429,10 @@ where
 		if self.options.lockout.allowed_for_new_users {
 			user.lockout_enabled = true;
 		}
-		self.manager
-			.store()
-			.create(user)
-			.await
-			.map_err(Self::store_error)
+		match self.manager.store().create(user).await {
+			Ok(()) => Ok(()),
+			Err(error) => Err(self.duplicate_or(user, error).await),
+		}
 	}
 
 	fn check_password(
@@ -593,7 +614,9 @@ where
 		}
 		// Not written, so the caller's copy must not look current.
 		user.concurrency_stamp = read_stamp;
-		result.map_err(Self::store_error)?;
+		if let Err(error) = result {
+			return Err(self.duplicate_or(user, error).await);
+		}
 		if self.find_by_id(&user.id).await?.is_some() {
 			Err(IdentityError::ConcurrencyFailure)
 		} else {

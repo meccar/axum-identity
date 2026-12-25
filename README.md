@@ -220,7 +220,7 @@ fn admin_routes<S: Clone + Send + Sync + 'static>() -> Router<S> {
 
 Merge such a router before you add the `authenticate` layer. If you forget that layer, every protected route answers 401.
 
-Role names and claims must match exactly: `admin` and `Admin` are two roles. They are read from the database on each request, so a removed role takes effect at once. A policy sees only the user. **Whether a record belongs to that user is for your handler to check**: compare `user.id()` with the owner.
+Role names match whatever their case: `admin` and `Admin` are one role. Claims must match exactly. Both are read from the database on each request, so a removed role takes effect at once. A policy sees only the user. **Whether a record belongs to that user is for your handler to check**: compare `user.id()` with the owner.
 
 ### What ends a session
 
@@ -434,8 +434,8 @@ Planned: cookie sessions, sliding expiration, second-factor verification, extern
 | --------------- | ------------------------------------------------------------- | ------------------------------------- |
 | `new` / `store` | `fn new(store)`, `fn store(&self) -> &TStore`                 | Constructs and exposes the role store |
 | `find_by_id`    | `async fn find_by_id(&TId) -> Result<Option<Role<TId>>, E>`   | Finds a role by ID                    |
-| `find_by_name`  | `async fn find_by_name(name) -> Result<Option<Role<TId>>, E>` | Finds a role by its exact name        |
-| `create`        | `async fn create(&Role<TId>) -> Result<(), E>`                | Creates a role                        |
+| `find_by_name`  | `async fn find_by_name(name) -> Result<Option<Role<TId>>, E>` | Finds a role by name, in any case     |
+| `create`        | `async fn create(&Role<TId>) -> Result<(), E>`                | Creates a role with a unique name     |
 | `update`        | `async fn update(&Role<TId>) -> Result<(), E>`                | Updates a role                        |
 | `delete`        | `async fn delete(&TId) -> Result<bool, E>`                    | Deletes a role                        |
 
@@ -487,7 +487,7 @@ Planned: role-name convenience methods, `is_in_role`, and batch add/remove.
 
 | Method          | Signature                                                                          | Description                   |
 | --------------- | ---------------------------------------------------------------------------------- | ----------------------------- |
-| `set_token`     | `async fn set_token(&UserToken<TId>) -> Result<(), E>`                             | Stores a named token          |
+| `set_token`     | `async fn set_token(&UserToken<TId>) -> Result<(), E>`                             | Stores or replaces a token    |
 | `get_token`     | `async fn get_token(user_id, provider, name) -> Result<Option<UserToken<TId>>, E>` | Gets a named token            |
 | `remove_token`  | `async fn remove_token(user_id, provider, name) -> Result<bool, E>`                | Removes a named token         |
 | `remove_tokens` | `async fn remove_tokens(&TId) -> Result<usize, E>`                                 | Removes all tokens for a user |
@@ -496,8 +496,8 @@ Planned: role-name convenience methods, `is_in_role`, and batch add/remove.
 
 | Trait                   | Implemented methods                                                                                                 |
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `Entity`                | `id(&self) -> &Id`                                                                                                  |
-| `Repository<E>`         | `find_by_id`, `create`, `update`, `delete`, `bulk_create`, `bulk_upsert`, `bulk_update`, `bulk_delete`, `find_page` |
+| `Entity`                | `id(&self) -> Id`                                                                                                   |
+| `Repository<E>`         | `find_by_id`, `create`, `update`, `delete`, `bulk_create`, `bulk_upsert`, `bulk_update`, `bulk_delete`, `find_page`; `exists` has a default |
 | `UserAccountStore<TId>` | `Repository` methods plus `find_by_email`, `find_by_name`                                                           |
 | `RoleStore<TId>`        | `Repository` methods plus `find_by_name`                                                                            |
 | `UserClaimStore<TId>`   | `add_claim`, `get_claims`, `remove_claim`, `remove_claims`                                                          |

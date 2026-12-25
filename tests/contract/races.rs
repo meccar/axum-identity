@@ -567,3 +567,26 @@ async fn an_administrator_lockout_stops_a_password_change_from_a_stale_copy() {
 		.unwrap();
 	assert_password_changed(&sign_in).await;
 }
+
+/// Changes written with SQL, which do not renew the security stamp.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sign_in_notices_every_kind_of_change() {
+	for (change, expected) in [
+		(
+			"UPDATE user_accounts SET lockout_end = 9999999999",
+			SignInResult::LockedOut,
+		),
+		(
+			"UPDATE user_accounts SET two_factor_enabled = TRUE, concurrency_stamp = 'new'",
+			SignInResult::RequiresTwoFactor,
+		),
+	] {
+		let db = db!(migrated());
+		register(&sign_in(&db.pool)).await;
+		let result = change_during_sign_in(&db, PASSWORD, async {
+			sqlx::raw_sql(change).execute(&db.pool).await.unwrap();
+		})
+		.await;
+		assert_eq!(result, expected, "{change}");
+	}
+}

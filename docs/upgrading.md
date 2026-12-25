@@ -11,8 +11,39 @@ For databases created before the `20261225…` migrations, that is, by commit `6
 | `20261225000000` to `…02` | `lockout_end` becomes seconds since the Unix epoch (`BIGINT`, or `INTEGER` on SQLite). MySQL needs three files |
 | `20261225000100` | New nullable column `auto_lockout_end` |
 | `20261225000200` | New table `security_tokens`. Existing tables do not change |
+| `20261225000300`, on MySQL to `…06` | `roles.normalized_name` is filled in. Unique indexes without a `WHERE` clause and an index on `user_roles.role_id` (SQLite, PostgreSQL). Exact comparison of names, emails, login keys, token names, stamps and token hashes (MySQL) |
+
+On MySQL, `…00` to `…04` rebuild `user_logins`, `user_tokens`, `user_accounts`, `security_tokens` and `roles`. Writes to a table wait until its rebuild ends.
 
 Existing `lockout_end` values keep their meaning: they become administrator lockouts. The old schema cannot tell the two kinds apart, and treating all of them this way never lifts a restriction. Automatic ones still end at their original time.
+
+## Roles
+
+`Admin` and `admin` used to be two roles and are now one. The upgrade needs an answer from you in two cases.
+
+**Two roles clash.** The migration stops, and nothing is merged for you. Find them first:
+
+```sql
+SELECT UPPER(TRIM(name)), COUNT(*) FROM roles GROUP BY UPPER(TRIM(name)) HAVING COUNT(*) > 1;
+```
+
+Rename one, or move its members to the other and delete it. Check who has each: **after the upgrade, a policy for `admin` also lets in members of a role called `Admin`.**
+
+**A name has other than ASCII characters.** SQL cannot normalize it like the crate does, so `normalized_name` stays empty and **the role grants nothing** until you save it once. **Do that before you start the application:** code that creates missing roles would not find it, and create a second one. Look at the names first: one that only looks like `admin` should not exist. An error means that another role has the name:
+
+```rust,ignore
+let mut names = Vec::new();
+for page in 1.. {
+    let page = roles.store().find_page(&PageRequest::new(page, 100)).await?;
+    if page.items.is_empty() { break; }
+    names.extend(page.items);
+}
+for role in names.iter().filter(|role| role.normalized_name.is_none()) {
+    roles.update(role).await?;
+}
+```
+
+Roles that you insert with SQL need `normalized_name` too, as `normalize_role_name` returns it.
 
 ## Steps
 
@@ -24,6 +55,15 @@ Existing `lockout_end` values keep their meaning: they become administrator lock
 
    - The old code ignored a lockout on a user with `lockout_enabled = FALSE`. It will now apply. Clear it first if you do not want that.
    - On SQLite, text that is neither digits nor a date SQLite understands becomes `NULL`. The old code did not treat it as a lockout either.
+   Look for [roles that clash](#roles) as well. If you ever wrote users to a MySQL database without `IdentityManager`, also look for values it would not find any more. Correct them, or someone else can register the name:
+
+   ```sql
+   SELECT id, user_name, email FROM user_accounts
+   WHERE BINARY normalized_user_name <> BINARY UPPER(TRIM(user_name))
+      OR BINARY normalized_email <> BINARY UPPER(TRIM(email));
+   ```
+
+   Names with `ß` and similar letters can appear here although they are right.
 2. **Stop** every instance, and anything else that writes to these tables.
 3. **Back up**, then check that the backup can be restored:
 
@@ -92,6 +132,12 @@ Code that compiles unchanged can still behave differently:
 - `set_email` and `set_two_factor_enabled` rotate the security stamp, which signs the user out everywhere. Start a new session if the user should stay signed in.
 - `IdentityManager::update` does the same if the email address or two-factor setting differs from the stored one. It refuses a different `password_hash` with `ConcurrencyFailure`, unless `security_stamp` is new too: use `set_password`, or set both to import a hash. It also validates a new name or address, and marks a new address unconfirmed, so set `email_confirmed` with `confirm_email` afterwards. It reads the user first, which costs one query.
 - `set_lockout_end(Some(_))` ends all sessions, and copies of the user loaded earlier can no longer be saved. A custom `UserAccountStore` receives both new stamps there and has to write them.
+- `RoleManager` ignores case and surrounding spaces, and sets `normalized_name` itself. Creating `admin` next to `Admin` fails with a unique violation. `Policy::role` and `Principal::has_role` compare names the same way. Claims still match exactly.
+- `RoleStore::find_by_name` expects a name that went through `normalize_role_name`. A custom role store has to look up `normalized_name`.
+- On MySQL, external login keys, names, emails and token names match exactly. `find_by_login` with another case no longer finds the user, so pass on what the provider sent.
+- `set_token` replaces an existing value instead of failing.
+- A name or address taken during a registration gives `DuplicateUserName` or `DuplicateEmail`, not `Store`.
+- `bulk_upsert` returns the number of entities given on every database. It refuses `conflict_columns` that are not a unique key, and fails instead of overwriting a row it finds through another one.
 - Email addresses with spaces, line breaks or control characters are rejected. Stored ones stay.
 
 ## Code that no longer compiles
@@ -101,6 +147,9 @@ Code that compiles unchanged can still behave differently:
 | `UserAccount` or `UserToken` is not `Serialize` | Return `UserProfile::from(&user)`, or a type of your own |
 | `UserAccount` or `UserToken` is not `Deserialize` | Accept a type with only the fields the caller may set. A cache or export needs its own type, stored as carefully as the database |
 | `reset_password` not found, in code generic over `TIdentityManager`, or a mock that implements it | Use `IdentityManager`, or bound the store with `SecurityTokenStore` |
+| `expected UserLoginKey, found String`, or the same for roles and tokens | Pass the whole key to `find_by_id`, `delete` and `bulk_delete` |
+| `Entity::id` returns a reference | Return the ID itself: `self.id.clone()`. Callers drop the `*` or `.clone()` |
+| `String` is not the `Entity::Id` of `UserRole`, `UserLogin` or `UserToken` | Custom stores for these take the key types |
 | `SecurityTokenStore` is not implemented for a custom user store | Implement it to use password reset and sessions. The rest works without |
 
 A user without a security stamp, such as an imported one, cannot get a session or a reset token. Call `update_security_stamp` once for each.

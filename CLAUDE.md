@@ -45,7 +45,9 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 
 - **A schema change touches all three backends**, the entity, its `SqlEntity::COLUMNS` and its `bind_columns` (same order).
 - Once a version is released, never edit its migrations: add a new timestamped file. MySQL files hold one statement each, because its DDL cannot be rolled back.
-- `SqlEntity::ID_COLUMN` defaults to `"id"`. `UserRole`, `UserLogin` and `UserToken` have composite keys and no `id`, so the generic by-id methods are broken for them (DB-3).
+- `UserRole`, `UserLogin` and `UserToken` have composite keys. An entity lists its key in `SqlEntity::KEY_COLUMNS` and its other unique keys in `UNIQUE_KEYS`, and `Entity::Id` holds the whole key. Build key conditions with `push_key`, never with part of a key.
+- MySQL's default collation ignores case and accents, and `ON DUPLICATE KEY UPDATE` reacts to any unique key. Give compared text columns `utf8mb4_0900_bin`, and upsert only through `bulk_upsert`.
+- Compare role names with `normalize_role_name` everywhere. External login keys are never normalized.
 - A SQLite pass does not show that PostgreSQL or MySQL works: SQLite ignores most type mismatches. Quote SQLite names with `DB::quote` (backticks): it reads an unknown `"column"` as a string literal.
 - **Never decide on a user you read earlier.** Save through `IdentityManager::update`, which checks `concurrency_stamp`. Put counters and security checks in the same SQL statement as the write (`complete_sign_in`, `record_failed_access`).
 - `lockout_end` belongs to administrators, `auto_lockout_end` to failed sign-ins. Failure handling must never write `lockout_end`, and neither it nor a hash upgrade may renew `concurrency_stamp`: that would let anyone make other changes fail. An administrator's lockout renews both stamps, so that lifting it revives nothing.
@@ -56,7 +58,7 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 
 ## Known critical defects
 
-None open. High ones include SEC-3, DB-3 to DB-6 and DB-10; see the documents below.
+None open. The high one is SEC-3; see the documents below.
 
 ## Documentation
 

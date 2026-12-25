@@ -2,7 +2,7 @@
 
 Audited at commit `6e110b8` and updated with each fix since. "Tested" findings were reproduced by running the crate; "by reading" ones were not.
 
-**The crate is not ready for production.** No critical finding is open, but high ones are: SEC-3 (sign-in timing), and DB-6 and DB-10 on MySQL (an upsert can overwrite another user, and external logins match too loosely). Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
+**The crate is not ready for production.** No critical finding is open, but a high one is: SEC-3 (sign-in timing). Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
 
 ## Scope
 
@@ -72,7 +72,9 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | SEC-17 | Low | Claims and logins are removed without an owner check | By reading |
 | SEC-18 | Low | Weak or ignored hashing settings | Tested |
 
-MySQL also matches external logins too loosely, which can sign in the wrong user: see DB-10.
+External logins match exactly on every database, and an identity that is linked cannot be linked again. `Repository::update` and `bulk_upsert` on `UserLogin` can still move it to another user, so use `add_login`.
+
+On MySQL, IDs ignore case and accents. Compare the ID of the row you loaded, not the one a request sent: see [DB-17](database-design.md#db-17-mysql-ignores-case-and-accents-in-ids-low-live).
 
 ### SEC-1: Lockout was off for new users (fixed)
 
@@ -137,7 +139,7 @@ Alternatives considered:
 | Delete the token first, then change the password, in a transaction | More to go wrong: two tokens of one user can deadlock, and any other password change has to remember to delete tokens |
 | Mark the token as used | The same, and it says nothing about password changes made elsewhere |
 | Signed tokens without a table | Single use would still need the stamp, and the signing key is one more secret for the host to manage |
-| `user_tokens` | No expiry, plain text, and `set_token` cannot replace a value (DB-4) |
+| `user_tokens` | No expiry, plain text |
 
 **Behaviour to know.** A password that fails the policy, or a database error, leaves the token usable. Requesting another token does not cancel earlier ones, because anyone can request one. A reset does not lift an automatic lockout, and an administrator's lockout makes the token useless, also after it is lifted. If the password is changed again during a reset, the user object that `reset_password` leaves cannot start a session.
 

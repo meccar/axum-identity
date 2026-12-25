@@ -197,7 +197,8 @@ async fn roles_and_claims_decide_who_passes_a_guard() {
 	let (alice, alices) = register(&sign_in, "alice").await;
 	let (bob, bobs) = register(&sign_in, "bob").await;
 	let roles = SqlRoleStore::<_, String>::new(db.pool.clone());
-	let (admin, lookalike) = (Role::create("admin"), Role::create("Admin"));
+	// The guards ask for "admin".
+	let (admin, lookalike) = (Role::create("Admin"), Role::create("\u{e0}dmin"));
 	roles.create(&admin).await.unwrap();
 	roles.create(&lookalike).await.unwrap();
 	grant(&db, &alice, &admin).await;

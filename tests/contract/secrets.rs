@@ -4,6 +4,7 @@
 use std::sync::{Mutex, Once};
 
 use axum_identity::core::abstractions::repository::Repository;
+use axum_identity::core::abstractions::user_token_store::UserTokenStore;
 use axum_identity::infra::stores::SqlUserTokenStore;
 use axum_identity::{TIdentityManager, UserAccount, UserProfile, UserToken};
 
@@ -59,7 +60,10 @@ async fn secrets_do_not_reach_debug_output_or_logs() {
 		"refresh-token-value",
 	);
 	let tokens = SqlUserTokenStore::<_, String>::new(db.pool.clone());
-	tokens.create(&stored).await.unwrap();
+	for _ in 0..2 {
+		tokens.set_token(&stored).await.unwrap();
+	}
+	tokens.create(&stored).await.unwrap_err();
 	users
 		.reset_password(&mut alice, reset.expose(), OTHER_PASSWORD)
 		.await
@@ -84,7 +88,11 @@ async fn secrets_do_not_reach_debug_output_or_logs() {
 	assert_absent(&debug, &secrets);
 
 	let log = LOG.lock().unwrap().clone();
-	for statement in ["INSERT INTO security_tokens", "UPDATE user_accounts"] {
+	for statement in [
+		"INSERT INTO security_tokens",
+		"UPDATE user_accounts",
+		"user_tokens",
+	] {
 		assert!(log.contains(statement), "SQLx logs its statements");
 	}
 	assert_absent(&log, &secrets);
