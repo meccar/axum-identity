@@ -84,8 +84,8 @@ async fn login(
 		(SignInResult::RequiresTwoFactor, _) => {
 			return Ok((StatusCode::FORBIDDEN, "second factor required").into_response());
 		}
-		// The same text for a wrong password, an unknown user and a locked account. The time it
-		// takes still differs (SEC-3 in docs/security-model.md).
+		// The same for a wrong password, an unknown user and a locked account. `attempt.failure` has
+		// the reason: log it, but never put it in the answer.
 		_ => return Ok((StatusCode::UNAUTHORIZED, "sign-in failed").into_response()),
 	};
 	// The user `authenticate` returned, not one loaded again.

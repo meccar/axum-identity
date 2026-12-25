@@ -10,6 +10,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 
 	/// Verifies a plaintext password against a stored password hash.
 	///
+	/// Computes on the calling thread, which can take tens of milliseconds. In async code, use
+	/// [`IdentityManager::verify_password_async`](crate::IdentityManager::verify_password_async).
+	///
 	/// # Arguments
 	///
 	/// * `password` - The plaintext password to verify.
@@ -97,6 +100,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 
 	/// Hashes a password using the configured password hashing algorithm.
 	///
+	/// Computes on the calling thread, which can take tens of milliseconds. In async code, use
+	/// [`IdentityManager::hash_password_async`](crate::IdentityManager::hash_password_async).
+	///
 	/// # Arguments
 	///
 	/// * `password` - The plaintext password to hash.
@@ -135,6 +141,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
 	/// Checks if the provided password matches the stored password for the user.
+	///
+	/// Computes on the calling thread, which can take tens of milliseconds. In async code, use
+	/// [`IdentityManager::check_password_async`](crate::IdentityManager::check_password_async).
 	///
 	/// # Arguments
 	///

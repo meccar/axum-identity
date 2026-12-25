@@ -17,7 +17,8 @@ use axum_identity::{
 use tokio::sync::oneshot;
 
 use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated, sign_in,
+	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated, real_result,
+	sign_in,
 };
 
 struct Gate {
@@ -31,6 +32,7 @@ struct PausingHasher {
 	inner: Argon2PasswordHasher,
 	gate: Arc<Mutex<Option<Gate>>>,
 	new_hashes: Arc<AtomicUsize>,
+	checks: Arc<AtomicUsize>,
 }
 
 impl PasswordHasher for PausingHasher {
@@ -44,6 +46,7 @@ impl PasswordHasher for PausingHasher {
 		password: &str,
 		password_hash: &str,
 	) -> Result<PasswordVerificationResult, String> {
+		self.checks.fetch_add(1, Ordering::SeqCst);
 		let result = self.inner.verify_password(password, password_hash);
 		let gate = self.gate.lock().unwrap().take();
 		if let Some(gate) = gate {
@@ -63,16 +66,20 @@ async fn change_during_sign_in(
 	password: &'static str,
 	change: impl Future<Output = ()>,
 ) -> SignInResult {
-	change_and_count_hashes(db, password, change).await.0
+	change_and_count_hashes(db, password, IdentityOptions::default(), change)
+		.await
+		.0
 }
 
 /// Like [`change_during_sign_in`], and returns how many new hashes the sign-in computed.
 async fn change_and_count_hashes(
 	db: &TestDb,
 	password: &'static str,
+	options: IdentityOptions,
 	change: impl Future<Output = ()>,
 ) -> (SignInResult, usize) {
 	let new_hashes = Arc::new(AtomicUsize::new(0));
+	let checks = Arc::new(AtomicUsize::new(0));
 	let (reached, wait_until_reached) = oneshot::channel();
 	let (resume, wait_until_resumed) = mpsc::channel();
 	let hasher = PausingHasher {
@@ -82,15 +89,19 @@ async fn change_and_count_hashes(
 			resume: wait_until_resumed,
 		}))),
 		new_hashes: new_hashes.clone(),
+		checks: checks.clone(),
 	};
 	let users = UserAccountManager::new(Users::new(db.pool.clone()));
-	let sign_in = SignInManager::new(users, hasher, IdentityOptions::default());
-	let attempt =
-		tokio::spawn(async move { sign_in.password_sign_in("alice", password, true).await });
+	let sign_in = SignInManager::new(users, hasher, options);
+	let attempt = tokio::spawn(async move { sign_in.authenticate("alice", password, true).await });
 	wait_until_reached.await.unwrap();
 	change.await;
 	resume.send(()).unwrap();
-	let result = attempt.await.unwrap().unwrap();
+	let result = real_result(&attempt.await.unwrap().unwrap());
+	if result == SignInResult::LockedOut {
+		// Starting again must not take longer for the right password.
+		assert_eq!(checks.load(Ordering::SeqCst), 1);
+	}
 	(result, new_hashes.load(Ordering::SeqCst))
 }
 
@@ -122,10 +133,8 @@ async fn stored(sign_in: &SignIn, user: &UserAccount<String>) -> UserAccount<Str
 }
 
 async fn attempt(sign_in: &SignIn, password: &str) -> SignInResult {
-	sign_in
-		.password_sign_in("alice", password, true)
-		.await
-		.unwrap()
+	let attempt = sign_in.authenticate("alice", password, true).await;
+	real_result(&attempt.unwrap())
 }
 
 fn in_an_hour() -> i64 {
@@ -441,12 +450,13 @@ async fn a_refused_right_guess_costs_no_extra_hash() {
 	let sign_in = sign_in(&db.pool);
 	let mut alice = register(&sign_in).await;
 	outdate_hash(&sign_in, &mut alice).await;
-	let (result, hashes) = change_and_count_hashes(&db, PASSWORD, async {
-		for _ in 0..5 {
-			attempt(&sign_in, "wrong").await;
-		}
-	})
-	.await;
+	let (result, hashes) =
+		change_and_count_hashes(&db, PASSWORD, IdentityOptions::default(), async {
+			for _ in 0..5 {
+				attempt(&sign_in, "wrong").await;
+			}
+		})
+		.await;
 	assert_eq!((result, hashes), (SignInResult::LockedOut, 0));
 }
 
@@ -589,4 +599,22 @@ async fn a_sign_in_notices_every_kind_of_change() {
 		.await;
 		assert_eq!(result, expected, "{change}");
 	}
+}
+
+/// The right password of an unconfirmed account gives `NotAllowed`, so it has to pass the lockout
+/// check at the same moment as a successful sign-in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_right_guess_at_an_unconfirmed_account_is_hidden_once_it_is_locked() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	register(&sign_in).await;
+	let mut options = IdentityOptions::default();
+	options.sign_in.require_confirmed_email = true;
+	let lock = async {
+		for _ in 0..5 {
+			attempt(&sign_in, "wrong").await;
+		}
+	};
+	let (result, _) = change_and_count_hashes(&db, PASSWORD, options, lock).await;
+	assert_eq!(result, SignInResult::LockedOut);
 }

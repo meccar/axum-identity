@@ -70,11 +70,14 @@ The duplicate checks are separate queries, so a concurrent insert is caught by t
 
 ### Password sign-in (`SignInManager::authenticate`)
 
-1. Look up by normalized name. Unknown: `InvalidCredentials`.
-2. Locked: `LockedOut`. Confirmation required but missing: `NotAllowed`. Both are decided before the password is checked.
-3. Verify the password. If it is wrong and `lockout_on_failure` is true, `access_failed` counts it in one statement.
-4. If it is right, `complete_sign_in` accepts it in one statement: only if both stamps are still as they were and the user is not locked out. The same statement clears the failure count, except with two-factor on. An outdated hash is replaced afterwards, in a statement of its own.
-5. If that matches no row, the user changed during hashing: start again from step 1, at most 3 times, then return `ConcurrencyFailure`.
+1. Look up by normalized name.
+2. Verify the password, whatever the state of the user. For an unknown user, or one without a password, hash the given one instead, so that it takes as long.
+3. Unknown or locked: `InvalidCredentials`. The real reason is in `SignInAttempt::failure`, for logs only. If the password is wrong, also `InvalidCredentials`, and if `lockout_on_failure` is true, `access_failed` counts it in one statement.
+4. If it is right, `complete_sign_in` accepts it in one statement: only if both stamps are still as they were and the user is not locked out. The same statement clears the failure count, except with two-factor on or a confirmation missing. An outdated hash is replaced afterwards, in a statement of its own.
+5. If that matches no row, the user changed during hashing: start again from step 1, at most 3 times, then return `ConcurrencyFailure`. The same hash is not verified twice.
+6. Confirmation required but missing: `NotAllowed`. Only after step 4, because it confirms the password.
+
+Hashing runs on Tokio's blocking threads, at most `hashing.max_concurrent` at a time for a manager and its clones (`services/identity/hashing.rs`). No database connection is held meanwhile.
 
 `password_sign_in` does the same and returns only the result. `authenticate` also returns the user that was verified, which a host needs for a session: see [SEC-5](security-model.md). Neither issues a session: that is the next step. `sign_in` ignores `is_persistent`.
 
@@ -129,7 +132,7 @@ Instances may call it at the same time. SQLite takes the write lock when a migra
 
 | To customize | Implement | Limits |
 | --- | --- | --- |
-| Password hashing | `PasswordHasher` | Synchronous, so it runs on the async worker thread |
+| Password hashing | `PasswordHasher` | Synchronous. The managers call it on blocking threads, so it may take its time, and must not need the async runtime |
 | Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset, sessions) and `AuthorizationStore` (roles in the principal) | All nine `Repository` methods are required |
 | Authorization rule | `Policy::new` | Synchronous; sees only the principal |
 | Session check for Axum | `SessionAuthenticator` | One per application |

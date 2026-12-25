@@ -2,8 +2,8 @@
 
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::{
-	Argon2Options, Argon2PasswordHasher, IdentityOptions, SignInManager, UserAccount,
-	UserAccountManager,
+	Argon2Options, Argon2PasswordHasher, IdentityOptions, SignInAttempt, SignInFailure,
+	SignInManager, SignInResult, UserAccount, UserAccountManager,
 };
 use sqlx::pool::PoolOptions;
 use sqlx::{Connection, Database, Pool};
@@ -97,6 +97,17 @@ pub(crate) fn sign_in_with(pool: &Pool<Db>, options: IdentityOptions) -> SignIn 
 
 pub(crate) fn sign_in(pool: &Pool<Db>) -> SignIn {
 	sign_in_with(pool, IdentityOptions::default())
+}
+
+/// What happened in an attempt, with a lockout as `LockedOut`. The caller must not be told about a
+/// lockout, so this also checks that `result` hides it.
+pub(crate) fn real_result(attempt: &SignInAttempt<String>) -> SignInResult {
+	assert_ne!(attempt.result, SignInResult::LockedOut);
+	if attempt.failure == Some(SignInFailure::LockedOut) {
+		assert_eq!(attempt.result, SignInResult::InvalidCredentials);
+		return SignInResult::LockedOut;
+	}
+	attempt.result
 }
 
 /// A user with every column set, except `lockout_end`.

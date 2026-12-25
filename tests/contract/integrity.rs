@@ -483,6 +483,9 @@ async fn register(
 	users: [(&str, &str); 4],
 ) -> Vec<Registration> {
 	let hasher = MeetingHasher(fast_hasher(), Arc::new(Barrier::new(users.len())));
+	// All of them have to be in the hasher at once.
+	let mut options = options;
+	options.hashing.max_concurrent = users.len();
 	let manager = UserAccountManager::new(Users::new(db.pool.clone()));
 	let manager = IdentityManager::with_options(manager, hasher, options);
 	let mut tasks = JoinSet::new();

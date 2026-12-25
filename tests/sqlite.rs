@@ -35,7 +35,7 @@ mod sqlite_only {
 	use sqlx::Connection;
 	use sqlx::sqlite::SqlitePoolOptions;
 
-	use crate::common::{OTHER_PASSWORD, PASSWORD, Users, db, full_user, migrated};
+	use crate::common::{OTHER_PASSWORD, PASSWORD, Users, db, full_user, migrated, sign_in};
 
 	/// An in-memory database lives in its connection, so `migrate` must not close it.
 	#[tokio::test]
@@ -51,6 +51,44 @@ mod sqlite_only {
 		let users = Users::new(pool);
 		users.create(&user).await.unwrap();
 		assert_eq!(users.find_by_id(&user.id).await.unwrap(), Some(user));
+	}
+
+	/// A wrong password writes to the database. Every other refusal has to try as well, or it is
+	/// faster. Here a write shows, because it has to wait for the lock.
+	#[tokio::test]
+	async fn every_refusal_attempts_a_write() {
+		let db = db!(migrated());
+		let sign_in = sign_in(&db.pool);
+		let users = sign_in.identity_manager();
+		for name in ["alice", "locked"] {
+			let mut user = UserAccount::<String>::create(name);
+			users.create(&mut user, PASSWORD).await.unwrap();
+			if name == "locked" {
+				let forever = Some(i64::MAX);
+				users.set_lockout_end(&mut user, forever).await.unwrap();
+			}
+		}
+		for (name, password) in [
+			("alice", "wrong"),
+			("nobody", "wrong"),
+			("locked", "wrong"),
+			("locked", PASSWORD),
+		] {
+			for writes in [true, false] {
+				let mut lock = db.pool.acquire().await.unwrap();
+				sqlx::raw_sql("BEGIN IMMEDIATE")
+					.execute(&mut *lock)
+					.await
+					.unwrap();
+				let mut attempt = Box::pin(sign_in.authenticate(name, password, writes));
+				let early = tokio::time::timeout(Duration::from_millis(500), &mut attempt).await;
+				assert_eq!(early.is_err(), writes, "{name} {password}");
+				sqlx::raw_sql("ROLLBACK").execute(&mut *lock).await.unwrap();
+				if writes {
+					attempt.await.unwrap();
+				}
+			}
+		}
 	}
 
 	/// Not possible on `PostgreSQL` yet (DB-13), and unsafe on `MySQL` (DB-6).

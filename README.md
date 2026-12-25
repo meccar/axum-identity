@@ -286,6 +286,7 @@ Aggregate options with `#[serde(default)]`.
 | `user`         | `UserOptions`     | Default user options     |
 | `sign_in`      | `SignInOptions`   | Default sign-in options  |
 | `token`        | `TokenOptions`    | Default token lifetimes  |
+| `hashing`      | `HashingOptions`  | Default hashing options  |
 | `auto_migrate` | `bool`            | `false` (not read yet)   |
 
 ### `PasswordOptions`
@@ -307,6 +308,14 @@ Aggregate options with `#[serde(default)]`.
 | `allowed_for_new_users` | `true` |
 | `max_failed_attempts`  |     `5` |
 | `default_lockout_secs` |   `300` |
+
+### `HashingOptions`
+
+| Option           | Default                       |
+| ---------------- | ----------------------------- |
+| `max_concurrent` | The number of available cores |
+
+How many passwords a manager and its clones hash at the same time, on Tokio's blocking threads. Others wait. Each takes a core and, with the default Argon2 settings, 19 MiB. Create one manager when the application starts and clone it: another manager has a limit of its own.
 
 ### `UserOptions`
 
@@ -363,11 +372,16 @@ The following ASP.NET-style options are **Planned**:
 | `manager`      | `fn manager(&self) -> &UserAccountManager<TId,TStore>`                  | Returns the account manager                     |
 | `hasher`       | `fn hasher(&self) -> &H`                                                | Returns the password hasher                     |
 | `options`      | `fn options(&self) -> &IdentityOptions`                                 | Returns identity options                        |
+| `hash_password_async` | `async fn hash_password_async(password) -> Result<String, IdentityError<E>>` | Validates and hashes a password |
+| `verify_password_async` | `async fn verify_password_async(password, hash) -> Result<PasswordVerificationResult, IdentityError<E>>` | Verifies a password hash |
+| `check_password_async` | `async fn check_password_async(&UserAccount<TId>, password) -> Result<bool, IdentityError<E>>` | Checks password and lockout state. Not for sign-in: use `authenticate` |
 | `generate_password_reset_token` | `async fn generate_password_reset_token(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Issues a single-use, expiring reset token |
 | `reset_password` | `async fn reset_password(&mut UserAccount<TId>, token, new) -> Result<(), IdentityError<E>>` | Uses up the token and changes the password in one statement |
 | `delete_expired_tokens` | `async fn delete_expired_tokens() -> Result<u64, IdentityError<E>>` | Deletes rows of expired tokens and sessions |
 
-The last three need a store that implements `SecurityTokenStore`, as the SQL stores do.
+The `_async` variants do the same as the methods of `TIdentityManager` below, without blocking the async runtime, and within `HashingOptions::max_concurrent`.
+
+The methods for reset tokens need a store that implements `SecurityTokenStore`, as the SQL stores do.
 
 ### `TIdentityManager<TId>`
 
@@ -427,6 +441,10 @@ Planned: cookie sessions, sliding expiration, second-factor verification, extern
 ### `SignInResult`
 
 `Success`, `NotAllowed`, `LockedOut`, `RequiresTwoFactor`, and `InvalidCredentials`.
+
+`authenticate` and `password_sign_in` return `InvalidCredentials` for an unknown user, a wrong password and a locked account, after one hash and the same database statements, so that a stranger cannot tell who has an account. Hashes from an import or with older settings still take a different time: see [the security model](docs/security-model.md#sec-3-sign-in-revealed-which-users-exist-fixed). `NotAllowed` comes only after the right password. Only `sign_in` returns `LockedOut`.
+
+`SignInAttempt::failure` has the real reason, as a `SignInFailure`: `UnknownUser`, `WrongPassword`, `DamagedHash`, `LockedOut` or `NotAllowed`. Log it, but never show it to the caller.
 
 ### `RoleManager<TId, TStore>` / `TRoleManager<TId>`
 
@@ -608,7 +626,7 @@ impl PasswordHasher for MyPasswordHasher {
 }
 ```
 
-Never put a password or hash in an error message.
+Never put a password or hash in an error message. The managers call the hasher on a blocking thread, so it may take its time. `verify_password` should take about as long as `hash_password`: for an unknown user, sign-in calls the latter instead.
 
 ### Implement a custom user type
 
@@ -670,6 +688,7 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 - Passwords are hashed using `Argon2PasswordHasher` by default.
 - Existing bcrypt hashes verify successfully and receive `SuccessRehashNeeded`; successful sign-in automatically replaces the hash with Argon2id.
 - Configure Argon2id memory, iterations, parallelism and hash length through `Argon2Options`. `salt_len` is ignored.
+- Hashing runs on blocking threads, a limited number at a time: see [`HashingOptions`](#hashingoptions). `verify_password`, `hash_password` and `check_password` block the calling thread, so use their `_async` variants in async code.
 - Never log plaintext passwords or password hashes.
 - Lockout is on for users created with `IdentityManager::create`: 5 failures lock the account for 5 minutes. Anyone who knows a user name can cause this, so also limit sign-ins by IP address. See [the security model](docs/security-model.md) for the trade-off.
 - `Authorization: Bearer` tokens are as good as a password until they expire: use TLS, and keep them out of logs and URLs.

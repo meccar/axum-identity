@@ -2,7 +2,7 @@
 
 Audited at commit `6e110b8` and updated with each fix since. "Tested" findings were reproduced by running the crate; "by reading" ones were not.
 
-**The crate is not ready for production.** No critical finding is open, but a high one is: SEC-3 (sign-in timing). Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
+**The crate is not ready for production.** No critical or high finding is open, but medium ones are, and features a real application needs are missing. Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
 
 ## Scope
 
@@ -14,6 +14,8 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Guessing | Locks a new user after 5 failures, if you pass `lockout_on_failure: true` | Limit requests by IP address and overall: sign-in, registration, reset |
 | Sessions | Random tokens, stored as hashes. Ends them on expiry, sign-out, a password, email or two-factor change, an administrator's lockout, or deletion | Call `create_session` only after a verified sign-in, and call `revoke_session` at sign-out |
 | Password reset | Tokens that work once, for one user, for 1 hour | Send them only to the stored address, and answer alike for unknown users |
+| Finding out who has an account | Answers alike for unknown users, wrong passwords and locked accounts | Never show or act visibly on `SignInAttempt::failure`. Registration still reveals taken names |
+| Load | Limits how many passwords are hashed at once | Create one manager and clone it. Set request timeouts |
 | Two-factor | Refuses `create_session` while it is on | Verify the second factor, then call `create_session_after_two_factor` |
 | Routes | Answers 401 or 403 where you put `AuthenticatedUser` or `authorize` | Put them there. **A route without either is public** |
 | Records | Nothing | Check that a record belongs to the user |
@@ -36,7 +38,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 
 ## Protections in place
 
-- Argon2id with 19 MiB, 2 iterations, parallelism 1 and a random 16-byte salt. Memory, iteration and parallelism settings are stored per hash, and a change triggers a rehash at sign-in (exceptions in SEC-18).
+- Argon2id with 19 MiB, 2 iterations, parallelism 1 and a random 16-byte salt. Memory, iteration and parallelism settings are stored per hash, and a change triggers a rehash at sign-in, except `hash_len` (SEC-18).
 - Legacy bcrypt hashes verify and are upgraded at sign-in.
 - All values are bound parameters. Column names from callers are checked against the entity's columns, then quoted.
 - Page size is capped at 1000.
@@ -46,6 +48,8 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 - The Axum layer fails closed: a missing layer, an unreadable header or a database error never counts as signed in.
 - A user is saved only if it has not changed since it was loaded, and a sign-in is accepted only if the user has not changed since the password was checked.
 - Failed sign-ins are counted in one SQL statement, so parallel guesses all count.
+- An unknown user, a wrong password and a locked account get the same answer after the same work.
+- Passwords are hashed away from the async threads, a limited number at a time.
 - An administrator's lockout is stored apart from automatic ones and always applies.
 - `unsafe` code is forbidden. CI runs `cargo audit`.
 
@@ -55,13 +59,13 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | --- | --- | --- | --- |
 | SEC-1 | Fixed for new users | Lockout was off by default. [Existing users need one statement](upgrading.md#steps) | Tested |
 | SEC-2 | Fixed (was critical) | Reset token was the security stamp | Tested |
-| SEC-3 | High | Sign-in timing reveals which users exist | Tested |
+| SEC-3 | Fixed (was high) | Sign-in result and timing revealed which users exist. [Small differences remain](#sec-3-sign-in-revealed-which-users-exist-fixed) | Tested |
 | SEC-4 | Fixed (was high) | `UserAccount` serialized its secrets | Tested |
 | SEC-5 | Fixed (was critical) | A concurrent sign-in undid a password change, or was accepted with the old password | Tested |
 | SEC-6 | Fixed (was medium) | Lockout expiry and format problems | Tested |
 | SEC-7 | Medium | Confirmation and stamp gaps | Tested (stamps), by reading (confirmation) |
 | SEC-8 | Medium | Password policy gaps | Tested (unique characters), by reading (rest) |
-| SEC-9 | Medium | Hashing blocks the async runtime | Tested |
+| SEC-9 | Fixed (was medium) | Hashing blocked the async runtime | Tested |
 | SEC-10 | Low | `BcryptPasswordHasher` always asks for a rehash | Tested |
 | SEC-11 | Fixed (was high) | Parallel guesses bypassed lockout | Tested |
 | SEC-12 | Medium | Unicode look-alike email finds another account | Tested |
@@ -107,7 +111,7 @@ Alternatives considered:
 
 **Recommended:** keep the defaults, pass `lockout_on_failure: true`, limit sign-in attempts by IP address and overall, and block common passwords. If blocking a user would do more harm than guessing, raise `max_failed_attempts` before turning lockout off.
 
-`LockedOut` tells the caller that the account exists (see SEC-3). Show the same message as for a wrong password if that matters.
+A lockout is not shown to the caller, because that would tell that the account exists: see [SEC-3](#sec-3-sign-in-revealed-which-users-exist-fixed).
 
 ### SEC-2: Reset token was the security stamp (fixed)
 
@@ -143,11 +147,50 @@ Alternatives considered:
 
 **Behaviour to know.** A password that fails the policy, or a database error, leaves the token usable. Requesting another token does not cancel earlier ones, because anyone can request one. A reset does not lift an automatic lockout, and an administrator's lockout makes the token useless, also after it is lifted. If the password is changed again during a reset, the user object that `reset_password` leaves cannot start a session.
 
-### SEC-3: Sign-in timing reveals which users exist
+### SEC-3: Sign-in revealed which users exist (fixed)
 
-An unknown user name returns before any hashing. Averages over 5 attempts in a debug build: 0.06 ms for an unknown user, 297 ms for a wrong password, 531 ms for a correct one (it is verified twice). `LockedOut` and `NotAllowed` also confirm that an account exists, without a password.
+**Cause.** `authenticate` answered as soon as it knew the answer. Only an existing, unlocked and confirmed user with a password got as far as hashing, and `LockedOut` and `NotAllowed` were returned to anyone.
 
-**Fix:** verify against a fixed dummy hash when the user is missing, and reuse the first verification result.
+| Attempt | Before | Now |
+| --- | --- | --- |
+| Unknown user | `InvalidCredentials`, at once | `InvalidCredentials`, one hash |
+| Wrong password | `InvalidCredentials`, one hash | the same |
+| User without a password | `InvalidCredentials`, no hash | `InvalidCredentials`, one hash |
+| Damaged stored hash | An error, or `InvalidCredentials` at once | `InvalidCredentials`, one hash, counted |
+| Locked, wrong or right password | `LockedOut`, at once | `InvalidCredentials`, one hash |
+| Confirmation missing, wrong password | `NotAllowed`, at once, never counted | `InvalidCredentials`, one hash, counted |
+| Confirmation missing, right password | `NotAllowed`, at once | `NotAllowed`, one hash |
+| Right password | `Success` or `RequiresTwoFactor` | the same |
+
+**Fix.**
+
+- Every attempt hashes once, also after a restart because the user changed meanwhile. For an unknown user, or one without a password, the given password is hashed and thrown away.
+- An attempt that counts for nobody runs the same statements as a counted one, on an ID that does not exist. It changes no row, so a lockout is neither extended nor recorded. Every refusal takes three statements, also when the user is locked or deleted during the attempt.
+- `SignInAttempt::failure` holds the real reason: `UnknownUser`, `WrongPassword`, `DamagedHash`, `LockedOut` or `NotAllowed`. **It is for logs and alerts. Never show it to the caller.**
+
+**Why a locked account does not say so, even for the right password.** An answer that differs would confirm the password during the lockout, so guessing could go on. For the same reason `NotAllowed`, which does confirm a password, has to pass the lockout check in the same SQL statement as a successful sign-in.
+
+**The cost.** A locked-out user is told that the password is wrong. Say in the message that the account may be locked for a while after several attempts, and tell the user by mail: `failure` is `LockedOut` on the attempt that starts the lockout. An attempt with an unknown name now costs as much as any other, so limits by IP address matter more.
+
+Median times on a busy laptop, release build, default Argon2 settings, 100 attempts each:
+
+| | SQLite before | SQLite now | PostgreSQL before | PostgreSQL now | MySQL before | MySQL now |
+| --- | --- | --- | --- | --- | --- | --- |
+| Unknown user | 0.05 ms | 23.4 ms | 1.5 ms | 36.6 ms | 0.9 ms | 35.0 ms |
+| Wrong password | 23.7 ms | 23.9 ms | 29.6 ms | 37.6 ms | 30.0 ms | 39.2 ms |
+| No password | 0.65 ms | 23.9 ms | 5.2 ms | 37.9 ms | 5.0 ms | 40.1 ms |
+| Locked | 0.05 ms | 23.3 ms | 1.6 ms | 37.6 ms | 0.9 ms | 36.1 ms |
+| Right password | 23.5 ms | 23.9 ms | 28.0 ms | 34.9 ms | 27.8 ms | 37.3 ms |
+
+Compare rows, not columns: the machine was busier during the second run on the servers.
+
+**What is left.**
+
+- A counted failure commits a changed row, which the others do not. That showed as 0.5 ms on SQLite and up to 4 ms on MySQL. A patient attacker can average it out, but after 5 attempts the account is locked and looks like an unknown one. Limits by IP address close this.
+- **Hashes with other settings take a different time**, because checking uses the settings in the hash. In one measurement on a busy machine an unknown user took 50 ms, a bcrypt hash of cost 12 took 649 ms, and Argon2 with 4 MiB and 1 iteration 12 ms. After an import, or a change of settings, one attempt shows that such a user exists. It ends for each user with the next successful sign-in, which upgrades the hash. For accounts that nobody uses, remove the password and let the owner reset it.
+- With `lockout_on_failure: false`, a wrong password takes no statement after the hash, so a right one that is overtaken by a lockout still takes longer.
+- Registration (`DuplicateUserName`, `DuplicateEmail`) still tells whether a name or address is taken. So does anything the host adds, such as a different message or a mail sent before answering.
+- `check_password`, `sign_in`, `create_session` and `change_password` do report a lockout. They are for callers who have already proved who the user is.
 
 ### SEC-4: `UserAccount` serialized its secrets (fixed)
 
@@ -205,9 +248,23 @@ An unknown user name returns before any hashing. Averages over 5 attempts in a d
 - `required_length` counts bytes, so non-ASCII passwords can pass with fewer characters.
 - There is no maximum length, so the host must cap request size. bcrypt uses only the first 72 bytes.
 
-### SEC-9: Hashing blocks the async runtime
+### SEC-9: Hashing blocked the async runtime (fixed)
 
-Hashing runs on the async worker thread. With 4 workers, 256 simultaneous sign-ins delayed a 1 ms timer by up to 196 ms. **Fix:** use `tokio::task::spawn_blocking` with a concurrency limit.
+**Cause.** `PasswordHasher` is synchronous, and every manager method called it directly on the async worker thread. A few simultaneous sign-ins stopped every other task, also requests that have nothing to do with passwords.
+
+**Fix.** `create`, `authenticate` (check, pretended check and hash upgrade), `change_password`, `set_password`, `add_password` and `reset_password` hash in `tokio::task::spawn_blocking`.
+
+- At most `IdentityOptions::hashing.max_concurrent` run at once: by default as many as there are cores. The others wait in order, without a thread or a database connection.
+- A request that is dropped while waiting leaves the queue. A hash that has started cannot be stopped, so it keeps its place until it ends: hanging up does not get around the limit.
+- Hashers, stored hashes and errors are unchanged. A panic in a hasher still reaches the caller.
+
+With 4 workers on 8 cores, 256 simultaneous sign-ins made a 1 ms timer up to 436 ms late before, and up to 36 to 60 ms late now, in the same total time.
+
+**What is left.**
+
+- `verify_password`, `hash_password` and `check_password` of the trait `TIdentityManager` are synchronous, and stay so to keep the API. They block the calling thread and do not count towards the limit. In async code use `verify_password_async`, `hash_password_async` and `check_password_async` of `IdentityManager`.
+- The limit belongs to a manager and its clones. A host that builds a manager for each request has no limit.
+- The queue has no maximum length, and sign-in, registration, password change and reset share it. Someone who sends more sign-ins than the machine can hash, with any names, makes all of them wait. Other requests are not affected. Set a timeout on requests, and limit them.
 
 ### SEC-10: `BcryptPasswordHasher` always asks for a rehash
 
@@ -265,7 +322,7 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 
 - `Argon2Options` accepts very weak values such as 8 KiB and 1 iteration.
 - `salt_len` is ignored. Changing `hash_len` does not trigger a rehash.
-- A hash whose password fails the current policy is never upgraded, because the rehash applies the policy.
+- Fixed: a hash whose password fails the current policy was never upgraded.
 
 ## Checklist for host applications
 
@@ -276,7 +333,10 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 - [ ] Never accept `UserRole` or `UserClaim` from a request: they can still be deserialized, and storing one grants a privilege.
 - [ ] With two-factor, call `access_failed` for a wrong code and `reset_access_failed_count` after a right one, and only then `create_session_after_two_factor`.
 - [ ] If you keep sessions of your own instead, store the `security_stamp` of the user that `authenticate` returned, and call `validate_security_stamp` on each request.
-- [ ] Rate-limit sign-in and registration by IP address and overall, and limit concurrent sign-ins.
+- [ ] Rate-limit sign-in and registration by IP address and overall, and set a request timeout: sign-ins wait for a free place to hash.
+- [ ] Show one message for every refused sign-in. Log `SignInAttempt::failure`, but never return it.
+- [ ] Create one `SignInManager` when the application starts, and clone it. Each new one has a hashing limit of its own.
+- [ ] In async code, call `check_password_async`, not `check_password`, and the same for hashing and verifying.
 - [ ] Do not expose `confirm_*` without your own verified token.
 - [ ] Answer a reset request alike, and equally fast, for known and unknown addresses, and limit how many mails one address gets.
 - [ ] Put a reset token in the fragment of a link (`#token=…`), or keep the page's URL out of logs and `Referer` headers.

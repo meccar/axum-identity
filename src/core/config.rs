@@ -69,6 +69,7 @@ pub struct IdentityOptions {
 	pub user: UserOptions,
 	pub sign_in: SignInOptions,
 	pub token: TokenOptions,
+	pub hashing: HashingOptions,
 	pub auto_migrate: bool,
 }
 
@@ -166,6 +167,26 @@ impl Default for TokenOptions {
 		Self {
 			password_reset_lifetime_secs: 3600,
 			session_lifetime_secs: 8 * 3600,
+		}
+	}
+}
+
+/// How much of the machine password hashing may use.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct HashingOptions {
+	/// How many passwords one manager and its clones hash or check at the same time. Others wait
+	/// for their turn. Each takes a processor core and, with the default Argon2 settings, 19 MiB.
+	///
+	/// The default is the number of cores available. Zero counts as one.
+	pub max_concurrent: usize,
+}
+
+impl Default for HashingOptions {
+	fn default() -> Self {
+		Self {
+			max_concurrent: std::thread::available_parallelism().map_or(1, usize::from),
 		}
 	}
 }

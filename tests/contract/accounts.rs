@@ -309,6 +309,37 @@ async fn sign_in_upgrades_an_outdated_hash() {
 	);
 }
 
+/// Otherwise the old hash would stay for good.
+#[tokio::test]
+async fn an_outdated_hash_is_upgraded_even_if_the_policy_is_stricter_now() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let users = sign_in.identity_manager();
+	let mut alice = register(&sign_in, "alice").await;
+	let mut old = axum_identity::Argon2Options::default();
+	old.memory_kib = 16;
+	old.iterations = 1;
+	let old = Argon2PasswordHasher::new(old).unwrap();
+	let hash = axum_identity::core::abstractions::PasswordHasher::hash_password(&old, "weak");
+	alice.password_hash = Some(hash.unwrap());
+	alice.security_stamp = Some("imported".into());
+	users.update(&mut alice).await.unwrap();
+	for _ in 0..2 {
+		assert_eq!(
+			attempt(&sign_in, "alice", "weak").await,
+			SignInResult::Success
+		);
+		let upgraded = reload(users, &alice).await.password_hash.unwrap();
+		assert!(upgraded.contains("m=8,"), "{upgraded}");
+	}
+	// The policy still applies to a new password.
+	let error = users.set_password(&mut alice, "weak").await.unwrap_err();
+	assert!(
+		matches!(error, IdentityError::PasswordValidation(_)),
+		"{error}"
+	);
+}
+
 #[tokio::test]
 async fn deleted_users_cannot_sign_in() {
 	let db = db!(migrated());

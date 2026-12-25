@@ -2,7 +2,8 @@
 
 use axum_identity::core::abstractions::repository::Repository;
 use axum_identity::{
-	IdentityError, IdentityOptions, SignInResult, TIdentityManager, TSignInManager, UserAccount,
+	IdentityError, IdentityOptions, SignInFailure, SignInResult, TIdentityManager, TSignInManager,
+	UserAccount,
 };
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, SignIn, Users, db, migrated, sign_in, sign_in_with};
@@ -45,8 +46,12 @@ async fn only_an_accepted_sign_in_returns_the_user() {
 		.unwrap();
 	let locked = sign_in.authenticate("alice", PASSWORD, true).await.unwrap();
 	assert_eq!(
-		(locked.result, locked.user),
-		(SignInResult::LockedOut, None)
+		(locked.result, locked.failure, locked.user),
+		(
+			SignInResult::InvalidCredentials,
+			Some(SignInFailure::LockedOut),
+			None
+		)
 	);
 }
 

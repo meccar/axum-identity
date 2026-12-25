@@ -23,11 +23,32 @@ const MAX_TRIES: usize = 3;
 
 type StoreError<TId, TStore> = <TStore as Repository<UserAccount<TId>>>::Error;
 
+/// Why [`SignInManager::authenticate`] refused an attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SignInFailure {
+	UnknownUser,
+	/// The password is wrong, or the user has none.
+	WrongPassword,
+	/// The stored password hash cannot be read, so no password works. Reset the password.
+	DamagedHash,
+	/// The user is locked out, perhaps because of this attempt. This says nothing about the
+	/// password.
+	LockedOut,
+	/// The password is right, but a confirmation that the options require is missing.
+	NotAllowed,
+}
+
 /// The outcome of [`SignInManager::authenticate`].
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SignInAttempt<TId> {
+	/// Safe to show to the caller: it says no more about an account than the password they gave
+	/// entitles them to. Never [`SignInResult::LockedOut`].
 	pub result: SignInResult,
+	/// Why the attempt was refused, for logs and alerts. **Never show it to the caller**, also not as
+	/// a different message or status code: it tells which users exist.
+	pub failure: Option<SignInFailure>,
 	/// The user as it was when the password was accepted. Present only for
 	/// [`SignInResult::Success`] and [`SignInResult::RequiresTwoFactor`], so having a user is
 	/// not enough to sign in: check `result` too.
@@ -39,14 +60,22 @@ impl<TId: std::fmt::Debug> std::fmt::Debug for SignInAttempt<TId> {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("SignInAttempt")
 			.field("result", &self.result)
+			.field("failure", &self.failure)
 			.field("user_id", &self.user.as_ref().map(|user| &user.id))
 			.finish_non_exhaustive()
 	}
 }
 
 impl<TId> SignInAttempt<TId> {
-	fn refused(result: SignInResult) -> Self {
-		Self { result, user: None }
+	fn refused(failure: SignInFailure) -> Self {
+		Self {
+			result: match failure {
+				SignInFailure::NotAllowed => SignInResult::NotAllowed,
+				_ => SignInResult::InvalidCredentials,
+			},
+			failure: Some(failure),
+			user: None,
+		}
 	}
 }
 
@@ -58,7 +87,7 @@ pub struct SignInManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 impl<TId: IdentityId, TStore, H> SignInManager<TId, TStore, H>
 where
 	TStore: UserAccountStore<TId>,
-	H: PasswordHasher + Clone,
+	H: PasswordHasher + Clone + 'static,
 {
 	/// Reads the user again, and refuses a copy from before a security change.
 	async fn read_current(
@@ -89,6 +118,12 @@ where
 
 	/// Checks a user name and password, and returns the user they were checked against.
 	///
+	/// An unknown user, a wrong password and a locked account all give
+	/// [`SignInResult::InvalidCredentials`] after one hash and the same statements, so that the caller
+	/// cannot find out who has an account. A stored hash with other settings than the hasher's still
+	/// takes a different time. [`SignInAttempt::failure`] has the real reason, for your logs.
+	/// [`SignInResult::NotAllowed`] is returned only for the right password.
+	///
 	/// Success means the password, security stamp, lockout and two-factor setting were all still
 	/// in force when the result was recorded. They can change right afterwards, so pass the
 	/// returned user to [`Self::create_session`], which then refuses it. Do not load the user again:
@@ -106,20 +141,36 @@ where
 		password: &str,
 		lockout_on_failure: bool,
 	) -> Result<SignInAttempt<TId>, IdentityError<StoreError<TId, TStore>>> {
-		for _ in 0..MAX_TRIES {
+		// Kept for the next round, so that no attempt checks the same hash twice.
+		let mut checked: Option<(String, PasswordVerificationResult)> = None;
+		let mut damaged = false;
+		for round in 0..MAX_TRIES {
+			// In a later round, the refused `complete` has taken the place of a counted failure.
+			let imitate_failure = lockout_on_failure && round == 0;
 			let Some(mut user) = self.manager.find_by_name(user_name).await? else {
-				return Ok(SignInAttempt::refused(SignInResult::InvalidCredentials));
+				if checked.is_none() {
+					self.manager.pretend_to_verify(password).await?;
+				}
+				return self
+					.refuse_uncounted(SignInFailure::UnknownUser, imitate_failure)
+					.await;
 			};
+			let verification = match (&user.password_hash, checked.take()) {
+				(Some(hash), Some((old, result))) if *hash == old => result,
+				(Some(hash), _) => self.verify(password, hash, &mut damaged).await?,
+				(None, before) => {
+					if before.is_none() {
+						self.manager.pretend_to_verify(password).await?;
+					}
+					PasswordVerificationResult::Failed
+				}
+			};
+			// Not before the check above: a quick answer would show that the user exists.
 			if self.manager.is_locked_out(&user) {
-				return Ok(SignInAttempt::refused(SignInResult::LockedOut));
+				return self
+					.refuse_uncounted(SignInFailure::LockedOut, imitate_failure)
+					.await;
 			}
-			if !self.can_sign_in(&user)? {
-				return Ok(SignInAttempt::refused(SignInResult::NotAllowed));
-			}
-			let verification = match &user.password_hash {
-				Some(hash) => self.manager.verify_password(password, hash)?,
-				None => PasswordVerificationResult::Failed,
-			};
 			if verification == PasswordVerificationResult::Failed {
 				let locked = lockout_on_failure
 					&& match self.manager.access_failed(&mut user).await {
@@ -127,12 +178,19 @@ where
 						locked => locked?,
 					};
 				return Ok(SignInAttempt::refused(if locked {
-					SignInResult::LockedOut
+					SignInFailure::LockedOut
+				} else if damaged {
+					SignInFailure::DamagedHash
 				} else {
-					SignInResult::InvalidCredentials
+					SignInFailure::WrongPassword
 				}));
 			}
-			if self.complete(&mut user).await? {
+			let allowed = self.can_sign_in(&user)?;
+			// Also if the answer is `NotAllowed`: it confirms the password, so a lockout must stop it.
+			if self.complete(&mut user, allowed).await? {
+				if !allowed {
+					return Ok(SignInAttempt::refused(SignInFailure::NotAllowed));
+				}
 				// Only now: a refused sign-in must not take longer for the right password.
 				if verification == PasswordVerificationResult::SuccessRehashNeeded {
 					self.upgrade_hash(&mut user, password).await;
@@ -144,21 +202,59 @@ where
 				};
 				return Ok(SignInAttempt {
 					result,
+					failure: None,
 					user: Some(user),
 				});
 			}
 			// The user changed while the password was being checked, so start again.
+			checked = user.password_hash.map(|hash| (hash, verification));
 		}
 		Err(IdentityError::ConcurrencyFailure)
 	}
 
-	/// Accepts the sign-in unless `user` changed since it was read.
+	/// Checks a password. A stored hash that cannot be read counts as a wrong password and takes as
+	/// long, because an error would show that the user exists. If the hasher does not work at all,
+	/// this fails, as it does for an unknown user.
+	async fn verify(
+		&self,
+		password: &str,
+		hash: &str,
+		damaged: &mut bool,
+	) -> Result<PasswordVerificationResult, IdentityError<StoreError<TId, TStore>>> {
+		let result = self.manager.verify_password_async(password, hash).await;
+		*damaged = result.is_err();
+		if *damaged {
+			self.manager.pretend_to_verify(password).await?;
+			return Ok(PasswordVerificationResult::Failed);
+		}
+		result
+	}
+
+	/// Refuses an attempt that counts for nobody, with the statements that a wrong password needs.
+	async fn refuse_uncounted(
+		&self,
+		failure: SignInFailure,
+		imitate_failure: bool,
+	) -> Result<SignInAttempt<TId>, IdentityError<StoreError<TId, TStore>>> {
+		if imitate_failure {
+			let mut nobody = UserAccount::create("");
+			match self.manager.access_failed(&mut nobody).await {
+				Ok(_) | Err(IdentityError::UserNotFound) => {}
+				Err(error) => return Err(error),
+			}
+		}
+		Ok(SignInAttempt::refused(failure))
+	}
+
+	/// Accepts the password unless `user` changed since it was read. `allowed` is whether the user
+	/// may sign in with it.
 	async fn complete(
 		&self,
 		user: &mut UserAccount<TId>,
+		allowed: bool,
 	) -> Result<bool, IdentityError<StoreError<TId, TStore>>> {
 		// With two-factor on, only the host knows when the sign-in is complete.
-		let reset_failures = !user.two_factor_enabled;
+		let reset_failures = allowed && !user.two_factor_enabled;
 		let completion = SignInCompletion {
 			now: IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
 			check_auto_lockout: self.manager.options().lockout.enabled,
@@ -179,10 +275,11 @@ where
 		Ok(true)
 	}
 
-	/// Stores a hash with the current settings. The sign-in is already accepted, so a failure
+	/// Stores a hash with the current settings, also if the password no longer meets the policy:
+	/// keeping the old hash would not make it better. The sign-in is already accepted, so a failure
 	/// only means that the next one tries again.
 	async fn upgrade_hash(&self, user: &mut UserAccount<TId>, password: &str) {
-		let Ok(hash) = self.manager.hash_password(password) else {
+		let Ok(hash) = self.manager.hash_unchecked(password).await else {
 			return;
 		};
 		let store = self.manager.manager().store();
@@ -218,7 +315,7 @@ impl<TId, TStore, H> SignInManager<TId, TStore, H>
 where
 	TId: IdentityId,
 	TStore: SecurityTokenStore<TId>,
-	H: PasswordHasher + Clone,
+	H: PasswordHasher + Clone + 'static,
 {
 	/// Starts a session for a user who has just proved who they are, and returns its token.
 	///
@@ -367,7 +464,7 @@ impl<TId, TStore, H> TSignInManager<TId> for SignInManager<TId, TStore, H>
 where
 	TId: IdentityId,
 	TStore: UserAccountStore<TId>,
-	H: PasswordHasher + Clone,
+	H: PasswordHasher + Clone + 'static,
 {
 	type Error = <TStore as Repository<UserAccount<TId>>>::Error;
 

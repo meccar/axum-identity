@@ -7,7 +7,10 @@ use crate::core::errors::IdentityError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignInResult {
 	Success,
+	/// A confirmation that the options require is missing.
 	NotAllowed,
+	/// Returned by [`TSignInManager::sign_in`] only. A password sign-in reports a lockout as
+	/// [`Self::InvalidCredentials`], because the caller has not proved to be the user.
 	LockedOut,
 	RequiresTwoFactor,
 	InvalidCredentials,
@@ -17,6 +20,9 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 
 	/// Checks a user name and password.
+	///
+	/// An unknown user, a wrong password and a locked account all give
+	/// [`SignInResult::InvalidCredentials`].
 	///
 	/// This returns only the result. To start a session, use
 	/// [`SignInManager::authenticate`](crate::SignInManager::authenticate), which also returns the

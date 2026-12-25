@@ -63,7 +63,7 @@ impl<TId> Principal<TId> {
 	}
 
 	/// Whether the user has the role with this name. Names are compared like everywhere else, by
-	/// [`normalize_role_name`](crate::normalize_role_name): `admin` and `Admin` are one role.
+	/// [`normalize_role_name`]: `admin` and `Admin` are one role.
 	#[must_use]
 	pub fn has_role(&self, role: &str) -> bool {
 		let role = normalize_role_name(role);

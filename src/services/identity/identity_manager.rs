@@ -17,19 +17,20 @@ use crate::core::security_token::{SecretToken, TokenPurpose, hash_token};
 use crate::infra::security::Argon2PasswordHasher;
 
 use super::UserAccountManager;
+use super::hashing::HashingPool;
 
 /// Default identity manager implementation.
 #[derive(Debug, Clone)]
 pub struct IdentityManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 	manager: UserAccountManager<TId, TStore>,
-	hasher: H,
+	hashing: HashingPool<H>,
 	options: IdentityOptions,
 }
 
 impl<TId: IdentityId, TStore, H> IdentityManager<TId, TStore, H>
 where
 	TStore: UserAccountStore<TId>,
-	H: PasswordHasher + Clone,
+	H: PasswordHasher + Clone + 'static,
 {
 	/// Creates a new identity manager using the default password hasher.
 	///
@@ -72,6 +73,9 @@ where
 	/// # Returns
 	///
 	/// A new identity manager initialized with the provided password hasher and options.
+	///
+	/// Its clones share the limit in `options.hashing`; another manager has a limit of its own. So
+	/// create one when the application starts, and clone it.
 	pub fn with_options(
 		manager: UserAccountManager<TId, TStore>,
 		hasher: H,
@@ -79,7 +83,7 @@ where
 	) -> Self {
 		Self {
 			manager,
-			hasher,
+			hashing: HashingPool::new(hasher, options.hashing.max_concurrent),
 			options,
 		}
 	}
@@ -91,7 +95,7 @@ where
 
 	/// Returns a reference to the configured password hasher.
 	pub fn hasher(&self) -> &H {
-		&self.hasher
+		self.hashing.hasher()
 	}
 
 	/// Returns a reference to the identity options.
@@ -133,7 +137,7 @@ where
 			.is_some_and(|end| end > Self::seconds_since_epoch())
 	}
 
-	fn password_matches(
+	async fn password_matches(
 		&self,
 		user: &UserAccount<TId>,
 		password: &str,
@@ -141,7 +145,82 @@ where
 		let Some(hash) = &user.password_hash else {
 			return Ok(false);
 		};
-		Ok(self.verify_password(password, hash)? != PasswordVerificationResult::Failed)
+		let result = self.verify_password_async(password, hash).await?;
+		Ok(result != PasswordVerificationResult::Failed)
+	}
+
+	/// Like [`TIdentityManager::hash_password`], without blocking the async runtime, and within the
+	/// limit of `HashingOptions::max_concurrent`.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::PasswordValidation`] if the password is refused, or
+	/// [`IdentityError::PasswordHash`] if hashing fails.
+	pub async fn hash_password_async(
+		&self,
+		password: &str,
+	) -> Result<String, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.validate_password(password)?;
+		self.hash_unchecked(password).await
+	}
+
+	/// Hashes without applying the password policy.
+	pub(super) async fn hash_unchecked(
+		&self,
+		password: &str,
+	) -> Result<String, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let password = password.to_owned();
+		self.hashing
+			.run(move |hasher| hasher.hash_password(&password))
+			.await
+			.map_err(IdentityError::PasswordHash)
+	}
+
+	/// Takes as long as checking a password, for a user who does not exist or has none.
+	pub(super) async fn pretend_to_verify(
+		&self,
+		password: &str,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.hash_unchecked(password).await.map(drop)
+	}
+
+	/// Like [`TIdentityManager::verify_password`], without blocking the async runtime, and within the
+	/// limit of `HashingOptions::max_concurrent`.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::PasswordHash`] if the check cannot be made.
+	pub async fn verify_password_async(
+		&self,
+		password: &str,
+		password_hash: &str,
+	) -> Result<
+		PasswordVerificationResult,
+		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
+	> {
+		let (password, password_hash) = (password.to_owned(), password_hash.to_owned());
+		self.hashing
+			.run(move |hasher| hasher.verify_password(&password, &password_hash))
+			.await
+			.map_err(IdentityError::PasswordHash)
+	}
+
+	/// Like [`TIdentityManager::check_password`], without blocking the async runtime, and within the
+	/// limit of `HashingOptions::max_concurrent`.
+	///
+	/// To sign someone in, use [`SignInManager::authenticate`](crate::SignInManager::authenticate)
+	/// instead: this neither counts failures nor hides whether the user is locked out.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::LockedOut`] if `user` is locked out, or
+	/// [`IdentityError::PasswordHash`] if the check cannot be made.
+	pub async fn check_password_async(
+		&self,
+		user: &UserAccount<TId>,
+		password: &str,
+	) -> Result<bool, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		if self.is_locked_out(user) {
+			return Err(IdentityError::LockedOut);
+		}
+		self.password_matches(user, password).await
 	}
 
 	pub(super) fn seconds_since_epoch() -> i64 {
@@ -157,7 +236,7 @@ impl<TId, TStore, H> IdentityManager<TId, TStore, H>
 where
 	TId: IdentityId,
 	TStore: SecurityTokenStore<TId>,
-	H: PasswordHasher + Clone,
+	H: PasswordHasher + Clone + 'static,
 {
 	/// Stores a new token for the user and returns it in plain text.
 	pub(super) async fn issue_token(
@@ -248,7 +327,7 @@ where
 		let Some(owner) = owner.filter(|owner| owner.id == user.id) else {
 			return Err(IdentityError::InvalidToken);
 		};
-		let password_hash = self.hash_password(new_password)?;
+		let password_hash = self.hash_password_async(new_password).await?;
 		let security_stamp = Ulid::generate().to_string();
 		let concurrency_stamp = Ulid::generate().to_string();
 		let reset = PasswordReset {
@@ -304,7 +383,7 @@ impl<TId, TStore, H> TIdentityManager<TId> for IdentityManager<TId, TStore, H>
 where
 	TId: IdentityId,
 	TStore: UserAccountStore<TId>,
-	H: PasswordHasher + Clone,
+	H: PasswordHasher + Clone + 'static,
 {
 	type StoreError = <TStore as Repository<UserAccount<TId>>>::Error;
 
@@ -313,7 +392,7 @@ where
 		password: &str,
 		password_hash: &str,
 	) -> Result<PasswordVerificationResult, IdentityError<Self::StoreError>> {
-		self.hasher
+		self.hasher()
 			.verify_password(password, password_hash)
 			.map_err(IdentityError::PasswordHash)
 	}
@@ -382,7 +461,7 @@ where
 
 	fn hash_password(&self, password: &str) -> Result<String, IdentityError<Self::StoreError>> {
 		self.validate_password(password)?;
-		self.hasher
+		self.hasher()
 			.hash_password(password)
 			.map_err(IdentityError::PasswordHash)
 	}
@@ -421,7 +500,7 @@ where
 			}
 			user.normalized_email = Some(normalized_email);
 		}
-		let password_hash = self.hash_password(password)?;
+		let password_hash = self.hash_password_async(password).await?;
 		user.normalized_user_name = Some(normalized_name);
 		user.password_hash = Some(password_hash);
 		user.security_stamp = Some(Ulid::generate().to_string());
@@ -443,7 +522,10 @@ where
 		if self.is_locked_out(user) {
 			return Err(IdentityError::LockedOut);
 		}
-		self.password_matches(user, password)
+		let Some(hash) = &user.password_hash else {
+			return Ok(false);
+		};
+		Ok(self.verify_password(password, hash)? != PasswordVerificationResult::Failed)
 	}
 
 	fn has_password(&self, user: &UserAccount<TId>) -> bool {
@@ -497,7 +579,7 @@ where
 		current_password: &str,
 		new_password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		let matches = self.password_matches(user, current_password)?;
+		let matches = self.password_matches(user, current_password).await?;
 		// Read again, to report a lockout that the caller's copy does not show. Only an
 		// administrator's counts: anyone can cause an automatic one, and it must not stop the
 		// owner from changing a password that is under attack.
@@ -518,7 +600,7 @@ where
 		user: &mut UserAccount<TId>,
 		password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.password_hash = Some(self.hash_password(password)?);
+		user.password_hash = Some(self.hash_password_async(password).await?);
 		self.update_security_stamp(user).await
 	}
 

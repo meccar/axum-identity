@@ -1,8 +1,8 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-08 and R-12 are done, and the main parts of R-13, R-14 and R-18. No critical finding is open, and the only high ones left are SEC-3, API design and missing features. **Next:** R-10 (SEC-3), then R-09.
+**Progress:** R-01 to R-08 and R-12 are done, and the main parts of R-10, R-13, R-14 and R-18. No critical finding is open, and the only high ones left are API design and missing features. **Next:** the rest of R-10, then R-09.
 
-The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules" and still open.
+The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules" and still open. The work request titled "R-10: Authentication hardening" covers SEC-3 and SEC-9, not SEC-10, SEC-18 and IMP-5.
 
 Based on an audit of commit `6e110b8` covering features, implementation, database, security, testing and API design.
 
@@ -10,7 +10,7 @@ Finding IDs point to the detail: SEC-* in [security-model.md](security-model.md)
 
 ## Summary
 
-The crate signs users in, keeps sessions and protects Axum routes. It is not ready for production: high findings are open, and the API will still change. Work falls into five milestones.
+The crate signs users in, keeps sessions and protects Axum routes. It is not ready for production: medium findings are open, essential features are missing, and the API will still change. Work falls into five milestones.
 
 | Milestone | Goal | Items |
 | --- | --- | --- |
@@ -177,17 +177,20 @@ Planned as a small item that would switch password reset off until R-20. Extende
 - [ ] Password length counts characters, and names and passwords have maximum lengths.
 - [ ] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
 
-### R-10: Sign-in hardening
+### R-10: Sign-in hardening (main part done)
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10, SEC-18, IMP-5
+**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3 and SEC-9 (done), SEC-10, SEC-18, IMP-5
 
-Moves hashing off the async threads, which makes `check_password` async and breaks callers.
+Hashing runs on blocking threads with a limit. `check_password` and the other synchronous methods stay as they are, with `_async` variants beside them. Making the trait methods async is left to R-16.
 
-- [ ] Every sign-in path runs exactly one password verification, including unknown users and users with no password (checked with a counting hasher).
-- [ ] `NotAllowed` is returned only after a correct password.
-- [ ] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers.
-- [ ] A weak legacy hash is upgraded even if its password fails the current policy.
-- [ ] Unsupported or damaged hashes return an error. Argon2 settings below a safe minimum are rejected.
+- [x] Every refused sign-in runs exactly one password hash, including unknown users and users with no password (checked with a counting hasher).
+- [x] `NotAllowed` is returned only after a correct password, and never during a lockout.
+- [x] A lockout is not visible in the result.
+- [x] No manager method hashes on an async thread or holds a connection meanwhile, and dropped requests count towards the limit.
+- [ ] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers. Measured on a busy machine: 36, 37 and 60 ms, before the change 324 to 436 ms. Measure again on an idle one.
+- [x] A weak legacy hash is upgraded even if its password fails the current policy.
+- [x] A damaged hash is an error in `verify_password`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
+- [ ] The same for hashes in a format the hasher does not support (IMP-5). Argon2 settings below a safe minimum are rejected.
 
 ### R-11: Ownership checks on removal
 

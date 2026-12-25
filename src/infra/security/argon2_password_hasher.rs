@@ -56,6 +56,13 @@ impl Argon2PasswordHasher {
 		})
 	}
 
+	/// Refuses a hash that this hasher cannot check, but not faster than a wrong password: that
+	/// would show that the user exists.
+	fn refuse_unknown_format(&self, password: &str) -> Result<PasswordVerificationResult, String> {
+		self.hash_password(password)?;
+		Ok(PasswordVerificationResult::Failed)
+	}
+
 	fn parameters_match(&self, hash: &PasswordHash<'_>) -> bool {
 		let Some(memory) = hash
 			.params
@@ -109,12 +116,17 @@ impl PasswordHasher for Argon2PasswordHasher {
 	) -> Result<PasswordVerificationResult, String> {
 		if password_hash.starts_with("$argon2id$") {
 			let parsed = PasswordHash::new(password_hash).map_err(|error| error.to_string())?;
-			if self
-				.argon2
-				.verify_password(password.as_bytes(), &parsed)
-				.is_err()
-			{
-				return Ok(PasswordVerificationResult::Failed);
+			// `argon2` calls this a wrong password.
+			if parsed.salt.is_none() || parsed.hash.is_none() {
+				return Err("the stored hash is incomplete".to_owned());
+			}
+			match self.argon2.verify_password(password.as_bytes(), &parsed) {
+				Ok(()) => {}
+				Err(argon2::password_hash::Error::Password) => {
+					return Ok(PasswordVerificationResult::Failed);
+				}
+				// The hash is not valid.
+				Err(error) => return Err(error.to_string()),
 			}
 			if self.parameters_match(&parsed) {
 				Ok(PasswordVerificationResult::Success)
@@ -132,12 +144,10 @@ impl PasswordHasher for Argon2PasswordHasher {
 			}
 			#[cfg(not(feature = "bcrypt"))]
 			{
-				let _ = password;
-				let _ = password_hash;
-				Ok(PasswordVerificationResult::Failed)
+				self.refuse_unknown_format(password)
 			}
 		} else {
-			Ok(PasswordVerificationResult::Failed)
+			self.refuse_unknown_format(password)
 		}
 	}
 }
@@ -203,6 +213,37 @@ mod tests {
 			let result = verify("Strong1!Password");
 			assert_eq!(result, Ok(PasswordVerificationResult::SuccessRehashNeeded));
 			assert_eq!(verify("wrong"), Ok(PasswordVerificationResult::Failed));
+		}
+	}
+
+	#[test]
+	fn a_damaged_hash_is_an_error() {
+		let hasher = Argon2PasswordHasher::default();
+		let hash = hasher.hash_password("Strong1!Password").expect("hash");
+		let (without_digest, _) = hash.rsplit_once('$').expect("a digest");
+		for damaged in ["$argon2id$v=19$broken", "$argon2id$", without_digest] {
+			let result = hasher.verify_password("Strong1!Password", damaged);
+			assert!(result.is_err(), "{damaged}: {result:?}");
+		}
+	}
+
+	#[test]
+	fn an_unknown_hash_is_not_refused_faster_than_a_wrong_password() {
+		let hasher = Argon2PasswordHasher::default();
+		let hash = hasher.hash_password("Strong1!Password").expect("hash");
+		let fastest = |hash: &str| {
+			let time = |_| {
+				let start = std::time::Instant::now();
+				let result = hasher.verify_password("wrong", hash);
+				assert_eq!(result, Ok(PasswordVerificationResult::Failed));
+				start.elapsed()
+			};
+			(0..5).map(time).min().expect("five runs")
+		};
+		let wrong = fastest(&hash);
+		for unknown in ["", "plain", "$pbkdf2$1$abc"] {
+			// Without the extra work it takes less than a thousandth.
+			assert!(fastest(unknown) > wrong / 4, "{unknown}");
 		}
 	}
 

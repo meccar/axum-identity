@@ -15,8 +15,8 @@ pub use crate::core::abstractions::user_role_manager::TUserRoleManager;
 pub use crate::core::abstractions::user_token_manager::TUserTokenManager;
 pub use crate::core::authorization::{Policy, Principal};
 pub use crate::core::config::{
-	DatabaseProvider, IdentityConfig, IdentityIdType, IdentityOptions, LockoutOptions,
-	PasswordOptions, SignInOptions, TokenOptions, UserOptions,
+	DatabaseProvider, HashingOptions, IdentityConfig, IdentityIdType, IdentityOptions,
+	LockoutOptions, PasswordOptions, SignInOptions, TokenOptions, UserOptions,
 };
 pub use crate::core::entities::{
 	Role, UserAccount, UserClaim, UserLogin, UserLoginKey, UserProfile, UserRole, UserRoleKey,
@@ -31,7 +31,7 @@ pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 pub use crate::infra::security::BcryptPasswordHasher;
 pub use crate::infra::security::{Argon2Options, Argon2PasswordHasher};
 pub use crate::services::identity::{
-	IdentityManager, RoleManager, SignInAttempt, SignInManager, UserAccountManager,
+	IdentityManager, RoleManager, SignInAttempt, SignInFailure, SignInManager, UserAccountManager,
 	UserClaimManager, UserLoginManager, UserRoleManager, UserTokenManager,
 };
 

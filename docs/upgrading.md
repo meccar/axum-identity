@@ -138,6 +138,12 @@ Code that compiles unchanged can still behave differently:
 - `set_token` replaces an existing value instead of failing.
 - A name or address taken during a registration gives `DuplicateUserName` or `DuplicateEmail`, not `Store`.
 - `bulk_upsert` returns the number of entities given on every database. It refuses `conflict_columns` that are not a unique key, and fails instead of overwriting a row it finds through another one.
+- **`authenticate` and `password_sign_in` no longer return `LockedOut`.** A locked account gives `InvalidCredentials`, like a wrong password. The compiler does not notice code that waits for `LockedOut`, so search for it. The reason is in `SignInAttempt::failure`: log it, but do not show it. `sign_in` still returns `LockedOut`.
+- `NotAllowed` is returned only for the right password. Wrong passwords for an unconfirmed account give `InvalidCredentials`, are counted, and can lock it.
+- A sign-in with an unknown name takes as long as any other, and can fail with the errors of the password hasher.
+- A stored Argon2 hash with missing parts is an error in `verify_password`, `check_password` and `change_password`, not a wrong password. A sign-in treats every damaged hash as a wrong password, and sets `failure` to `DamagedHash`.
+- An old hash is upgraded at sign-in also if the password no longer meets the policy.
+- Passwords are hashed on Tokio's blocking threads, at most `hashing.max_concurrent` at a time. A custom hasher that depends on the async worker thread, for example on thread-local data, has to change. Create one manager and clone it: each new one has a limit of its own.
 - Email addresses with spaces, line breaks or control characters are rejected. Stored ones stay.
 
 ## Code that no longer compiles
@@ -148,6 +154,7 @@ Code that compiles unchanged can still behave differently:
 | `UserAccount` or `UserToken` is not `Deserialize` | Accept a type with only the fields the caller may set. A cache or export needs its own type, stored as carefully as the database |
 | `reset_password` not found, in code generic over `TIdentityManager`, or a mock that implements it | Use `IdentityManager`, or bound the store with `SecurityTokenStore` |
 | `expected UserLoginKey, found String`, or the same for roles and tokens | Pass the whole key to `find_by_id`, `delete` and `bulk_delete` |
+| The password hasher may not live long enough | A `PasswordHasher` used in a manager has to be `'static`: let it own its data, or hold an `Arc` |
 | `Entity::id` returns a reference | Return the ID itself: `self.id.clone()`. Callers drop the `*` or `.clone()` |
 | `String` is not the `Entity::Id` of `UserRole`, `UserLogin` or `UserToken` | Custom stores for these take the key types |
 | `SecurityTokenStore` is not implemented for a custom user store | Implement it to use password reset and sessions. The rest works without |

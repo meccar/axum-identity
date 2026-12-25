@@ -52,13 +52,15 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 - **Never decide on a user you read earlier.** Save through `IdentityManager::update`, which checks `concurrency_stamp`. Put counters and security checks in the same SQL statement as the write (`complete_sign_in`, `record_failed_access`).
 - `lockout_end` belongs to administrators, `auto_lockout_end` to failed sign-ins. Failure handling must never write `lockout_end`, and neither it nor a hash upgrade may renew `concurrency_stamp`: that would let anyone make other changes fail. An administrator's lockout renews both stamps, so that lifting it revives nothing.
 - Never log, return or serialize `password_hash`, `security_stamp` or a token. `UserAccount` and `UserToken` must not implement `Serialize` or `Deserialize`, and redact secrets in `Debug`; return `UserProfile`. A new secret type does the same.
+- A refused sign-in must not show why: unknown user, wrong password and lockout give the same `SignInResult` after one hash and the same statements. The reason goes in `SignInAttempt::failure`. `NotAllowed` confirms a password, so it needs `complete_sign_in` too.
+- Hash only through `HashingPool` (the `_async` methods), never on an async thread or while holding a connection.
 - Tokens are issued with `issue_token` and a `TokenPurpose`, and only their hash is stored. A credential is checked and used up in one statement. Whatever should end sessions and pending resets rotates `security_stamp`.
 - `tests/sqlite/example.rs` runs `examples/axum_auth.rs`, and README Rust blocks are doctests: keep both on real APIs.
 - New security behaviour needs a negative test (wrong, expired, reused, locked).
 
 ## Known critical defects
 
-None open. The high one is SEC-3; see the documents below.
+None open, and no high ones. See the documents below.
 
 ## Documentation
 

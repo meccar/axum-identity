@@ -3,6 +3,7 @@
 
 mod accounts;
 mod bulk;
+mod hardening;
 #[cfg(feature = "web")]
 mod http;
 mod integrity;

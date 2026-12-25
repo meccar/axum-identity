@@ -123,7 +123,11 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 	for _ in 0..5 {
 		assert_eq!(login(&app, "wrong").await.0, 401);
 	}
-	assert_eq!(login(&app, first).await.0, 401);
+	// A locked account, a wrong password and an unknown user all get the same answer.
+	let refused = (401, "sign-in failed".into());
+	assert_eq!(login(&app, first).await, refused);
+	let unknown = json!({"user_name": "nobody", "password": first});
+	assert_eq!(call(&app, "POST", "/login", None, unknown).await, refused);
 	let change = json!({"current": first, "new": second});
 	let (status, session) = call(&app, "POST", "/password/change", Some(token), change).await;
 	assert_eq!(status, 200);

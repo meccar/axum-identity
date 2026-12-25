@@ -1,3 +1,4 @@
+mod hashing;
 mod identity_manager;
 mod role_manager;
 mod sign_in_manager;
@@ -12,7 +13,7 @@ mod tests;
 
 pub use identity_manager::IdentityManager;
 pub use role_manager::RoleManager;
-pub use sign_in_manager::{SignInAttempt, SignInManager};
+pub use sign_in_manager::{SignInAttempt, SignInFailure, SignInManager};
 pub use user_account_manager::UserAccountManager;
 pub use user_claim_manager::UserClaimManager;
 pub use user_login_manager::UserLoginManager;

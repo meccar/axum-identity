@@ -19,8 +19,8 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Email validation | ⚠️ | Yes | Checks length, a single inner `@`, and no spaces or control characters |
 | Unique email | ⚠️ | Default setting | `require_unique_email = false` only skips the first check: the unique index still applies |
 | Password policy | ⚠️ | Yes | `required_unique_chars` ignored (SEC-8) |
-| Argon2id hashing | ✅ | Yes | 19 MiB, 2 iterations, parallelism 1 |
-| bcrypt verify and upgrade | ⚠️ | Yes | Never upgraded if the password fails the current policy (SEC-18) |
+| Argon2id hashing | ✅ | Yes | 19 MiB, 2 iterations, parallelism 1. On blocking threads, with a limit |
+| bcrypt verify and upgrade | ✅ | Yes | Upgraded at the next successful sign-in |
 | Add, change, remove password | ✅ | Yes, also in parallel | `add_password` returns `ConcurrencyFailure` if one exists |
 | Reset password | ✅ | Yes, also in parallel | Hashed, single-use, expiring token |
 | Optimistic concurrency | ⚠️ | Yes | Users through `IdentityManager` only; not roles, and not `UserAccountManager` or a store |
@@ -41,7 +41,7 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Password sign-in | ⚠️ | Yes, also in parallel, except timing | Reveals whether a user exists by timing (SEC-3) |
+| Password sign-in | ✅ | Yes, also in parallel | Unknown users, wrong passwords and locked accounts look alike |
 | Lockout after failures | ✅ | Yes, also in parallel | On for new users. [Existing users](upgrading.md#steps) need one statement |
 | Lockout by an administrator | ✅ | Yes | `set_lockout_end`; independent of the failure count |
 | Require confirmed email or phone | ⚠️ | Yes | A user with no email can be confirmed (IMP-4) |
