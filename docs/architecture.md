@@ -34,7 +34,7 @@ flowchart TD
 `core` does not depend on Axum, which meets the README goal. It is not independent of persistence:
 
 - Entities derive `sqlx::FromRow`.
-- `core/abstractions/sql_entity.rs` imports `infra::helpers::sql_entity::ColumnBinder`, so `core` and `infra` depend on each other.
+- `core/abstractions/sql_entity.rs` imports `ColumnBinder`, `KeyBinder` and `DbId` from `infra::helpers`, so `core` and `infra` depend on each other.
 
 ## Main types
 
@@ -44,14 +44,16 @@ flowchart TD
 | --- | --- |
 | `IdentityManager<TId, TStore, H>` | Users: creation, passwords, email, phone, lockout, stamps |
 | `SignInManager<TId, TStore, H>` | Wraps `IdentityManager`; evaluates a sign-in, and issues, checks and revokes sessions |
+| `TwoFactorManager<TId, TStore, P, H>` (feature `mfa`) | Wraps `SignInManager`; challenges, authenticators and recovery codes. `P` encrypts the secrets |
 | `UserAccountManager` | Thin pass-through to the user store. No validation or normalization |
-| `RoleManager`, `UserRoleManager`, `UserClaimManager`, `UserLoginManager`, `UserTokenManager` | Thin pass-throughs to their stores |
+| `RoleManager` | Normalizes role names. No other rules |
+| `UserRoleManager`, `UserClaimManager`, `UserLoginManager`, `UserTokenManager` | Thin pass-throughs to their stores |
 
 `UserAccountManager` and `IdentityManager` both have `create` and `update`. Only the `IdentityManager` versions validate, normalize, hash, set stamps and refuse stale copies.
 
 **Stores.** `BaseStore<DB, E>` implements `Repository<E>` for any `E: SqlEntity<DB>`: CRUD, bulk operations and paging. Each entity file supplies `SqlEntity` (table, columns, binding) and a specialized trait such as `UserAccountStore`. The `Sql*Store` names are type aliases of `BaseStore`.
 
-**IDs.** `IdentityId` is implemented for `String` (ULID) and `Uuid` (v4). `DbId<DB>` adds the SQLx bounds. Only `String` works on every backend.
+**IDs.** `IdentityId` is implemented for `String` (ULID). A type of the host works if it is stored as text of at most 36 characters. `DbId<DB>` adds the SQLx bounds.
 
 **Dialects.** `Dialect` supplies identifier quoting. Its `placeholder` and `SUPPORTS_RETURNING` members are never used. Upsert syntax and bind limits are chosen by matching on `DB::NAME`.
 
@@ -102,24 +104,30 @@ sequenceDiagram
 1. `create_session_with(&user, start)` checks the user again and stores the hash of a new random token, when and how the user signed in, and an idle limit if there is one. `create_session` leaves the time and methods unknown.
 2. `find_session_user` accepts a token only if it has passed neither of its limits, was issued under the user's current security stamp, and no administrator has locked the user.
 3. `authenticate` looks up the user on every request that carries a token: three queries. With an idle limit, a write is added at most once per tenth of it. This is the price of revocations and role changes that apply at once; nothing is cached.
-4. It never refuses a request for a bad token. `AuthenticatedUser` and `authorize` do. A database error is a 500, and the route does not run.
+4. `authenticate_with` also takes the token from a cookie. Before it asks the database, it refuses unsafe requests from other origins with 403, signed in or not. If the host wants a CSRF token too, it is checked once the session is known to be valid.
+5. Neither refuses a request for a bad token. `AuthenticatedUser` and `authorize` do. A database error is a 500, and the route does not run.
 
 | Decision | Reason |
 | --- | --- |
 | Opaque tokens in a table, not JWT | They can be revoked, and need no signing key or new dependency |
 | `Principal` and `Policy` in `core` | Any framework can use them. `web` only connects them to Axum through the trait `SessionAuthenticator` |
 | The middleware's request extension has a private type | No other code can mark a request as signed in, and a missing layer means 401 |
-| Bearer header, no cookie | A browser never sends it by itself, so CSRF does not arise. Cookies are R-24 |
+| Cookies and the CSRF check are one layer | A cookie without the check is unsafe, and a layer of its own can be forgotten or put in the wrong place |
+| Only the scheme `Bearer` is exempt from the check | A browser never sends it by itself, but it does add `Basic` |
 | Policies see only the user | Rules about a record need the record, so they belong in the handler |
 
 ### Proving one's identity again
 
-`confirm_password` and `change_password` of `SignInManager` work inside a session:
+`confirm_password` and `change_password` of `SignInManager` work inside a session. So do `change_email`, which needs a fresh proof, and `confirm_identity` of `TwoFactorManager`, which takes a code as well.
 
 1. Read the live session and its user, and take a place in the hashing queue. A full queue ends it here, uncounted.
 2. Count the attempt in the session, in one statement that refuses the sixth. Only then check the password.
 3. Wrong: the fifth deletes the session. A hasher that fails gives back this one attempt.
 4. One transaction locks or changes the user first and then gives the session a new token and a count of zero, on the condition that both are as they were. The new security stamp ends all other sessions.
+
+### Rate limits
+
+`core::rate_limit` holds the trait `RateLimiter`, the keys (hashes of an action with an address, a name or both), and `InMemoryRateLimiter`. `web::limit` finds the client's address and answers 429. The managers apply no limit by themselves: they do not know the address. The handler asks before it calls `authenticate`, so a refused attempt costs neither a hash nor a query. See [the design](rate-limiting-design.md).
 
 ### Password reset
 
@@ -129,7 +137,7 @@ sequenceDiagram
 
 `update` and every method that uses it write all columns except `access_failed_count`, `auto_lockout_end` and `lockout_end`, on the condition that `concurrency_stamp` is still the one that was loaded. Each save renews the stamp, and so does an administrator's lockout. Failed sign-ins, automatic lockouts and hash upgrades do not, so strangers cannot make other changes fail.
 
-`update` also compares the user with the stored row: a new email address or two-factor setting renews the security stamp, which ends sessions and pending resets. A different password hash without a new stamp is refused, because it usually means that a sign-in upgraded the hash in the meantime.
+`update` also compares the user with the stored row: a new user name, email address or phone number renews the security stamp, which ends sessions and pending resets. A changed two-factor setting is refused. A different password hash without a new stamp is refused, because it usually means that a sign-in upgraded the hash in the meantime.
 
 ### Migrations
 
@@ -142,11 +150,12 @@ Instances may call it at the same time. SQLite takes the write lock when a migra
 | To customize | Implement | Limits |
 | --- | --- | --- |
 | Password hashing | `PasswordHasher` | Synchronous. The managers call it on blocking threads, so it may take its time, and must not need the async runtime |
-| Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset), `SessionStore` (sessions) and `AuthorizationStore` (roles in the principal) | All nine `Repository` methods are required |
+| Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset), `SessionStore` (sessions), `AuthorizationStore` (roles in the principal) and `TwoFactorStore` | All nine `Repository` methods are required |
 | Authorization rule | `Policy::new` | Synchronous; sees only the principal |
 | Session check for Axum | `SessionAuthenticator` | One per application |
-| ID type | `IdentityId` (and `DbId<DB>` for the SQL stores) | The column types suit text IDs |
-| Password validation, normalization | None yet | `PasswordValidator` and `LookupNormalizer` exist but no manager uses them |
+| ID type | `IdentityId` (and `DbId<DB>` for the SQL stores) | Text of at most 36 characters |
+| Password validation | `PasswordValidator` | In addition to the options. Must not wait for anything |
+| Normalization | None yet | `LookupNormalizer` exists, but no manager takes one |
 
 ## API findings
 
@@ -154,13 +163,13 @@ From building a small register and login app against the crate. It type-checks, 
 
 | ID | Impact | Finding |
 | --- | --- | --- |
-| API-1 | High | Generic code cannot tell a duplicate from an outage: both are `Store`. The error chain is lost because `Store` has no source |
+| API-1 | High | Generic code cannot tell a duplicate from an outage for roles, claims and logins: both are store errors. Fixed for users. The error chain is lost because `Store` has no source |
 | API-2 | High | `UserAccountManager` looks like the main entry point but skips every rule. |
 | API-3 | High | Each `T*` manager trait has one implementation, must be imported to call anything, cannot be used as `dyn`, and makes each new method a breaking change |
 | API-4 | High | `IdentityBuilder` does not build managers and drops the options given to it. `with_key::<i64>()` compiles but can never work |
-| API-5 | High | Error enums are exhaustive, policy failures are English strings that the HTTP layer discards, and two types are named `IdentityError` |
+| API-5 | High | Policy failures are English strings that the HTTP layer discards, and two types are named `IdentityError` |
 | API-6 | High | Internal modules are public, while `SqlUserAccountStore`, `PasswordHasher`, `IdentityId` and `UserAccountStore` are missing from the root. `use axum_identity::*` shadows the standard `core` |
-| API-7 | Medium | A custom user store needs 17 methods, 5 of which no manager calls. `FailedAccess` and `SignInCompletion` have no constructor, so it cannot be tested alone |
+| API-7 | Medium | A custom user store needs 17 methods, 4 of which (`bulk_*`) no manager calls. `FailedAccess` and `SignInCompletion` have no constructor, so it cannot be tested alone |
 | API-8 | High | Entities can be built as literals, so adding a field breaks callers |
 | API-9 | Medium | `IdentityManager::new` needs type annotations for the hasher, and `UserAccount::create` for the ID |
 | API-10 | Medium | Unused public items (next section) |
@@ -176,9 +185,10 @@ Worth keeping: static `impl Future + Send` traits, managers that are cheap to cl
 | `IdentityOptions::auto_migrate` | Never read; `IdentityBuilder` does not migrate by itself |
 | `IdentityBuilder::options`, `with_key` | Stored only. The builder does not construct managers |
 | `IdentityConfig`, `DatabaseProvider`, `IdentityIdType` | Not used by any behaviour. `IdentityIdType::Int64` has no `IdentityId` implementation |
-| `PasswordValidator`, `LookupNormalizer` and their defaults | Duplicated inline in `IdentityManager` |
-| `PasswordOptions::required_unique_chars` | Enforced only by the unconnected `DefaultPasswordValidator` |
-| `Argon2Options::salt_len` | Ignored; the salt is always 16 bytes |
+| `LookupNormalizer` and its default | No manager takes one |
+| `is_persistent` of `TSignInManager::sign_in` | Ignored |
+| `Dialect::placeholder`, `Dialect::SUPPORTS_RETURNING` | Not used |
+| `Role::concurrency_stamp` | Stored, never compared |
 | `IdentityResult`, `IdentityErrorDescription` | Never produced |
 | `generate_random_bytes` | Not used |
 | `infra/helpers/table_entity.rs` | Not declared as a module, so not compiled |

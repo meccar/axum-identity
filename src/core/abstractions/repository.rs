@@ -45,11 +45,14 @@ pub trait Repository<E: Entity>: Send + Sync {
 	/// Inserts each entity, or overwrites the row that has the same values in `conflict_columns`.
 	/// Returns how many entities were given, whether new, changed or unchanged.
 	///
-	/// `conflict_columns` must be the primary key or another unique key of the entity. The key of an existing row
-	/// is kept. Fails, and changes nothing, if an entity collides with a row through any *other*
-	/// unique key. One
-	/// case differs: if the new row carries the primary key of a third row, `MySQL` fails, and the
-	/// others ignore that key, because the row found keeps its own. A batch must not contain the same `conflict_columns` twice.
+	/// `conflict_columns` must be the primary key or another unique key of the entity. The key of an
+	/// existing row is kept. Fails, and changes nothing, if an entity collides with a row through any
+	/// *other* unique key, or if two entities have the same values in `conflict_columns`. One case
+	/// differs: if the new row carries the primary key of a third row, `MySQL` fails, and the others
+	/// ignore that key, because the row found keeps its own.
+	///
+	/// Simultaneous batches that change the same rows in another order can deadlock. The database
+	/// then ends one of them with an error, and it changed nothing: sort the batch, or try again.
 	///
 	/// This replaces whole rows on purpose. Never register users with it.
 	fn bulk_upsert(
@@ -57,6 +60,7 @@ pub trait Repository<E: Entity>: Send + Sync {
 		entities: &[E],
 		conflict_columns: &[&str],
 	) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+	/// Like [`Self::update`] for many: every column, without the checks of a manager.
 	fn bulk_update(&self, entities: &[E]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 	fn bulk_delete(&self, ids: &[E::Id]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 

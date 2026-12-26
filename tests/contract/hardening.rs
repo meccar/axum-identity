@@ -422,32 +422,6 @@ async fn async_checks_apply_the_policy_and_the_lockout() {
 	assert!(!users.check_password_async(&alice, PASSWORD).await.unwrap());
 }
 
-/// They stay for callers without an async runtime, and have to agree with the others.
-#[allow(deprecated)]
-#[tokio::test]
-async fn the_blocking_methods_give_the_same_answers() {
-	let db = db!(migrated());
-	let sign_in = sign_in(&db.pool);
-	let users = sign_in.identity_manager();
-	let mut alice = register(&db, "alice").await;
-	let error = users.hash_password("weak").unwrap_err();
-	assert!(matches!(error, IdentityError::PasswordValidation(_)));
-	let hash = users.hash_password(PASSWORD).unwrap();
-	for (password, expected) in [
-		(PASSWORD, PasswordVerificationResult::Success),
-		("wrong", PasswordVerificationResult::Failed),
-	] {
-		assert_eq!(users.verify_password(password, &hash).unwrap(), expected);
-		let right = expected == PasswordVerificationResult::Success;
-		assert_eq!(users.check_password(&alice, password).unwrap(), right);
-	}
-	alice.lockout_end = Some(i64::MAX);
-	let error = users.check_password(&alice, PASSWORD);
-	assert!(matches!(error, Err(IdentityError::LockedOut)), "{error:?}");
-	(alice.lockout_end, alice.password_hash) = (None, None);
-	assert!(!users.check_password(&alice, PASSWORD).unwrap());
-}
-
 /// Clones share one limit, and it also counts requests that were given up while hashing.
 #[tokio::test]
 async fn only_so_many_passwords_are_hashed_at_once() {

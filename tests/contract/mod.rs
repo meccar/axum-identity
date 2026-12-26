@@ -11,6 +11,7 @@ mod hardening;
 mod http;
 mod integrity;
 mod issued_sessions;
+mod limits;
 mod lockout;
 mod memberships;
 mod migrations;
@@ -23,4 +24,6 @@ mod secrets;
 mod session_details;
 mod session_list;
 mod sessions;
+#[cfg(feature = "mfa")]
+mod two_factor;
 mod users;

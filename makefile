@@ -45,7 +45,7 @@ config-env:
 # ==========================================
 
 # Each backend alone, and SQLite with one optional feature at a time
-FEATURE_SETS = sqlite postgres mysql sqlite,web sqlite,bcrypt
+FEATURE_SETS = sqlite postgres mysql sqlite,web sqlite,bcrypt sqlite,mfa
 
 # Automatically format the entire workspace
 format:
@@ -73,12 +73,14 @@ check:
 test:
 	cargo test --workspace --all-features
 	cargo test --workspace --no-default-features
+	DATABASE_URL=sqlite::memory: cargo run --quiet --example basic
 
 # Run tests on every backend; fails if a database URL is missing. Each test creates and drops
 # its own database, so the URLs need an account that may do that.
 test-databases:
 	REQUIRE_DB_TESTS=1 cargo test --workspace --all-features
 	cargo test --workspace --no-default-features
+	DATABASE_URL=sqlite::memory: cargo run --quiet --example basic
 	for features in $(FEATURE_SETS); do \
 		REQUIRE_DB_TESTS=1 cargo test --no-default-features --features $$features || exit 1; \
 	done

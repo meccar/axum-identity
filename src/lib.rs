@@ -6,6 +6,7 @@ pub mod web;
 
 pub use crate::core::abstractions::identity_manager::TIdentityManager;
 pub use crate::core::abstractions::role_manager::TRoleManager;
+pub use crate::core::abstractions::secret_protector::SecretProtector;
 pub use crate::core::abstractions::session_authenticator::SessionAuthenticator;
 pub use crate::core::abstractions::sign_in_manager::{SignInResult, TSignInManager};
 pub use crate::core::abstractions::user_account_manager::TUserAccountManager;
@@ -34,12 +35,19 @@ pub use crate::infra::migrations::{MigrationError, export_migrations, migrate};
 #[cfg(feature = "bcrypt")]
 pub use crate::infra::security::BcryptPasswordHasher;
 pub use crate::infra::security::{Argon2Options, Argon2PasswordHasher};
+#[cfg(feature = "mfa")]
+pub use crate::infra::security::{SecretKeyError, SecretKeys};
+#[cfg(feature = "mfa")]
+pub use crate::services::identity::{
+	Enrollment, SecondFactor, TwoFactorAttempt, TwoFactorEnabled, TwoFactorFailure,
+	TwoFactorManager, TwoFactorStatus,
+};
 pub use crate::services::identity::{
 	IdentityManager, RenormalizedUsers, RoleManager, SignInAttempt, SignInFailure, SignInManager,
 	UserAccountManager, UserClaimManager, UserLoginManager, UserRoleManager, UserTokenManager,
 };
 
 /// Compiles the Rust code in the README.
-#[cfg(all(doctest, feature = "sqlite", feature = "web"))]
+#[cfg(all(doctest, feature = "sqlite", feature = "web", feature = "mfa"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeExamples;

@@ -1,5 +1,6 @@
 use sqlx::error::{DatabaseError, ErrorKind};
 use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, QueryBuilder, Type};
+use std::collections::HashSet;
 use std::marker::PhantomData;
 
 use crate::core::abstractions::internal::{Page, PageRequest};
@@ -16,6 +17,10 @@ fn max_bind_params<DB: Database>() -> usize {
 		_ => 65_535,        // PostgreSQL and MySQL
 	}
 }
+
+/// Rows written by one statement. With the longest text allowed, about 65 KB a row, this stays under
+/// 16 MB. `MySQL` accepts 64 MB by default and `MariaDB` 16 MB, and both close the connection on more.
+const MAX_ROWS_PER_STATEMENT: usize = 200;
 
 /// Rows named by key in one statement. `SQLite` allows an expression to be 1000 levels deep, and
 /// each `OR` adds one.
@@ -168,6 +173,53 @@ fn checked_column<DB: Dialect, E: SqlEntity<DB>>(column: &str) -> Result<&str, s
 	}
 }
 
+/// Refuses text that not every database would store as it is. The error names the column only,
+/// because the text can be secret.
+pub(crate) fn check_texts<DB: Dialect, E: SqlEntity<DB>>(
+	entities: &[E],
+) -> Result<(), sqlx::Error> {
+	for (column, text, limit) in entities.iter().flat_map(E::texts) {
+		let Some(text) = text else { continue };
+		let problem = if !limit.allows(&text) {
+			"is too long"
+		} else if text.contains('\0') {
+			"contains a null character"
+		} else {
+			continue;
+		};
+		return Err(sqlx::Error::InvalidArgument(format!(
+			"{column} of {} {problem}",
+			E::TABLE
+		)));
+	}
+	Ok(())
+}
+
+/// Refuses a batch in which two entities have the same `key`. The databases would disagree: some
+/// keep the last one, some fail, and only if both are in the same statement.
+fn check_distinct<DB: Dialect, E: SqlEntity<DB>>(
+	entities: &[E],
+	key: &[&str],
+) -> Result<(), sqlx::Error> {
+	let mut seen = HashSet::new();
+	for entity in entities {
+		let mut texts = entity.texts();
+		texts.retain(|(column, ..)| key.contains(column));
+		// `NULL` equals nothing.
+		let values: Option<Vec<_>> = texts.into_iter().map(|(_, text, _)| text).collect();
+		let Some(values) = values.filter(|values| values.len() == key.len()) else {
+			continue;
+		};
+		if !seen.insert(values) {
+			return Err(sqlx::Error::InvalidArgument(format!(
+				"two rows for {} have the same {key:?}",
+				E::TABLE
+			)));
+		}
+	}
+	Ok(())
+}
+
 #[derive(Debug)]
 pub struct BaseStore<DB: Dialect, E> {
 	pool: Pool<DB>,
@@ -225,6 +277,22 @@ where
 			.fetch_optional(&self.pool)
 			.await
 	}
+
+	/// Finds nothing for text with a null character. `PostgreSQL` would fail, and a name that someone
+	/// typed in must not look like a fault of the database.
+	pub(crate) async fn find_one_by_text<'a>(
+		&self,
+		column: &str,
+		text: &'a str,
+	) -> Result<Option<E>, sqlx::Error>
+	where
+		&'a str: Encode<'a, DB> + Type<DB>,
+	{
+		if text.contains('\0') {
+			return Ok(None);
+		}
+		self.find_one_by(column, text).await
+	}
 }
 
 impl<DB, E> BaseStore<DB, E>
@@ -242,8 +310,10 @@ where
 		if entities.is_empty() {
 			return Ok(0); // INSERT with no VALUES rows is invalid SQL
 		}
+		check_texts::<DB, E>(entities)?;
 		// Every row binds one parameter per column.
-		let rows_per_chunk = (max_bind_params::<DB>() / E::COLUMNS.len().max(1)).max(1);
+		let rows_per_chunk =
+			(max_bind_params::<DB>() / E::COLUMNS.len().max(1)).clamp(1, MAX_ROWS_PER_STATEMENT);
 
 		if entities.len() <= rows_per_chunk {
 			// A single statement is atomic by itself.
@@ -295,6 +365,7 @@ where
 	}
 
 	async fn create(&self, entity: &E) -> Result<(), Self::Error> {
+		check_texts::<DB, E>(std::slice::from_ref(entity))?;
 		let mut q = QueryBuilder::<DB>::new(format!(
 			"INSERT INTO {} ({}) VALUES (",
 			DB::quote(E::TABLE),
@@ -306,6 +377,7 @@ where
 	}
 
 	async fn update(&self, entity: &E) -> Result<(), Self::Error> {
+		check_texts::<DB, E>(std::slice::from_ref(entity))?;
 		update_statement::<DB, E>(entity)?
 			.build()
 			.execute(&self.pool)
@@ -341,6 +413,7 @@ where
 				E::TABLE
 			)));
 		}
+		check_distinct::<DB, E>(entities, conflict_columns)?;
 		// Overwrite everything except the primary key and the conflict columns.
 		let update_columns: Vec<&str> = E::COLUMNS
 			.iter()
@@ -359,6 +432,7 @@ where
 		if entities.is_empty() {
 			return Ok(0);
 		}
+		check_texts::<DB, E>(entities)?;
 		let mut tx = self.pool.begin().await?;
 		let mut affected = 0;
 		for entity in entities {

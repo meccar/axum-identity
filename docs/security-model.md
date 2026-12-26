@@ -2,7 +2,7 @@
 
 Audited at commit `6e110b8` and updated with each fix since. "Tested" findings were reproduced by running the crate; "by reading" ones were not.
 
-**The crate is not ready for production.** No finding in the table below is open, but some have remainders, medium findings about [storage](database-design.md) are open, and features a real application needs are missing. Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
+**The crate is not ready for production.** No finding in the table below is open, but some have remainders, and the release gates in the [release readiness audit](release-readiness-audit.md) are incomplete. Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
 
 ## Scope
 
@@ -11,19 +11,19 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Topic | The crate does by itself | The host has to |
 | --- | --- | --- |
 | Passwords | Hashes them and applies the policy. Does not know which ones are common | Use TLS, limit the request size, keep passwords out of logs |
-| Guessing | Locks a new user after 5 failures, if you pass `lockout_on_failure: true` | Limit requests by IP address and overall: sign-in, registration, reset |
+| Guessing | Locks a new user after 5 failures, if you pass `lockout_on_failure: true` | Limit requests by IP address and account: sign-in, registration, reset. `web::limit` and `ActionLimits` do it once you put them there |
 | Sessions | Random tokens, stored as hashes. Ends them on expiry, sign-out, a password, user name, email, phone or two-factor change, an administrator's lockout, or deletion | Call `create_session` only after a verified sign-in, and call `revoke_session` at sign-out |
 | Password reset | Tokens that work once, for one user, for 1 hour | Send them only to the stored address, and answer alike for unknown users |
 | Email and phone confirmation | Tokens that work once, for one user and address, for 24 hours or 15 minutes | Send them only to the stored address, limit how often, and decide what an unconfirmed user may do |
 | Finding out who has an account | Answers alike for unknown users, wrong passwords and locked accounts | Never show or act visibly on `SignInAttempt::failure`. Registration still reveals taken names |
 | Load | Limits how many passwords are hashed at once | Create one manager and clone it. Set request timeouts |
-| Two-factor | Refuses `create_session` while it is on | Verify the second factor, then call `create_session_after_two_factor` |
+| Two-factor | Refuses every session until a code from the authenticator or a recovery code is accepted. Limits guesses, accepts each code once, encrypts the secrets | Keep the key apart from the database, and back it up. Show secrets and recovery codes once, tell the user about a pause, and check who is asking before a reset |
 | Routes | Answers 401 or 403 where you put `AuthenticatedUser` or `authorize` | Put them there. **A route without either is public** |
 | Records | Nothing | Check that a record belongs to the user |
 | Manager methods | No authorization at all: whoever can call `set_password` can change a password | Guard every call |
-| Email and phone | Stores the confirmed flags | Prove ownership before calling `confirm_*` |
+| Imported or trusted addresses | `confirm_*_without_proof` sets the flag on your word | Call them only for administrators and imports |
 | Secrets in output | `UserAccount` and `UserToken` cannot be serialized, and `Debug` hides their secrets | Return `UserProfile`, and do not log request bodies |
-| Browsers | Nothing: tokens go in the `Authorization` header | Store the token safely. If you put it in a cookie, add CSRF protection |
+| Browsers | With `SessionTransport::Cookie`: a cookie that scripts cannot read, and 403 for requests from other sites | Put every route that uses the session **and the sign-in** inside `authenticate_with`. State the right origin. Change nothing in a `GET`. Prevent script injection |
 | Old rows | Refuses expired tokens | Call `delete_expired_tokens` now and then |
 
 ## Assets
@@ -35,6 +35,9 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | `security_stamp` | Plain text | The same. It no longer grants anything by itself, but hosts with sessions of their own compare it |
 | Reset and confirmation tokens | SHA-256 hash | The mail that carries it, and logs of the URL it is in |
 | Session token | SHA-256 hash | Request logs and browser storage |
+| Two-factor challenge | SHA-256 hash | The same. It is no session: it needs a code, and lasts 5 minutes |
+| Authenticator secret | XChaCha20-Poly1305 with `SecretKeys`, tied to its user | The key, if it is kept next to the database or its backup |
+| Recovery codes | SHA-256 hash of 128 random bits | The page that shows them, once |
 | `user_tokens.value` | Plain text, as given | Database readers. Encrypt it, or hash it if it is only compared |
 
 ## Protections in place
@@ -52,7 +55,48 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 - An unknown user, a wrong password and a locked account get the same answer after one hash and the same statements.
 - Passwords are hashed away from the async threads, a limited number at a time.
 - An administrator's lockout is stored apart from automatic ones and always applies.
+- A browser gets the session in a `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite`. Unsafe requests, also to sign in, have to come from the application's own origin or a listed one. See [Browser sessions](#browser-sessions).
+- Changing the email address inside a session needs a proof of identity that is at most 5 minutes old, and with two-factor on a second factor.
+- Every refusal by a rate limit is made before looking for the user, so it tells nothing about who exists.
 - `unsafe` code is forbidden. CI runs `cargo audit`.
+
+## Two-factor sign-in
+
+| Attack | What stops it |
+| --- | --- |
+| Going around the second step | Nothing else issues a session while the flag is on. A host cannot claim a second factor, and `create` and `update` cannot change the flag |
+| Guessing a code | Five for each challenge. Five wrong ones in a row start a pause of 15 minutes, and 100, in a row or in 30 days, disable the authenticator. Counted before the check, so parallel guesses all count, wherever a code is accepted. With these limits, someone who knows the password has a chance of about 0.2% in a year ([calculation](mfa-design.md#why-lockout-is-not-enough)) |
+| Using a code again | The step it belongs to is stored in the statement that accepts it. Older ones are refused |
+| A stolen session turns two-factor off or changes the device | A proof with password (and code, if two-factor is on) at most 5 minutes old, **and** a code in the call. None of these calls renews the proof, so codes alone never keep a session fresh |
+| Reading the database | Secrets are encrypted, codes and challenges hashed. A value copied to another user does not decrypt |
+
+**Not covered.** A page that imitates yours and passes password and code on at once: only passkeys prevent that. Someone who knows the password can disable the authenticator by guessing; the owner then needs a recovery code. Whoever has the database **and** the key can compute codes.
+
+## Browser sessions
+
+| Attack | What stops it |
+| --- | --- |
+| A foreign or sibling site sends a request with the user's cookie | `Sec-Fetch-Site`, or `Origin` for older browsers. Without either: 403. `SameSite` is a second layer, which does not cover siblings |
+| It signs the user in to the attacker's account | The same check, because it covers requests without a session too |
+| A cookie is planted before the sign-in | The sign-in always makes a new token. The `__Host-` prefix keeps siblings from setting one, and two cookies of that name count as none |
+| A script reads the cookie | `HttpOnly`. The script can still act as the user while the page is open |
+| A stolen session changes the address, to reset the password later | `change_email` needs a fresh proof |
+
+**Not covered.** A `GET` that changes something. A trusted origin that is itself taken over. `allow_clients_without_origin` lets requests without a session through if they do not say where they come from; they get no session cookie.
+
+`insecure_for_local_development` drops `Secure` and the prefix. `CookieSessions::with_cookie` refuses it unless the origin is on this computer.
+
+Answers to a user whom a cookie has signed in get `Cache-Control: no-store`, unless the route sets something else.
+
+## Rate limits
+
+They reduce load and guessing across many accounts. **No credential relies on them**: they are lost at a restart, and each instance counts for itself. The lockout, which is in the database, protects one account.
+
+- `X-Forwarded-For` counts only from listed proxies, read from the right. List a network only if nobody else can connect from it. **Each listed proxy has to add the address it was called from, or replace the header.** One that passes it on unchanged lets every client choose its address. If you forget to list your proxy, all users share its limit.
+- Whoever knows a name can use up the limit of that account from several addresses, 50 attempts an hour by default. That keeps its owner from signing in, as the lockout does.
+- Whoever is signed in can learn with `change_email` whether an address is registered, as anyone can by registering. Limit it by user ID with `LimitedAction::EmailChange`.
+- A flood of keys with the same quota can make the in-memory limiter forget keys that were used only a little.
+- The address limit counts an IPv6 customer by the /64 network. Someone with a larger one has as many allowances as it has /64 networks.
 
 ## Findings
 
@@ -79,7 +123,23 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 
 External logins match exactly on every database, and an identity that is linked cannot be linked again. `Repository::update` and `bulk_upsert` on `UserLogin` can still move it to another user, so use `add_login`.
 
-On MySQL, IDs ignore case and accents. Compare the ID of the row you loaded, not the one a request sent: see [DB-17](database-design.md#db-17-mysql-ignores-case-and-accents-in-ids-low-live).
+IDs match exactly on every database too ([DB-17](database-design.md#db-17-mysql-ignored-case-and-accents-in-ids-fixed-was-low)).
+
+### Ways to start a session
+
+`SignInManager::authenticate` with `create_session`, and `TwoFactorManager::complete_sign_in`, are the only two that should be used. Everything else that is public and could end in a session trusts its caller:
+
+| Item | What it does not check |
+| --- | --- |
+| `create_session`, `create_session_with` | That the user has just proved who they are. They do check two-factor, confirmation and lockout |
+| `start_challenge` | The same. After it, a code alone is enough |
+| `SessionStore::issue_session` and the other store methods | Password, second factor, confirmation and lockout. They check only that the user exists and has the given stamp |
+| `UserAccountManager::update`, the writes of `Repository` | Anything. They can turn two-factor off or replace a password hash |
+| `disable_two_factor_without_proof`, `set_password`, `add_password` | Who is asking |
+
+### Rows that wait for cleanup
+
+Expired rows in `security_tokens` stay until `delete_expired_tokens`, and nothing limits how many one user has. Each needs a sign-in, or a request for a reset or confirmation, so limit those.
 
 ### SEC-1: Lockout was off for new users (fixed)
 
@@ -195,7 +255,7 @@ Median times of 100 attempts each, with the default Argon2 settings, a release b
 - **Hashes with other settings take a different time**, because checking uses the settings in the hash. In one measurement on a busy machine an unknown user took 50 ms, a bcrypt hash of cost 12 took 649 ms, and Argon2 with 4 MiB and 1 iteration 12 ms. After an import, or a change of settings, one attempt shows that such a user exists. It ends for each user with the next successful sign-in, which upgrades the hash. It does not end for a hash that is stronger than the configured settings: such a hash is kept, because a weaker one would only hide the user better. For accounts that nobody uses, remove the password and let the owner reset it.
 - With `lockout_on_failure: false`, a wrong password takes no statement after the hash, so a right one that is overtaken by a lockout still takes longer.
 - Registration still tells whether a name or address is taken: see [below](#registration). So does anything the host adds, such as a different message or a mail sent before answering.
-- `check_password`, `sign_in`, `create_session` and `change_password` do report a lockout. They are for callers who have already proved who the user is.
+- `check_password_async`, `sign_in`, `create_session` and `change_password` do report a lockout. They are for callers who have already proved who the user is.
 
 #### Registration
 
@@ -230,7 +290,7 @@ User names are public in most applications. If yours must not tell which **email
 
 `UserProfile` is the public form. It holds personal data, so it is for the user themself, not for others.
 
-**Not covered.** The fields are public, so code that prints `user.password_hash` still can. On PostgreSQL, the `Debug` form of an SQLx error can include values of the row; log errors with `Display`.
+**Not covered.** The fields are public, so code that prints `user.password_hash` still can. **Errors of the database can contain values of the row:** on MySQL already the `Display` form (`Duplicate entry '…'`), on PostgreSQL the `Debug` form. Log `code()` and `kind()` of `sqlx::Error::Database` instead of the text.
 
 ### SEC-5: A concurrent sign-in undid a password change (fixed)
 
@@ -256,7 +316,7 @@ User names are public in most applications. If yours must not tell which **email
 
 - The count was kept when a lockout started, so the first wrong guess after it ended locked the user again. It now starts from zero.
 - `set_lockout_end` accepted text that `is_locked_out` could not read. It now takes Unix seconds as `i64`.
-- A correct password cleared the count before two-factor was complete. It no longer does; the host calls `reset_access_failed_count` after the second step.
+- A correct password cleared the count before two-factor was complete. It no longer does; accepting the code does it.
 
 ### SEC-7: Addresses were confirmed without proof (fixed)
 
@@ -317,10 +377,10 @@ With 4 workers on 8 cores, 256 simultaneous sign-ins made a 1 ms timer up to 194
 
 **What is left.**
 
-- `verify_password`, `hash_password` and `check_password` of the trait `TIdentityManager` are synchronous, block the calling thread and do not count towards the limit. They stay, so that code using them keeps compiling, but are deprecated: the compiler warns about each call. Use `verify_password_async`, `hash_password_async` and `check_password_async` of `IdentityManager`.
+- The synchronous `verify_password`, `hash_password` and `check_password` of the trait `TIdentityManager` are gone. The `_async` methods of `IdentityManager` replace them.
 - `PasswordHasher` and `PasswordValidator` are synchronous on purpose. The managers run the hasher on blocking threads. The validator runs where it is called, so it must not wait for anything.
 - The limit belongs to a manager and its clones. A host that builds a manager for each request has no limit.
-- At most `hashing.max_waiting` requests wait, 256 by default. The next gets `IdentityError::Busy` at once: the same for known and unknown users, before the database is asked, and nothing is counted. Sign-in, registration, password change and reset share the queue, so **someone who sends more sign-ins than the machine can hash still keeps others from signing in**, but not from anything else. Limit requests by IP address. A limiter is [planned](rate-limiting-design.md).
+- At most `hashing.max_waiting` requests wait, 256 by default. The next gets `IdentityError::Busy` at once: the same for known and unknown users, before the database is asked, and nothing is counted. Sign-in, registration, password change and reset share the queue, so **someone who sends more sign-ins than the machine can hash still keeps others from signing in**, but not from anything else. Limit requests by IP address, for example with [`limit_address`](rate-limiting-design.md).
 
 ### SEC-10: `BcryptPasswordHasher` always asked for a rehash (fixed)
 
@@ -416,25 +476,32 @@ Stored hashes are checked with the settings they contain, also with weaker ones,
 - [ ] After upgrading, turn lockout on for existing users, and always pass `lockout_on_failure: true`.
 - [ ] Call `create_session` or `create_session_with` only with the user that `authenticate` returned. They do not check a password. Name only methods that the user has just passed.
 - [ ] Put `AuthenticatedUser` or `authorize` on every route that is not public, and test that each answers 401 without a token.
-- [ ] Between the password and the second factor, keep the user ID and security stamp on the server, and load the user with `validate_security_stamp`. If the client sends the ID, a code alone is enough to sign in.
+- [ ] Pass `start_challenge` the user that `authenticate` returned, never one found by a name or ID from the client: a code alone would then be enough to sign in. In browsers, keep the challenge in a cookie of its own.
 - [ ] Never accept `UserRole` or `UserClaim` from a request: they can still be deserialized, and storing one grants a privilege.
-- [ ] With two-factor, call `access_failed` for a wrong code and `reset_access_failed_count` after a right one, and only then `create_session_after_two_factor`.
+- [ ] Log `TwoFactorAttempt::failure`, but answer every refusal alike. Write to the user when it is `Paused` or `AuthenticatorDisabled`, and when a recovery code was used: someone else may know the password.
+- [ ] Call `disable_two_factor_without_proof` only for an administrator who has checked who is asking. Never offer it by mail.
 - [ ] If you keep sessions of your own instead, store the `security_stamp` of the user that `authenticate` returned, and call `validate_security_stamp` on each request.
-- [ ] Rate-limit sign-in and registration by IP address and overall, and set a request timeout: sign-ins wait for a free place to hash.
+- [ ] Rate-limit sign-in and registration by IP address and account, before calling `authenticate`, and set a request timeout: sign-ins wait for a free place to hash. List your proxies in `TrustedProxies`.
+- [ ] For browsers, put all routes with `authenticate_with` in one place, and test that a `POST` with a foreign `Origin` gets 403, also at the sign-in.
+- [ ] At sign-in, revoke the session that the browser brought along. At sign-out, end the session first and then remove the cookie.
+- [ ] Before something sensitive that has no method of its own, use `find_recently_authenticated_user`.
 - [ ] Show one message for every refused sign-in. Log `SignInAttempt::failure`, but never return it.
 - [ ] Create one `SignInManager` when the application starts, and clone it. Each new one has a hashing limit of its own.
-- [ ] Call `check_password_async`, not the deprecated `check_password`, and the same for hashing and verifying.
+- [ ] After restoring a backup, delete all rows of `security_tokens` before the application starts: [why](upgrading.md#restoring-a-backup).
+- [ ] Never call methods of a store or of `UserAccountManager` from a handler: see [Ways to start a session](#ways-to-start-a-session).
 - [ ] Never call `confirm_email_without_proof` or `confirm_phone_number_without_proof` because of a request from the user.
 - [ ] Confirm on a `POST`, not when the link is opened: mail scanners open links. Put the user's ID in the link, not the address.
 - [ ] Block common and leaked passwords with `with_password_validator`.
 - [ ] Answer a reset request alike, and equally fast, for known and unknown addresses, and limit how many mails one address gets.
 - [ ] Put a reset token in the fragment of a link (`#token=…`), or keep the page's URL out of logs and `Referer` headers.
-- [ ] Never print `password_hash`, `security_stamp` or a token, and log database errors with `Display`, not `Debug`.
+- [ ] Never print `password_hash`, `security_stamp` or a token, and log only `code()` and `kind()` of database errors: on MySQL their text contains values of the row.
 - [ ] Treat `RequiresTwoFactor` as not signed in.
 - [ ] Give imported users a security stamp with `update_security_stamp`. Without one they can sign in, but cannot get a session or a reset token.
 - [ ] For a signed-in user, call `SignInManager::change_password`. The method of `IdentityManager` does not count wrong passwords.
-- [ ] Before something sensitive, compare `Principal::session().authenticated_at()` with the current time, and ask with `confirm_password` if it is old or unknown.
+- [ ] When it answers `ProofRequired`, ask with `confirm_password`. `Policy::authenticated_within` does the same for a whole route.
 - [ ] On `ConcurrencyFailure` or a store error, load the user again and repeat the change. Do not save users through `UserAccountManager` or a store: those writes are unconditional.
+- [ ] Put the user's ID in a reset link as well. Looking the user up by address when the link is used takes longer for one that exists.
 - [ ] Send reset and confirmation mail only to the stored address, never the one typed in.
+- [ ] After `change_email`, tell the old address.
 - [ ] When you remove a claim or login, pass the ID of the signed-in user, not one from the request.
-- [ ] Call `delete_expired_tokens` regularly. On MySQL, ending all sessions of a user (`revoke_sessions`) at the moment when one of them is used or signed out can fail with a deadlock error. Nothing is half done: try again.
+- [ ] Call `delete_expired_tokens` regularly. On MySQL, ending all sessions of a user (`revoke_sessions`) at the moment when one of them is used or ended can make either request fail with a deadlock error, `revoke_session_by_id` included. Nothing is half done: try again.

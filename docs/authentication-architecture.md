@@ -1,6 +1,6 @@
 # Authentication architecture
 
-How two-factor (W-12), browser sessions (W-13), rate limiting (W-14) and external sign-in (W-15) fit into the crate. **Everything under "Target" is planned, not implemented.** For the code as it is, see [architecture.md](architecture.md).
+How two-factor (W-12), browser sessions (W-13), rate limiting (W-14) and external sign-in (W-15) fit into the crate. **W-12, W-13 and the in-memory part of W-14 are implemented. The rest under "Target" is planned.** For the code as it is, see [architecture.md](architecture.md).
 
 ## Today
 
@@ -10,10 +10,13 @@ flowchart LR
     S --> I[IdentityManager]
     I --> U[(user_accounts)]
     S --> T[(security_tokens)]
+    H --> M[TwoFactorManager]
+    M --> S
+    M --> F[(user_totp and user_recovery_codes)]
     W[web::auth middleware] --> S
 ```
 
-One password step, then `create_session` stores the hash of a random token. The middleware reads `Authorization: Bearer` and asks `SessionAuthenticator` for a `Principal`.
+After the password, `create_session` stores the hash of a random token. With two-factor on it refuses, and `TwoFactorManager` turns a challenge and a code into the session. The middleware reads `Authorization: Bearer`, or a cookie after checking the origin, and asks `SessionAuthenticator` for a `Principal`.
 
 ## Target
 
@@ -100,7 +103,7 @@ Versions, minimum Rust versions and dependencies were read from crates.io on 25 
 | Feature | Default | Adds | Notes |
 | --- | --- | --- | --- |
 | `web` | Yes, as now | Nothing | Session cookies hold 64 hexadecimal digits, so building and reading them needs no cookie library |
-| `mfa` | No | `totp-rs` 6.0 without default features, `chacha20poly1305` 0.11 | Both work with Rust 1.94, and use the `sha2` 0.11 already here |
+| `mfa` | No | `chacha20poly1305` 0.11, `hmac` 0.13, `sha1` 0.11 | Done. The last two were in `Cargo.lock` already |
 | `redis` | No | `redis` 1.8 with `tokio-comp`, `script`, `connection-manager` | TLS through the host's choice of feature |
 | `oidc` | No | `openidconnect` 4.1 | **Needs a decision**: it pulls in `rsa` 0.9, which has an open advisory. See [PD-1](#decisions-needed) |
 
@@ -128,7 +131,7 @@ No table for rate limits. All changes go into new migration files for each of th
 | New methods on the public `T*` traits | Anyone who implements them | Compiler. Prefer methods on the managers |
 | `confirm_email` and `confirm_phone_number` take a token. The versions without proof have names that say so (done) | Every call | Compiler |
 | Stricter password rules and minimum Argon2 settings | New passwords, and hosts with weak settings | Runtime |
-| `set_two_factor_enabled` is replaced, and `update` refuses a changed flag | Hosts with a second factor of their own. See [PD-3](#decisions-needed) | Compiler, and at run time for `update` |
+| `set_two_factor_enabled` and `create_session_after_two_factor` are removed, and `create` and `update` refuse a changed flag (done) | Hosts with a second factor of their own. See [PD-3](#decisions-needed) | Compiler, and at run time for `create` and `update` |
 | Email normalization | Lookups of addresses with letters such as `ı` | Runtime, and a data step |
 
 Bearer clients and running sessions keep working unchanged.
@@ -151,10 +154,10 @@ These are the maintainer's to make. Each has a recommendation.
 | --- | --- | --- | --- |
 | PD-1 | `openidconnect` needs `rsa` 0.9. RUSTSEC-2023-0071 is fixed only in 0.10, so `make audit` would fail | Look again when W-15 starts. If nothing has changed, accept it with a written exception, limited to checking signatures. [Details](oauth-oidc-design.md#library-choice) | W-15 |
 | PD-2 | Default idle limit | **Done as recommended.** Off for sessions as they are now, 1 hour in the browser example. NIST suggests at most 1 hour idle and 24 hours in total for two-factor sign-in | F-1 |
-| PD-3 | Hosts that already run their own second factor | Keep `create_session_after_two_factor` under a name that says so, and refuse to switch the flag through `update` | W-12 |
-| PD-4 | Are sibling subdomains trusted? | No by default, with a list of trusted origins | W-13 |
+| PD-3 | Hosts that already run their own second factor | **Decided: not supported.** `create_session_after_two_factor` is removed. Only a code that this crate has checked finishes a two-factor sign-in. The recommendation had been to keep the method under another name | W-12 |
+| PD-4 | Are sibling subdomains trusted? | **Done as recommended.** No by default, with a list of trusted origins | W-13 |
 | PD-5 | Clash of W-12 to W-15 with the older roadmap | **Done as recommended:** the new ones start with W | - |
-| PD-6 | Redis unavailable | Fall back to the in-memory limiter, and report it | W-14 |
+| PD-6 | Redis unavailable | Fall back to the in-memory limiter, and report it. The trait `RateLimiter` already asks for that | W-14 |
 
 ## Out of scope
 

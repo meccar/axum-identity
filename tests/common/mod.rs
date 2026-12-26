@@ -1,13 +1,17 @@
 //! Fixtures shared by every backend. Each test binary supplies `crate::backend`.
 
+use axum_identity::core::abstractions::identity_id::IdentityId;
 use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::{
 	Argon2PasswordHasher, IdentityOptions, SignInAttempt, SignInFailure, SignInManager,
 	SignInResult, UserAccount, UserAccountManager,
 };
+use serde::{Deserialize, Serialize};
+use sqlx::encode::IsNull;
+use sqlx::error::BoxDynError;
 use sqlx::pool::PoolOptions;
-use sqlx::{Connection, Database, Pool};
+use sqlx::{Connection, Database, Decode, Encode, Pool, Type};
 
 use crate::backend::Db;
 
@@ -164,6 +168,72 @@ pub(crate) fn full_user(name: &str) -> UserAccount<String> {
 	user.lockout_enabled = true;
 	user.access_failed_count = 3;
 	user
+}
+
+/// Turns two-factor on or off as `TwoFactorManager` does, with new stamps, but without an
+/// authenticator. No public method can.
+pub(crate) async fn set_two_factor(pool: &Pool<Db>, user: &mut UserAccount<String>, on: bool) {
+	let new = |stamp: &Option<String>| format!("{}x", stamp.as_deref().unwrap());
+	user.two_factor_enabled = on;
+	user.security_stamp = Some(new(&user.security_stamp));
+	user.concurrency_stamp = Some(new(&user.concurrency_stamp));
+	let sql = format!(
+		"UPDATE user_accounts SET two_factor_enabled = {on}, security_stamp = '{}', \
+		 concurrency_stamp = '{}' WHERE id = '{}'",
+		user.security_stamp.as_deref().unwrap(),
+		user.concurrency_stamp.as_deref().unwrap(),
+		user.id
+	);
+	let result = sqlx::raw_sql(sqlx::AssertSqlSafe(sql)).execute(pool).await;
+	assert_eq!(result.unwrap().rows_affected(), 1);
+}
+
+/// The way to use UUIDs: a type of the host that stores them as text.
+#[allow(dead_code)] // Not every test binary needs it
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub(crate) struct UserId(uuid::Uuid);
+
+impl std::fmt::Display for UserId {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		self.0.fmt(f)
+	}
+}
+
+impl IdentityId for UserId {
+	fn generate() -> Self {
+		Self(uuid::Uuid::new_v4())
+	}
+}
+
+impl<DB: Database> Type<DB> for UserId
+where
+	String: Type<DB>,
+{
+	fn type_info() -> DB::TypeInfo {
+		String::type_info()
+	}
+
+	fn compatible(ty: &DB::TypeInfo) -> bool {
+		String::compatible(ty)
+	}
+}
+
+impl<'q, DB: Database> Encode<'q, DB> for UserId
+where
+	String: Encode<'q, DB>,
+{
+	fn encode_by_ref(&self, buffer: &mut DB::ArgumentBuffer) -> Result<IsNull, BoxDynError> {
+		self.to_string().encode(buffer)
+	}
+}
+
+impl<'r, DB: Database> Decode<'r, DB> for UserId
+where
+	String: Decode<'r, DB>,
+{
+	fn decode(value: DB::ValueRef<'r>) -> Result<Self, BoxDynError> {
+		Ok(Self(String::decode(value)?.parse()?))
+	}
 }
 
 /// Unwraps the database for a test, or ends the test when the backend is not available.

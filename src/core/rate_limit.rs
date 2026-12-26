@@ -4,16 +4,18 @@
 //! may be lost at a restart, so no credential relies on it: what protects a password is the lockout,
 //! which is in the database.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::future::{Future, ready};
+use std::hash::{BuildHasher, RandomState};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
 
-use crate::core::normalization::normalize;
+use crate::core::normalization::{LONGEST_LOOKUP, normalize};
 
 /// How often one key may be used: `count` times at once, and after that once every
 /// `period / count`.
@@ -68,6 +70,10 @@ pub enum LimitedAction {
 	PasswordResetRequest,
 	PasswordResetUse,
 	PasswordChange,
+	/// The answer tells whether someone else has the address.
+	EmailChange,
+	/// Codes for a second factor. The exact limits are in the database: this one saves work.
+	SecondFactor,
 }
 
 impl LimitedAction {
@@ -80,6 +86,8 @@ impl LimitedAction {
 			Self::PasswordResetRequest => "password-reset-request",
 			Self::PasswordResetUse => "password-reset-use",
 			Self::PasswordChange => "password-change",
+			Self::EmailChange => "email-change",
+			Self::SecondFactor => "second-factor",
 		}
 	}
 }
@@ -90,6 +98,15 @@ impl LimitedAction {
 /// make them anonymous, because names and addresses can be guessed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct LimitKey([u8; 32]);
+
+/// The name as it is compared, or as typed in if it is too long to be one.
+fn normalized(account: &str) -> Cow<'_, str> {
+	if account.len() > LONGEST_LOOKUP {
+		account.into()
+	} else {
+		normalize(account).into()
+	}
+}
 
 impl LimitKey {
 	fn new(action: LimitedAction, kind: &str, parts: &[&[u8]]) -> Self {
@@ -115,13 +132,13 @@ impl LimitKey {
 	/// user in count together.
 	#[must_use]
 	pub fn account(action: LimitedAction, account: &str) -> Self {
-		Self::new(action, "account", &[normalize(account).as_bytes()])
+		Self::new(action, "account", &[normalized(account).as_bytes()])
 	}
 
 	/// See [`Self::address`] and [`Self::account`].
 	#[must_use]
 	pub fn address_and_account(action: LimitedAction, address: IpAddr, account: &str) -> Self {
-		let account = normalize(account);
+		let account = normalized(account);
 		Self::new(action, "both", &[&network(address), account.as_bytes()])
 	}
 
@@ -187,6 +204,9 @@ impl ActionLimits {
 				Some(Quota::per_hour(50)),
 			),
 			LimitedAction::Registration => (Some(Quota::per_hour(10)), None, None),
+			LimitedAction::SecondFactor => {
+				(Some(Quota::new(30, Duration::from_secs(300))), None, None)
+			}
 			LimitedAction::PasswordResetRequest => {
 				(Some(Quota::per_hour(20)), None, Some(Quota::per_hour(3)))
 			}
@@ -194,7 +214,9 @@ impl ActionLimits {
 				(Some(Quota::per_hour(20)), None, None)
 			}
 			// By user ID.
-			LimitedAction::PasswordChange => (None, None, Some(Quota::per_hour(10))),
+			LimitedAction::PasswordChange | LimitedAction::EmailChange => {
+				(None, None, Some(Quota::per_hour(10)))
+			}
 		};
 		Self {
 			address,
@@ -256,12 +278,19 @@ const PARTS: usize = 16;
 /// Several instances of an application each count for themselves, so together they allow a multiple.
 /// A restart forgets everything.
 ///
-/// It holds a fixed number of keys at most. If more are in use, those that are closest to being free
-/// again are forgotten first: a flood of invented keys does not free one that has reached its limit.
+/// It holds a fixed number of keys at most. When it is full, the quota with the most keys gives up the
+/// one that is closest to being free again. So a flood of keys for one action hardly touches the
+/// limits of another, and does not free a key that has reached its limit. Under a flood of keys with
+/// the **same** quota, one that was used only a little can be forgotten and start again: choose a
+/// maximum well above the number of clients you expect.
+///
+/// Use few different quotas, and always the same one for a key. With another, it counts anew.
 #[derive(Clone)]
 pub struct InMemoryRateLimiter {
 	parts: Arc<[Mutex<Part>]>,
 	keys_per_part: usize,
+	/// Random for each process. Otherwise, someone could choose keys that all fall into one part.
+	hasher: RandomState,
 	start: Instant,
 }
 
@@ -273,6 +302,7 @@ impl InMemoryRateLimiter {
 		Self {
 			parts: (0..parts).map(|_| Mutex::default()).collect(),
 			keys_per_part: (max_keys / parts).max(1),
+			hasher: RandomState::new(),
 			start: Instant::now(),
 		}
 	}
@@ -280,7 +310,7 @@ impl InMemoryRateLimiter {
 	/// How many keys are counted at the moment. Some of them may be free again.
 	#[must_use]
 	pub fn len(&self) -> usize {
-		let len = |part: &Mutex<Part>| lock(part).free_at.len();
+		let len = |part: &Mutex<Part>| lock(part).len;
 		self.parts.iter().map(len).sum()
 	}
 
@@ -291,7 +321,9 @@ impl InMemoryRateLimiter {
 
 	/// `now` is the time since the limiter was made, in nanoseconds.
 	fn acquire_at(&self, key: LimitKey, quota: Quota, now: u64) -> Decision {
-		let part = &self.parts[usize::from(key.0[0]) % self.parts.len()];
+		let part = self.hasher.hash_one(key) % self.parts.len() as u64;
+		#[allow(clippy::cast_possible_truncation)] // less than PARTS
+		let part = &self.parts[part as usize];
 		lock(part).acquire(key, quota, now, self.keys_per_part)
 	}
 }
@@ -322,26 +354,87 @@ fn lock(part: &Mutex<Part>) -> std::sync::MutexGuard<'_, Part> {
 	part.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// The algorithm is GCRA: for each key, one time at which all its uses are free again.
+/// The keys of one lock, in a table for each quota.
+///
+/// Within one quota, the key that is free again first has the least to remember. Between quotas, the
+/// times say nothing: one use of 3 per hour is remembered for longer than 60 uses in 5 minutes. With
+/// one table, many keys of the first kind would push out all of the second.
 #[derive(Default)]
 struct Part {
-	free_at: HashMap<LimitKey, u64>,
-	/// The same entries, to find those that are free first.
-	by_time: BTreeSet<(u64, LimitKey)>,
+	tables: Vec<Table>,
+	len: usize,
 }
 
 impl Part {
 	fn acquire(&mut self, key: LimitKey, quota: Quota, now: u64, max_keys: usize) -> Decision {
 		// Two for each new one, so that keys nobody uses any more go away.
-		for _ in 0..2 {
-			if self.by_time.first().is_some_and(|(time, _)| *time <= now) {
-				self.forget_first();
+		for table in &mut self.tables {
+			for _ in 0..2 {
+				if table.first().is_some_and(|time| time <= now) {
+					table.forget_first();
+					self.len -= 1;
+				}
 			}
 		}
+		let known = |table: &Table| table.quota == quota && table.free_at.contains_key(&key);
+		// Makes room first, so that the new key itself is never the one that goes.
+		if self.len >= max_keys && !self.tables.iter().any(known) {
+			let largest = self.tables.iter_mut().max_by_key(|table| table.len());
+			if let Some(table) = largest {
+				table.forget_first();
+				self.len -= 1;
+			}
+		}
+		self.tables.retain(|table| table.len() > 0);
+		let position = self.tables.iter().position(|table| table.quota == quota);
+		let position = position.unwrap_or_else(|| {
+			self.tables.push(Table::new(quota));
+			self.tables.len() - 1
+		});
+		let table = &mut self.tables[position];
+		let before = table.len();
+		let decision = table.acquire(key, now);
+		self.len += table.len() - before;
+		decision
+	}
+}
+
+/// The algorithm is GCRA: for each key, one time at which all its uses are free again.
+struct Table {
+	quota: Quota,
+	free_at: HashMap<LimitKey, u64>,
+	/// The same entries, to find those that are free first.
+	by_time: BTreeSet<(u64, LimitKey)>,
+}
+
+impl Table {
+	fn new(quota: Quota) -> Self {
+		Self {
+			quota,
+			free_at: HashMap::new(),
+			by_time: BTreeSet::new(),
+		}
+	}
+
+	fn len(&self) -> usize {
+		self.free_at.len()
+	}
+
+	fn first(&self) -> Option<u64> {
+		self.by_time.first().map(|(time, _)| *time)
+	}
+
+	fn forget_first(&mut self) {
+		if let Some((_, key)) = self.by_time.pop_first() {
+			self.free_at.remove(&key);
+		}
+	}
+
+	fn acquire(&mut self, key: LimitKey, now: u64) -> Decision {
 		let old = self.free_at.get(&key).copied();
 		let free_at = old.unwrap_or(now).max(now);
-		let interval = quota.interval();
-		let saved_up = interval.saturating_mul(u64::from(quota.count - 1));
+		let interval = self.quota.interval();
+		let saved_up = interval.saturating_mul(u64::from(self.quota.count - 1));
 		let wait = (free_at - now).saturating_sub(saved_up);
 		if wait > 0 {
 			let retry_after = Duration::from_nanos(wait);
@@ -353,16 +446,7 @@ impl Part {
 		let free_at = free_at.saturating_add(interval);
 		self.free_at.insert(key, free_at);
 		self.by_time.insert((free_at, key));
-		if self.free_at.len() > max_keys {
-			self.forget_first();
-		}
 		Decision::Allowed
-	}
-
-	fn forget_first(&mut self) {
-		if let Some((_, key)) = self.by_time.pop_first() {
-			self.free_at.remove(&key);
-		}
 	}
 }
 
@@ -449,6 +533,45 @@ mod tests {
 		}
 	}
 
+	/// One use of a rare action is remembered for longer than a used-up quota of a frequent one.
+	#[test]
+	fn a_flood_of_one_action_does_not_lift_the_limits_of_another() {
+		let often = Quota::new(60, Duration::from_secs(300));
+		let rare = Quota::per_hour(3);
+		let limiter = InMemoryRateLimiter::new(1000);
+		let sign_ins = |name: &str| {
+			let uses = (0..100).filter(|_| {
+				let decision = limiter.acquire_at(key(name), often, SECOND);
+				decision == Decision::Allowed
+			});
+			uses.count()
+		};
+		assert_eq!(sign_ins("before"), 60);
+		for i in 0..10_000 {
+			let invented = LimitKey::account(LimitedAction::PasswordResetRequest, &i.to_string());
+			let _ = limiter.acquire_at(invented, rare, SECOND);
+		}
+		assert_eq!(sign_ins("before"), 0);
+		assert_eq!(sign_ins("after"), 60);
+		assert_eq!(sign_ins("after"), 0);
+		assert!(limiter.len() <= 1000, "{}", limiter.len());
+	}
+
+	/// Those that were used twice are free later than one that is used for the first time.
+	#[test]
+	fn a_new_key_counts_when_all_places_are_taken() {
+		let limiter = InMemoryRateLimiter::new(1000);
+		for i in 0..10_000 {
+			for _ in 0..2 {
+				let _ = limiter.acquire_at(key(&i.to_string()), QUOTA, 0);
+			}
+		}
+		for i in 0..4 {
+			let decision = limiter.acquire_at(key("new"), QUOTA, 0);
+			assert_eq!(decision == Decision::Allowed, i < 3, "{i}");
+		}
+	}
+
 	#[test]
 	fn keys_that_are_free_again_go_away() {
 		let limiter = InMemoryRateLimiter::default();
@@ -456,13 +579,13 @@ mod tests {
 			let _ = limiter.acquire_at(key(&i.to_string()), QUOTA, 0);
 		}
 		assert_eq!(limiter.len(), 1000);
-		for i in 0..1000 {
-			let _ = limiter.acquire_at(key("x"), Quota::new(1000, Duration::from_secs(1)), {
-				60 * SECOND + i
-			});
-			let _ = limiter.acquire_at(key(&i.to_string()), QUOTA, 60 * SECOND);
+		// Somebody else goes on, with a key in each part of the table.
+		let often = Quota::new(1000, Duration::from_secs(1));
+		for i in 0..100_000 {
+			let other = key(&format!("other {}", i % 500));
+			let _ = limiter.acquire_at(other, often, 60 * SECOND);
 		}
-		assert!(limiter.len() <= 1001, "{}", limiter.len());
+		assert!(limiter.len() <= 500, "{}", limiter.len());
 	}
 
 	#[test]

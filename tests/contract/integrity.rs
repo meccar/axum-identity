@@ -631,17 +631,17 @@ async fn external_identities_match_exactly() {
 		("Idp ", "aBc"),
 	];
 	for (provider, key) in similar {
-		if key.contains('\0') && <Db as sqlx::Database>::NAME == "PostgreSQL" {
-			// PostgreSQL cannot store it, so it must be refused and not cut off.
-			assert!(logins.find_by_login(provider, key).await.is_err());
-			continue;
-		}
 		let other = login(provider, key, &bob);
 		assert_eq!(
 			logins.find_by_login(provider, key).await.unwrap(),
 			None,
 			"{provider:?} {key:?}"
 		);
+		if key.contains('\0') {
+			// PostgreSQL cannot store it, so it is refused everywhere, and not cut off.
+			assert!(logins.add_login(&other).await.is_err());
+			continue;
+		}
 		let removed = logins.remove_login(&alice.id, provider, key).await;
 		assert!(!removed.unwrap());
 		logins.add_login(&other).await.unwrap();

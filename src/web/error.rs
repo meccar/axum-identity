@@ -11,7 +11,9 @@ impl<T> IntoResponse for IdentityError<T> {
 			IdentityError::UserNotFound => {
 				(StatusCode::NOT_FOUND, "resource not found").into_response()
 			}
-			IdentityError::PasswordMismatch | IdentityError::InvalidToken => {
+			IdentityError::PasswordMismatch
+			| IdentityError::InvalidToken
+			| IdentityError::InvalidCode => {
 				(StatusCode::UNAUTHORIZED, "invalid credentials").into_response()
 			}
 			IdentityError::LockedOut => (
@@ -43,7 +45,12 @@ impl<T> IntoResponse for IdentityError<T> {
 				"try again later",
 			)
 				.into_response(),
-			IdentityError::PasswordHash(_) | IdentityError::Store(_) => {
+			IdentityError::TwoFactorNotSetUp => {
+				(StatusCode::CONFLICT, "two-factor is not set up").into_response()
+			}
+			IdentityError::PasswordHash(_)
+			| IdentityError::SecretProtection(_)
+			| IdentityError::Store(_) => {
 				(StatusCode::INTERNAL_SERVER_ERROR, "internal server error").into_response()
 			}
 		}
@@ -69,6 +76,17 @@ mod tests {
 			(IdentityError::UserNotFound, 404, "resource not found"),
 			(IdentityError::PasswordMismatch, 401, "invalid credentials"),
 			(IdentityError::InvalidToken, 401, "invalid credentials"),
+			(IdentityError::InvalidCode, 401, "invalid credentials"),
+			(
+				IdentityError::TwoFactorNotSetUp,
+				409,
+				"two-factor is not set up",
+			),
+			(
+				IdentityError::SecretProtection("secret".into()),
+				500,
+				"internal server error",
+			),
 			(IdentityError::LockedOut, 423, "account is locked out"),
 			(IdentityError::DuplicateUserName, 409, "conflict"),
 			(IdentityError::DuplicateEmail, 409, "conflict"),

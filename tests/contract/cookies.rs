@@ -401,7 +401,8 @@ async fn a_signed_in_browser_needs_a_csrf_token_if_the_host_asks_for_it() {
 	] {
 		assert_eq!(post(kind_of_body, body).await.0, 403);
 	}
-	let large = format!("{}&csrf_token={good}", "x".repeat(3 * 1024 * 1024));
+	// With a wrong token, so that the answer cannot come from the limit of the handler.
+	let large = format!("{}&csrf_token={foreign}", "x".repeat(3 * 1024 * 1024));
 	assert_eq!(post(encoded, large).await.0, 413);
 
 	// Not needed for reading, by a client with a `Bearer` token, or without a valid session.
@@ -461,6 +462,54 @@ async fn a_failed_check_is_a_server_error_for_cookies_too() {
 	let answer = call(&app, "GET", "/who", &[("cookie", &cookie)]).await;
 	assert_eq!(answer, (500, "internal server error".into()));
 	assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+/// A shared cache must not keep what belongs to one user, unless the route knows better.
+#[tokio::test]
+async fn answers_to_a_signed_in_browser_stay_out_of_caches() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (_, token) = register(&sign_in, "alice").await;
+	let public = || async { ([(CACHE_CONTROL, "public, max-age=60")], "logo") };
+	let transport = SessionTransport::Both(browsers());
+	let app = Router::new()
+		.route("/", any(|| async { "page" }))
+		.route("/logo", any(public))
+		.layer(from_fn_with_state(
+			(sign_in, transport),
+			authenticate_with::<SignIn>,
+		));
+	let cookie = cookie(&token);
+	let bearer = format!("Bearer {token}");
+	for (path, header, expected) in [
+		("/", ("cookie", cookie.as_str()), Some("no-store")),
+		("/logo", ("cookie", &cookie), Some("public, max-age=60")),
+		("/", ("cookie", "__Host-session=wrong"), None),
+		("/", ("authorization", &bearer), None),
+	] {
+		let response = send(&app, "GET", path, &[header], "").await;
+		let given = response.headers().get(CACHE_CONTROL);
+		assert_eq!(given.map(|value| value.to_str().unwrap()), expected);
+	}
+}
+
+/// Someone puts one layer around another. What the outer one found must not count for the inner one.
+#[tokio::test]
+async fn an_inner_layer_forgets_what_an_outer_one_found() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (_, token) = register(&sign_in, "alice").await;
+	let (inner, _) = app(&sign_in, |_| SessionTransport::Bearer, browsers());
+	let transport = SessionTransport::Cookie(browsers());
+	let nested = inner.layer(from_fn_with_state(
+		(sign_in, transport),
+		authenticate_with::<SignIn>,
+	));
+	let cookie = cookie(&token);
+	for (path, answer) in [("/who", "nobody"), ("/token", "none")] {
+		let given = call(&nested, "GET", path, &[("cookie", &cookie)]).await;
+		assert_eq!(given, (200, answer.into()));
+	}
 }
 
 #[derive(Clone)]

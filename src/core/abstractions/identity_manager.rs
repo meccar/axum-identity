@@ -1,5 +1,4 @@
 use crate::core::abstractions::identity_id::IdentityId;
-use crate::core::abstractions::security::PasswordVerificationResult;
 use crate::core::entities::UserAccount;
 use crate::core::errors::IdentityError;
 
@@ -7,32 +6,6 @@ use crate::core::errors::IdentityError;
 pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// The underlying identity store error type.
 	type StoreError;
-
-	/// Verifies a plaintext password against a stored password hash.
-	///
-	/// Computes on the calling thread, which can take tens of milliseconds. In async code, use
-	/// [`IdentityManager::verify_password_async`](crate::IdentityManager::verify_password_async).
-	///
-	/// # Arguments
-	///
-	/// * `password` - The plaintext password to verify.
-	/// * `password_hash` - The stored password hash.
-	///
-	/// # Returns
-	///
-	/// A verification status indicating success, failure, or rehash need.
-	///
-	/// # Errors
-	///
-	/// Returns [`IdentityError::PasswordHash`] if password verification fails.
-	#[deprecated(
-		note = "blocks the calling thread and ignores the limits in `HashingOptions`: use `IdentityManager::verify_password_async`"
-	)]
-	fn verify_password(
-		&self,
-		password: &str,
-		password_hash: &str,
-	) -> Result<PasswordVerificationResult, IdentityError<Self::StoreError>>;
 
 	/// Validates a plaintext password against the password policy.
 	///
@@ -101,27 +74,6 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// The normalized email address.
 	fn normalize_email(&self, email: &str) -> String;
 
-	/// Hashes a password using the configured password hashing algorithm.
-	///
-	/// Computes on the calling thread, which can take tens of milliseconds. In async code, use
-	/// [`IdentityManager::hash_password_async`](crate::IdentityManager::hash_password_async).
-	///
-	/// # Arguments
-	///
-	/// * `password` - The plaintext password to hash.
-	///
-	/// # Returns
-	///
-	/// The password hash.
-	///
-	/// # Errors
-	///
-	/// Returns [`IdentityError::PasswordHash`] if password hashing fails.
-	#[deprecated(
-		note = "blocks the calling thread and ignores the limits in `HashingOptions`: use `IdentityManager::hash_password_async`"
-	)]
-	fn hash_password(&self, password: &str) -> Result<String, IdentityError<Self::StoreError>>;
-
 	/// Creates a new user account.
 	///
 	/// Sets `lockout_enabled`, whatever its value in `user`, unless
@@ -152,32 +104,6 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		user: &mut UserAccount<TId>,
 		password: &str,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
-
-	/// Checks if the provided password matches the stored password for the user.
-	///
-	/// Computes on the calling thread, which can take tens of milliseconds. In async code, use
-	/// [`IdentityManager::check_password_async`](crate::IdentityManager::check_password_async).
-	///
-	/// # Arguments
-	///
-	/// * `user` - The user account.
-	/// * `password` - The plaintext password to check.
-	///
-	/// # Returns
-	///
-	/// `true` if the password matches, or `false` otherwise.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the password check fails.
-	#[deprecated(
-		note = "blocks the calling thread and ignores the limits in `HashingOptions`: use `IdentityManager::check_password_async`"
-	)]
-	fn check_password(
-		&self,
-		user: &UserAccount<TId>,
-		password: &str,
-	) -> Result<bool, IdentityError<Self::StoreError>>;
 
 	/// Changes the password for the user.
 	///
@@ -310,7 +236,7 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// `concurrency_stamp`, and so invalidates other copies.
 	///
 	/// A changed user name or email address is validated, and a new email address or phone number becomes
-	/// unconfirmed. A changed user name, email address, phone number or two-factor setting also renews
+	/// unconfirmed. A changed user name, email address or phone number also renews
 	/// the security stamp, which ends every session and pending token of the user.
 	///
 	/// It cannot confirm anything: setting `email_confirmed` or `phone_number_confirmed` is refused with
@@ -392,27 +318,6 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		phone_number: Option<&str>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Enables or disables two-factor authentication for the user. A change ends every session and
-	/// pending password reset of the user.
-	///
-	/// # Arguments
-	///
-	/// * `user` - The user account.
-	/// * `enabled` - `true` to enable two-factor authentication, `false` to disable.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the operation succeeds, or an error otherwise.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the operation fails.
-	fn set_two_factor_enabled(
-		&self,
-		user: &mut UserAccount<TId>,
-		enabled: bool,
-	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
-
 	/// Updates the security stamp for the user.
 	///
 	/// # Arguments
@@ -449,8 +354,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 
 	/// Clears the failure count and any lockout caused by failed sign-ins.
 	///
-	/// An administrator's lockout stays: use [`Self::set_lockout_end`] to lift it. With two-factor on,
-	/// call this after the second step succeeds, because a password alone does not clear the count.
+	/// An administrator's lockout stays: use [`Self::set_lockout_end`] to lift it. A completed
+	/// sign-in already does this, with two-factor on after the second step.
 	///
 	/// # Errors
 	///

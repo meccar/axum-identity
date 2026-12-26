@@ -7,18 +7,23 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[non_exhaustive]
 pub enum AuthMethod {
 	Password,
-	/// A second factor that the host has checked. This crate has none of its own yet.
+	/// A second factor, which only this crate can record: see `TwoFactorManager`.
 	SecondFactor,
+	/// That second factor was a recovery code, so the user may have lost the authenticator. Comes
+	/// together with [`Self::SecondFactor`].
+	RecoveryCode,
 }
 
 impl AuthMethod {
-	const ALL: [Self; 2] = [Self::Password, Self::SecondFactor];
+	const ALL: [Self; 3] = [Self::Password, Self::SecondFactor, Self::RecoveryCode];
 
 	/// The value stored in the database. Never change one. They follow RFC 8176 where it has one.
 	const fn as_str(self) -> &'static str {
 		match self {
 			Self::Password => "pwd",
 			Self::SecondFactor => "mfa",
+			// RFC 8176 has none.
+			Self::RecoveryCode => "recovery",
 		}
 	}
 }

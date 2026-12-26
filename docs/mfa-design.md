@@ -1,32 +1,21 @@
 # Two-factor design (W-12)
 
-TOTP codes from an authenticator app, and recovery codes. **Planned, not implemented.** Overview: [authentication-architecture.md](authentication-architecture.md).
+TOTP codes from an authenticator app, and recovery codes. **Implemented**, behind the feature `mfa`. How to use it: [README](../README.md#two-factor-sign-in). Overview: [authentication-architecture.md](authentication-architecture.md).
 
-## Current implementation
+## Before this work
 
-| Part | Status |
-| --- | --- |
-| `two_factor_enabled`; `authenticate` answers `RequiresTwoFactor` | Verified |
-| `create_session` refuses while the flag is on | Verified |
-| Changing the flag renews the security stamp and ends sessions | Verified |
-| Resetting the password leaves the flag alone, so the second factor is still needed | By reading |
-| `create_session_after_two_factor` | Partial: takes the host's word, with no proof |
-| `set_two_factor_enabled` | Partial: needs no secret and no code |
-
-## Missing capabilities
-
-Everything that makes the flag mean something: enrolment, secrets, codes, challenge, attempt limits, recovery and reset.
+`two_factor_enabled` was a flag without a second factor behind it. `create_session` refused while it was on, but `create_session_after_two_factor` took the host's word, and `set_two_factor_enabled` needed neither a secret nor a code.
 
 ## Security requirements
 
 1. No session before the second factor, by any route.
 2. A code works once ([RFC 6238](https://www.rfc-editor.org/rfc/rfc6238), section 5.2), also when sent twice at the same moment.
 3. A recovery code works once. At 128 random bits it may be stored as a plain hash. [NIST](https://pages.nist.gov/800-63-4/sp800-63b/authenticators/) asks for a slow, salted one below 112 bits.
-4. At most 100 wrong codes in a row for one authenticator, then it is disabled. This is NIST's upper bound. We also count over 30 days, and success does not reset that count.
+4. At most 100 wrong codes in a row for one authenticator, then it is disabled. This is NIST's upper bound. We also count over time, and success does not reset that count.
 5. The limits hold for every place that accepts a code, not only sign-in.
 6. The TOTP secret is encrypted, with the key outside the database, and is shown once.
 7. Turning two-factor on, off, or to another device ends all sessions and needs a [fresh proof](session-security-design.md#fresh-proof).
-8. A stolen session alone cannot enrol, replace or remove an authenticator.
+8. A stolen session alone cannot enrol, replace or remove an authenticator, unless its last proof with a password is at most 5 minutes old. Turning two-factor on or off does not renew that proof.
 
 ### Why lockout is not enough
 
@@ -34,13 +23,15 @@ A code has 6 digits, and with one step of clock tolerance three codes are valid 
 
 | Limit | Guesses in a year | Chance of a hit |
 | --- | --- | --- |
-| Today's lockout: 5 failures, then 5 minutes | About 525,600 | **79%** |
+| Lockout alone: 5 failures, then 5 minutes | About 525,600 | **79%** |
 | 100 wrong codes in a row, and the owner signs in once a day, which resets the count | 36,500 | 10% |
-| **Planned:** also 100 wrong codes in any 30 days, whatever the owner does | About 1,200 | **0.4%** |
+| **Now:** also 100 wrong codes in two adjacent windows of 30 days, whatever the owner does | About 600 | **0.2%** |
+
+The windows are fixed: a new one starts with the first code after the last has ended, and the count of the one before is kept. Any period of 30 days lies within two of them, so none can hold more than 100. An owner who mistypes 100 times in up to 60 days is affected too.
 
 The attacker must know the password first. That is exactly the case two-factor exists for.
 
-## Proposed architecture
+## Architecture
 
 ### Enrolment
 
@@ -64,24 +55,17 @@ sequenceDiagram
 
 ### Secret storage
 
-```rust
-// Sketch.
-pub trait SecretProtector: Send + Sync {
-    type Error: Error + Send + Sync + 'static;
-    fn protect(&self, context: &[u8], plain: &[u8]) -> impl Future<Output = Result<String, Self::Error>> + Send;
-    fn unprotect(&self, context: &[u8], stored: &str) -> impl Future<Output = Result<Vec<u8>, Self::Error>> + Send;
-}
-```
+The trait `SecretProtector` has `protect`, `unprotect` and `is_outdated`.
 
 - **There is no default and no plain-text version.** Without a protector, `TwoFactorManager` cannot be built.
-- The crate offers one built on XChaCha20-Poly1305 with a list of keys. Each value names its key, so keys can be replaced: new values use the newest, old ones are encrypted again when next used.
+- The crate offers `SecretKeys`, built on XChaCha20-Poly1305 with a list of keys. Each value names its key, so keys can be replaced: new values use the newest, old ones are encrypted again when their owner next enters a code. **Remove an old key only when no value names it any more**, or the others cannot sign in with codes: `SELECT COUNT(*) FROM user_totp WHERE secret LIKE 'v1.NAME.%' OR pending_secret LIKE 'v1.NAME.%'`.
 - `context` holds the purpose and user ID, so a value copied to another user's row does not decrypt.
 - It is asynchronous because a key service may be behind it.
-- If the key is lost, authenticators are lost. Recovery codes still work, because they are only hashed.
+- If the key is lost, authenticators are lost. Recovery codes still work, because they are only hashed. A secret that cannot be decrypted is an error and counts as no attempt.
 
 ### Challenge
 
-After the right password, `start_two_factor(user)` stores a row in `security_tokens` with purpose `two-factor`: valid for 5 minutes, tied to the security stamp, with 5 attempts. Its token goes to the client, in a cookie of its own for browsers. It says nothing about the user.
+After the right password, `start_challenge(user)` stores a row in `security_tokens` with purpose `two-factor`: valid for 5 minutes, tied to the security stamp, with 5 attempts. Its token goes to the client, in a cookie of its own for browsers. It says nothing about the user.
 
 ### Checking a code
 
@@ -95,25 +79,19 @@ After the right password, `start_two_factor(user)` stores a row in `security_tok
 
 Steps 1 and 2 count **before** the check, so guesses in flight are all counted. Every fifth wrong code in a row starts a pause of 15 minutes. At 100, in a row or in 30 days, the authenticator is disabled. Two-factor stays **on**: recovery codes or an administrator are the way back.
 
-**Every other place that takes a code runs steps 2 to 4:** turning off, changing device, new recovery codes.
+**Every other place that takes a code runs steps 2 to 4:** turning off, changing device, new recovery codes, and `confirm_identity`. They share one function with the sign-in.
 
-**The price:** someone who knows the password can disable the owner's authenticator, in no less than 4 hours and 45 minutes because of the pauses. That is accepted, because the alternative is to let them keep guessing. The owner is told at the first pause and can change the password. Strangers cannot do this.
+The first code of a **new** device is different: there is no authenticator yet to disable. It counts as an attempt at the session, which ends after five.
+
+**The price:** someone who knows the password can disable the owner's authenticator, in no less than 4 hours and 45 minutes because of the pauses (faster if the owner signs in meanwhile, which ends a row). That is accepted, because the alternative is to let them keep guessing. The owner is told at the first pause and can change the password. Strangers cannot do this.
 
 ### Finishing
 
-One statement turns the challenge into the session, so there is no moment in between:
+One transaction locks the user, checks the stamp and an administrator's lockout, and turns the row of the challenge into that of the session, with a new hash and purpose. The ID stays.
 
-```sql
-UPDATE security_tokens
-SET token_hash = :session, purpose = 'session', session_id = :id, auth_methods = :methods,
-    created_at = :now, authenticated_at = :now, expires_at = :end, idle_expires_at = :idle, attempts = 0
-WHERE token_hash = :challenge AND purpose = 'two-factor' AND expires_at > :now
-  AND EXISTS (SELECT 1 FROM user_accounts u
-              WHERE u.id = security_tokens.user_id AND u.security_stamp = security_tokens.security_stamp
-                AND (u.lockout_end IS NULL OR u.lockout_end <= :now))
-```
+It works once, because the challenge no longer exists afterwards. A change of the user comes either before it, and the challenge is refused, or after it, and ends the session.
 
-It works once, because the challenge no longer exists afterwards. If the stamp changes at the same moment, the new session carries the old stamp and is invalid from the start.
+The same transaction clears the count of wrong **passwords**, unless an automatic lockout is running.
 
 If this step fails after the code was used, the user signs in again with the next code.
 
@@ -129,50 +107,50 @@ If this step fails after the code was used, the user signs in again with the nex
 
 | Action | Who | Needs | Effect |
 | --- | --- | --- | --- |
-| Turn off | User | A fresh proof, and a current code or recovery code in the same call | Deletes secret and codes, clears the flag, renews both stamps |
+| Turn off | User | A fresh proof (the password is enough), and a current code or recovery code in the same call | Deletes secret and codes, clears the flag, renews both stamps |
 | Change device | User | A current code, then a code from the new device | As for enrolment |
 | Lost device | User | A recovery code to sign in, then another to turn it off | As above |
-| Reset | Administrator | The host's own check of who is asking, and a log entry | As "turn off" |
+| Reset | Administrator, with `IdentityManager::disable_two_factor_without_proof` | The host's own check of who is asking, and a log entry | As "turn off". Works without the feature `mfa` |
+| Prove one's identity, before something else | User, with `confirm_identity` | Password and code in one call | A new token, and a fresh proof with both factors |
 | Reset by mail | Nobody | - | **Not offered.** It would turn two factors into one mailbox |
 
 After an administrator's reset the password alone is enough. The host should require a new password first if the account may be compromised.
 
-## Public API changes
+## Public API
 
-```rust
-// Sketch. Names may change.
-impl SignInManager { // for stores with TwoFactorStore
-    async fn start_two_factor(&self, user: &UserAccount<TId>) -> Result<SecretToken, _>;
-    async fn complete_two_factor(&self, challenge: &str, factor: SecondFactor<'_>) -> Result<TwoFactorOutcome<TId>, _>;
-}
-impl TwoFactorManager {
-    begin_enrollment, confirm_enrollment, disable, regenerate_recovery_codes, reset_by_administrator, status
-}
-```
+| Type | Methods |
+| --- | --- |
+| `TwoFactorManager` (`mfa`) | `start_challenge`, `complete_sign_in`, `confirm_identity`, `begin_enrollment`, `confirm_enrollment`, `regenerate_recovery_codes`, `disable`, `status` |
+| `IdentityManager` | `disable_two_factor_without_proof` |
+| `SessionCookieOptions` (`web`) | `find_token`, to read the challenge from a cookie of its own |
 
-- `TwoFactorOutcome` tells the caller only accepted or refused. As with `SignInAttempt`, the reason is separate and for logs.
-- `create_session_after_two_factor` is for hosts with a second factor of their own. It gets a name that says it checks nothing, and the old name is deprecated ([PD-3](authentication-architecture.md#decisions-needed)).
-- `update` refuses a changed `two_factor_enabled`, and `set_two_factor_enabled` goes. Hosts with their own second factor use a new `set_external_two_factor`, which works without the `mfa` feature and refuses users who have an authenticator here. This is a breaking change.
+- `TwoFactorAttempt` has a session or none. As with `SignInAttempt`, the reason is separate and for logs.
+- **`create_session_after_two_factor` and `set_two_factor_enabled` are gone**, and nothing replaces them ([PD-3](authentication-architecture.md#decisions-needed)). `create_session_with` refuses a claimed second factor, and `create` and `update` refuse to change the flag. A host with a second factor of its own can no longer use the sessions of this crate for users who have the flag on.
 
 ## Database schema changes
 
 | Table | Columns | Notes |
 | --- | --- | --- |
-| `user_totp` | `user_id` (key), `secret` null, `pending_secret` null, `pending_expires_at` null, `last_used_step` null, `failed_count` default 0, `window_failures` default 0, `window_start` null, `retry_after` null, `confirmed_at` null | Deleted with the user |
+| `user_totp` | `user_id` (key), `secret` null, `pending_secret` null, `pending_expires_at` null, `last_used_step` null, `failed_count`, `previous_failures` and `window_failures` default 0, `window_start` null, `retry_after` null, `confirmed_at` null | Deleted with the user |
 | `user_recovery_codes` | `user_id` and `code_hash` (key), `created_at`, `used_at` null | Deleted with the user |
 
-On MySQL, `code_hash` uses `utf8mb4_0900_bin`. The challenge uses the columns that [F-1](session-security-design.md#session-record-milestone-item-f-1) adds.
+On MySQL, `code_hash` uses `utf8mb4_0900_bin`. The challenge uses the columns of the [session record](session-security-design.md#session-record-milestone-item-f-1).
 
 ## Cargo features and dependencies
 
-Feature `mfa`, off by default: `totp-rs` 6.0 (MIT) and `chacha20poly1305` 0.11 (MIT or Apache-2.0). SHA-1, 6 digits, 30 seconds and a secret of 160 bits, because some apps silently ignore other settings.
+Feature `mfa`, off by default. SHA-1, 6 digits, 30 seconds and a secret of 160 bits, because some apps silently ignore other settings.
 
-**To check first:** `Totp::check` in version 6 returns `Option<u64>`. Confirm that the number identifies the matched step. If not, compare with `generate` for each step.
+| Crate | For | New in `Cargo.lock` |
+| --- | --- | --- |
+| `chacha20poly1305` 0.11 | Encrypting secrets | Yes, with `aead`, `poly1305` and `universal-hash` |
+| `hmac` 0.13, `sha1` 0.11 | The codes | No |
+
+**Not used: `totp-rs`,** which this design had proposed. The calculation is about 15 lines on top of `hmac`. It is checked with the examples of RFC 6238, and we need the number of the matched step.
 
 ## Backward compatibility
 
-- Without the feature, nothing changes except the two API points above.
-- A user whose flag is on but who has no authenticator, because the host runs its own factor, gets a clear error from `start_two_factor`, never a session.
+- Without the feature, nothing changes except the removed methods above.
+- A user whose flag is on but who has no authenticator, because the host ran its own factor, gets `TwoFactorNotSetUp` from `start_challenge`, never a session. An administrator can reset such a user: see the [upgrade guide](upgrading.md#two-factor).
 - Migrations only add. The previous version keeps working during the upgrade, and ignores the new tables.
 
 ## Testing strategy
@@ -185,14 +163,17 @@ Feature `mfa`, off by default: `totp-rs` 6.0 (MIT) and `chacha20poly1305` 0.11 (
 
 ## Acceptance criteria
 
-- [ ] With two-factor on, no public method that issues a session succeeds without an accepted code, except the one named for hosts with their own factor.
-- [ ] Of any number of simultaneous uses of one code, exactly one succeeds, on each database.
-- [ ] After 100 wrong codes, in a row or in 30 days with the owner signing in between, the right code is refused too. This also holds when they are spread over many challenges, sent in parallel, or sent to other actions, and with `lockout_enabled = false`.
-- [ ] Turning on, off, changing device and resetting each end every earlier session.
-- [ ] No secret or code is stored or logged in plain text.
-- [ ] A session alone, without a fresh proof, cannot change two-factor settings.
-- [ ] RFC 6238 examples pass, and a manual test with two authenticator apps succeeds.
+Tested on SQLite, PostgreSQL and MySQL by [`tests/contract/two_factor.rs`](../tests/contract/two_factor.rs).
+
+- [x] With two-factor on, no public method that issues a session succeeds without an accepted code.
+- [x] Of any number of simultaneous uses of one code, exactly one succeeds, on each database.
+- [x] After 100 wrong codes, in a row or in 30 days with the owner signing in between, the right code is refused too. This also holds when they are spread over many challenges, sent in parallel, or sent to other actions, and with `lockout_enabled = false`.
+- [x] Turning on, off, changing device and resetting each end every earlier session.
+- [x] No secret or code is stored or logged in plain text.
+- [x] A session alone, without a fresh proof, cannot change two-factor settings.
+- [x] The RFC 6238 examples pass, and a separate calculation in Python gives the same codes.
+- [ ] **A manual test with two authenticator apps succeeds.** Not done: it needs a phone. Run `cargo run --example browser_app --features mfa`.
 
 ## Dependencies on other workstreams
 
-Needs F-1 and F-2. For browsers it needs the cookies of W-13. W-14 adds limits by address, but the limits above do not rely on it. W-15 sends its users through the same challenge.
+Needs F-1 and F-2. For browsers it needs the cookies of W-13. W-14 adds limits by address, but the limits above do not rely on it. W-15 has to send its users through the same challenge.

@@ -4,12 +4,13 @@ use crate::UserAccount;
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::sql_entity::{SqlEntity, TextColumn, TextLimit};
 use crate::core::abstractions::user_account_store::{
 	AdministratorLockout, FailedAccess, SignInCompletion, UserAccountStore,
 };
 use crate::infra::helpers::sql_entity::ColumnBinder;
 use crate::infra::stores::BaseStore;
+use crate::infra::stores::base_store::check_texts;
 use crate::infra::stores::db_id::DbId;
 
 impl<DB, TId> SqlEntity<DB> for UserAccount<TId>
@@ -62,6 +63,51 @@ where
 			.bind("lockout_enabled", self.lockout_enabled)
 			.bind("access_failed_count", self.access_failed_count);
 	}
+	fn texts(&self) -> Vec<TextColumn<'_>> {
+		vec![
+			("id", Some(self.id.to_string().into()), TextLimit::ID),
+			(
+				"user_name",
+				self.user_name.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"normalized_user_name",
+				self.normalized_user_name.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"email",
+				self.email.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"normalized_email",
+				self.normalized_email.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"password_hash",
+				self.password_hash.as_deref().map(Into::into),
+				TextLimit::LONG,
+			),
+			(
+				"security_stamp",
+				self.security_stamp.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"concurrency_stamp",
+				self.concurrency_stamp.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"phone_number",
+				self.phone_number.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+		]
+	}
 }
 
 /// Columns that have statements of their own and change without a new concurrency stamp.
@@ -104,11 +150,11 @@ where
 	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn find_by_email(&self, email: &str) -> Result<Option<UserAccount<TId>>, Self::Error> {
-		self.find_one_by("normalized_email", email).await
+		self.find_one_by_text("normalized_email", email).await
 	}
 
 	async fn find_by_name(&self, name: &str) -> Result<Option<UserAccount<TId>>, Self::Error> {
-		self.find_one_by("normalized_user_name", name).await
+		self.find_one_by_text("normalized_user_name", name).await
 	}
 
 	async fn update_if_unchanged(
@@ -116,6 +162,7 @@ where
 		user: &UserAccount<TId>,
 		expected_stamp: Option<&str>,
 	) -> Result<bool, Self::Error> {
+		check_texts::<DB, UserAccount<TId>>(std::slice::from_ref(user))?;
 		let mut q = update_users::<DB>();
 		user.bind_columns(&mut ColumnBinder::update_except(
 			&mut q,

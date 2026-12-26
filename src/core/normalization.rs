@@ -7,6 +7,11 @@ use unicode_normalization::UnicodeNormalization;
 /// others.
 const ASCII_IN_DISGUISE: [char; 3] = ['\u{37e}', '\u{1fef}', '\u{212a}'];
 
+/// No name or address of a user is longer, in bytes: they have at most 256 characters, with spaces
+/// around them at most a few more. Normalizing megabytes from a request would cost a stranger nothing
+/// and the server a tenth of a second.
+pub(crate) const LONGEST_LOOKUP: usize = 4096;
+
 /// Removes surrounding ASCII whitespace, changes to upper case, and gives characters that can be
 /// written in several ways one form.
 ///

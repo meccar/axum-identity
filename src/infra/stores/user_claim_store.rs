@@ -3,7 +3,7 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::sql_entity::{SqlEntity, TextColumn, TextLimit};
 use crate::core::abstractions::user_claim_store::UserClaimStore;
 use crate::core::entities::UserClaim;
 use crate::infra::helpers::sql_entity::ColumnBinder;
@@ -24,6 +24,26 @@ where
 			.bind("user_id", self.user_id.clone())
 			.bind("claim_type", self.claim_type.clone())
 			.bind("claim_value", self.claim_value.clone());
+	}
+	fn texts(&self) -> Vec<TextColumn<'_>> {
+		vec![
+			("id", Some(self.id.to_string().into()), TextLimit::ID),
+			(
+				"user_id",
+				Some(self.user_id.to_string().into()),
+				TextLimit::ID,
+			),
+			(
+				"claim_type",
+				self.claim_type.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"claim_value",
+				self.claim_value.as_deref().map(Into::into),
+				TextLimit::LONG,
+			),
+		]
 	}
 }
 

@@ -7,8 +7,9 @@ use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::http::Request;
 use axum::http::header::SET_COOKIE;
+use axum_identity::infra::security::totp::{code_at, step_at};
 use axum_identity::web::csrf::CookieSessions;
-use axum_identity::{TIdentityManager, UserAccount};
+use axum_identity::{SecretKeys, TIdentityManager, UserAccount};
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
@@ -20,11 +21,38 @@ mod browser_app;
 
 const ORIGIN: &str = "https://app.example.com";
 
-/// Keeps the cookie and the CSRF token, like the page.
+fn keys() -> SecretKeys {
+	let key = std::array::from_fn(|i| i.to_le_bytes()[0]);
+	SecretKeys::new("test", &key).unwrap()
+}
+
+/// The code that an app shows now, for a secret in Base32.
+fn code(secret: &str) -> String {
+	let digits = secret.bytes().map(|c| match c {
+		b'A'..=b'Z' => c - b'A',
+		_ => c - b'2' + 26,
+	});
+	let bits: Vec<u8> = digits
+		.flat_map(|digit| (0..5).rev().map(move |i| (digit >> i) & 1))
+		.collect();
+	let (bytes, _) = bits.as_chunks::<8>();
+	let bytes: Vec<u8> = bytes
+		.iter()
+		.map(|byte| byte.iter().fold(0, |all, bit| all << 1 | bit))
+		.collect();
+	let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_secs();
+	code_at(&bytes, step_at(i64::try_from(now).unwrap()))
+}
+
+/// Keeps the cookies and the CSRF token, like the page.
 struct Browser {
 	app: Router,
 	cookie: Option<String>,
+	/// The cookie between the password and the code.
+	challenge: Option<String>,
 	csrf_token: String,
+	/// Whether the browser keeps the cookie when it is closed.
+	stays: bool,
 }
 
 impl Browser {
@@ -33,7 +61,9 @@ impl Browser {
 		Self {
 			app: app.clone().layer(MockConnectInfo(address)),
 			cookie: None,
+			challenge: None,
 			csrf_token: String::new(),
+			stays: false,
 		}
 	}
 
@@ -45,14 +75,20 @@ impl Browser {
 			.header("sec-fetch-site", "same-origin")
 			.header("x-csrf-token", &self.csrf_token)
 			.header("content-type", "application/json");
-		if let Some(cookie) = &self.cookie {
+		for cookie in [&self.cookie, &self.challenge].into_iter().flatten() {
 			request = request.header("cookie", cookie);
 		}
 		let request = request.body(Body::from(body.to_string())).unwrap();
 		let response = self.app.clone().oneshot(request).await.unwrap();
-		if let Some(cookie) = response.headers().get(SET_COOKIE) {
+		for cookie in response.headers().get_all(SET_COOKIE) {
 			let cookie = cookie.to_str().unwrap();
 			let (pair, attributes) = cookie.split_once(';').unwrap();
+			if pair.starts_with("__Host-two-factor=") {
+				let removed = attributes.contains("Max-Age=0");
+				self.challenge = (!removed).then(|| pair.to_owned());
+				continue;
+			}
+			self.stays = attributes.contains("Max-Age=1209600");
 			let removed = attributes.contains("Max-Age=0");
 			self.cookie = (!removed).then(|| pair.to_owned());
 		}
@@ -95,7 +131,7 @@ async fn the_browser_example_signs_in_works_and_signs_out() {
 	let users = sign_in.identity_manager();
 	users.create(&mut alice, first).await.unwrap();
 	let browsers = CookieSessions::new(ORIGIN).unwrap().require_csrf_token();
-	let app = browser_app::app(sign_in, browsers);
+	let app = browser_app::app(sign_in, browsers, keys());
 	let mut laptop = Browser::new(&app, [192, 0, 2, 1]);
 	let mut phone = Browser::new(&app, [192, 0, 2, 2]);
 
@@ -152,6 +188,14 @@ async fn the_browser_example_signs_in_works_and_signs_out() {
 	assert_eq!(laptop.call("POST", "/email/change", email).await.0, 204);
 	laptop.load().await;
 
+	// Someone who tries addresses is stopped.
+	for i in 0..10 {
+		let email = json!({"email": format!("{i}@example.com")});
+		let (status, _) = laptop.call("POST", "/email/change", email).await;
+		assert_eq!(status, if i < 7 { 204 } else { 429 }, "{i}");
+		laptop.load().await;
+	}
+
 	// The browser goes back to the old cookie, but the server does not.
 	let cookie = laptop.cookie.clone();
 	assert_eq!(laptop.call("POST", "/logout", Value::Null).await.0, 204);
@@ -167,4 +211,112 @@ async fn the_browser_example_signs_in_works_and_signs_out() {
 		assert_eq!(status, if i < 10 { 401 } else { 429 }, "{i}");
 	}
 	assert_eq!(phone.login(second).await, 204);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn who_wants_to_stay_signed_in_does_so_after_a_new_token_too() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let app = browser_app::app(sign_in, CookieSessions::new(ORIGIN).unwrap(), keys());
+	for stay in [true, false] {
+		let mut browser = Browser::new(&app, [192, 0, 2, 1]);
+		let login = json!({"user_name": "alice", "password": password, "stay_signed_in": stay});
+		assert_eq!(browser.call("POST", "/login", login).await.0, 204);
+		assert_eq!(browser.stays, stay);
+		let old = browser.cookie.clone();
+		let confirm = json!({"password": password});
+		let (status, _) = browser.call("POST", "/password/confirm", confirm).await;
+		assert_eq!(status, 204);
+		assert_ne!(browser.cookie, old);
+		assert_eq!(browser.stays, stay);
+	}
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_factor_can_be_set_up_used_and_turned_off() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let browsers = CookieSessions::new(ORIGIN).unwrap().require_csrf_token();
+	let app = browser_app::app(sign_in, browsers, keys());
+	let mut laptop = Browser::new(&app, [192, 0, 2, 1]);
+	let mut phone = Browser::new(&app, [192, 0, 2, 2]);
+	let next_code = async || {
+		sqlx::raw_sql("UPDATE user_totp SET last_used_step = NULL")
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	};
+	assert_eq!(laptop.login(password).await, 204);
+	assert_eq!(phone.login(password).await, 204);
+
+	let none = json!({"code": null});
+	let (status, enrollment) = laptop
+		.call("POST", "/two-factor/enroll", none.clone())
+		.await;
+	assert_eq!(status, 200);
+	let secret = enrollment["secret"].as_str().unwrap();
+	assert!(enrollment["link"].as_str().unwrap().contains(secret));
+	let first = json!({"code": code(secret)});
+	let (status, codes) = laptop.call("POST", "/two-factor/confirm", first).await;
+	assert_eq!((status, codes.as_array().unwrap().len()), (200, 10));
+	let (status, me) = laptop.load().await;
+	assert_eq!((status, &me["two_factor"]), (200, &json!(true)));
+	assert_eq!(phone.load().await.0, 401);
+
+	// The password alone gives no session.
+	assert_eq!(phone.login(password).await, 202);
+	assert_eq!(phone.load().await.0, 401);
+	assert_eq!(
+		phone
+			.call("POST", "/login/code", json!({"code": "1"}))
+			.await
+			.0,
+		401
+	);
+	next_code().await;
+	let input = json!({"code": code(secret), "stay_signed_in": true});
+	let challenge = phone.challenge.take();
+	assert_eq!(
+		phone.call("POST", "/login/code", input.clone()).await.0,
+		401
+	);
+	phone.challenge = challenge;
+	assert_eq!(phone.call("POST", "/login/code", input).await.0, 204);
+	assert!(phone.stays && phone.challenge.is_none());
+	assert_eq!(phone.load().await.0, 200);
+
+	// Another device takes a code, and so does turning two-factor off.
+	assert_eq!(phone.call("POST", "/two-factor/enroll", none).await.0, 403);
+	let wrong = json!({"code": "1"});
+	assert_eq!(
+		phone.call("POST", "/two-factor/disable", wrong).await.0,
+		401
+	);
+	next_code().await;
+	let input = json!({"code": code(secret)});
+	let (status, codes) = phone
+		.call("POST", "/two-factor/recovery-codes", input)
+		.await;
+	assert_eq!(status, 200);
+	next_code().await;
+	let proof = json!({"password": password, "code": code(secret)});
+	assert_eq!(phone.call("POST", "/password/confirm", proof).await.0, 204);
+	phone.load().await;
+	let recovery = json!({"code": codes[0]});
+	assert_eq!(
+		phone.call("POST", "/two-factor/disable", recovery).await.0,
+		204
+	);
+	assert!(phone.stays);
+	assert_eq!(phone.load().await.1["two_factor"], false);
+	assert_eq!(laptop.load().await.0, 401);
+	assert_eq!(laptop.login(password).await, 204);
 }

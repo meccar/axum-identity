@@ -3,7 +3,7 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::{Entity, Repository};
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey, TextColumn, TextLimit};
 use crate::core::abstractions::user_token_store::UserTokenStore;
 use crate::core::entities::{UserToken, UserTokenKey};
 use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
@@ -26,6 +26,26 @@ where
 			.bind("login_provider", self.login_provider.clone())
 			.bind("name", self.name.clone())
 			.bind("value", self.value.clone());
+	}
+	fn texts(&self) -> Vec<TextColumn<'_>> {
+		vec![
+			(
+				"user_id",
+				Some(self.user_id.to_string().into()),
+				TextLimit::ID,
+			),
+			(
+				"login_provider",
+				Some(self.login_provider.as_str().into()),
+				TextLimit::PROVIDER,
+			),
+			("name", Some(self.name.as_str().into()), TextLimit::NAME),
+			(
+				"value",
+				self.value.as_deref().map(Into::into),
+				TextLimit::LONG,
+			),
+		]
 	}
 }
 

@@ -8,7 +8,7 @@ use axum_identity::{
 
 use crate::common::{
 	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, migrated, outdated_hasher,
-	sign_in, sign_in_with,
+	set_two_factor, sign_in, sign_in_with,
 };
 
 type Manager = IdentityManager<String, Users, FastHasher>;
@@ -158,10 +158,7 @@ async fn confirmation_and_two_factor_change_the_verdict() {
 		sign_in.sign_in(&alice, false).await.unwrap(),
 		SignInResult::Success
 	);
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	assert_eq!(
 		attempt(&sign_in, "alice", PASSWORD).await,
 		SignInResult::RequiresTwoFactor
@@ -390,4 +387,124 @@ async fn a_new_phone_number_is_unconfirmed() {
 	let stored = reload(users, &alice).await;
 	assert_eq!(stored.phone_number.as_deref(), Some("555-0199"));
 	assert!(!stored.phone_number_confirmed);
+}
+
+/// Only `TwoFactorManager` may, after checking a code.
+#[tokio::test]
+async fn nobody_can_switch_two_factor_by_saving_a_user() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let users = sign_in.identity_manager();
+	let mut alice = UserAccount::<String>::create("alice");
+	alice.two_factor_enabled = true;
+	let error = users.create(&mut alice, PASSWORD).await;
+	assert!(matches!(error, Err(IdentityError::NotAllowed)), "{error:?}");
+	alice.two_factor_enabled = false;
+	users.create(&mut alice, PASSWORD).await.unwrap();
+	for on in [true, false] {
+		alice.two_factor_enabled = on;
+		let error = users.update(&mut alice).await;
+		assert!(matches!(error, Err(IdentityError::NotAllowed)), "{error:?}");
+		assert_eq!(reload(users, &alice).await.two_factor_enabled, !on);
+		alice.two_factor_enabled = !on;
+		set_two_factor(&db.pool, &mut alice, on).await;
+	}
+}
+
+#[tokio::test]
+async fn an_administrator_can_turn_two_factor_off() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let users = sign_in.identity_manager();
+	let mut alice = UserAccount::<String>::create("alice");
+	users.create(&mut alice, PASSWORD).await.unwrap();
+	let old = sign_in.create_session(&alice).await.unwrap();
+	let stale = alice.clone();
+	sqlx::raw_sql("UPDATE user_accounts SET two_factor_enabled = TRUE")
+		.execute(&db.pool)
+		.await
+		.unwrap();
+	alice.two_factor_enabled = true;
+	// Also while the user is locked, and without lifting that.
+	users
+		.set_lockout_end(&mut alice, Some(i64::MAX))
+		.await
+		.unwrap();
+	let error = users
+		.disable_two_factor_without_proof(&mut stale.clone())
+		.await;
+	assert!(
+		matches!(error, Err(IdentityError::SecurityStampMismatch)),
+		"{error:?}"
+	);
+	users
+		.disable_two_factor_without_proof(&mut alice)
+		.await
+		.unwrap();
+	let stored = reload(users, &alice).await;
+	assert!(!stored.two_factor_enabled);
+	assert_eq!(stored.lockout_end, Some(i64::MAX));
+	assert_eq!(stored.security_stamp, alice.security_stamp);
+	users.set_lockout_end(&mut alice, None).await.unwrap();
+	let user = sign_in.find_session_user(old.expose()).await.unwrap();
+	assert_eq!(user, None);
+	sign_in.create_session(&alice).await.unwrap();
+	users.delete(&alice).await.unwrap();
+	let error = users.disable_two_factor_without_proof(&mut alice).await;
+	assert!(
+		matches!(error, Err(IdentityError::UserNotFound)),
+		"{error:?}"
+	);
+}
+
+/// A caller who is told that a change failed must not store it with the next one (IMP-3).
+#[tokio::test]
+async fn a_change_that_fails_leaves_the_callers_copy_alone() {
+	let db = db!(migrated());
+	let working = sign_in(&db.second_pool().await);
+	let working = working.identity_manager();
+	let mut alice = UserAccount::<String>::create("alice");
+	alice.email = Some("alice@example.com".into());
+	alice.phone_number = Some("555-0100".into());
+	working.create(&mut alice, PASSWORD).await.unwrap();
+	let before = alice.clone();
+
+	let broken = sign_in(&db.pool);
+	let broken = broken.identity_manager();
+	db.pool.close().await;
+	let user = &mut alice;
+	for result in [
+		broken.set_password(user, OTHER_PASSWORD).await,
+		broken.remove_password(user).await,
+		broken.set_user_name(user, None).await,
+		broken.set_email(user, None).await,
+		broken.set_phone_number(user, None).await,
+		broken.update_security_stamp(user).await,
+		broken.set_lockout_enabled(user, false).await,
+		broken.confirm_email_without_proof(user).await,
+	] {
+		assert!(matches!(result, Err(IdentityError::Store(_))), "{result:?}");
+	}
+	assert_eq!(alice, before);
+
+	working.set_lockout_enabled(&mut alice, true).await.unwrap();
+	let stored = working.find_by_id(&alice.id).await.unwrap().unwrap();
+	assert_eq!(stored.password_hash, before.password_hash);
+	assert_eq!(stored.security_stamp, before.security_stamp);
+
+	// The same when the database answers, but refuses.
+	let mut bob = UserAccount::<String>::create("bob");
+	working.create(&mut bob, PASSWORD).await.unwrap();
+	let before = bob.clone();
+	bob.email = Some("alice@example.com".into());
+	let edited = bob.clone();
+	let error = working.update(&mut bob).await.unwrap_err();
+	assert!(matches!(error, IdentityError::DuplicateEmail), "{error:?}");
+	assert_eq!(bob, edited);
+	let mut outdated = before.clone();
+	working.update_security_stamp(&mut outdated).await.unwrap();
+	let mut outdated = before.clone();
+	let error = working.set_password(&mut outdated, OTHER_PASSWORD).await;
+	assert!(matches!(error, Err(IdentityError::ConcurrencyFailure)));
+	assert_eq!(outdated, before);
 }

@@ -61,7 +61,7 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 	let app = axum_auth::app(db.pool.clone(), |address, mail| {
 		let (reset, token) = match mail {
 			axum_auth::Mail::ConfirmAddress(_, token) => (false, token),
-			axum_auth::Mail::ResetPassword(token) => (true, token),
+			axum_auth::Mail::ResetPassword(_, token) => (true, token),
 		};
 		let mail = (reset, address.to_owned(), token.expose().to_owned());
 		MAIL.lock().unwrap().push(mail);
@@ -183,16 +183,16 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 	assert_eq!(mail.len(), 1);
 	assert!(mail[0].0);
 	assert_eq!(mail[0].1, "alice@example.com");
-	let reset = |email: &str, token: &str| {
-		let body = json!({"email": email, "token": token, "password": third});
+	let reset = |user: &str, token: &str| {
+		let body = json!({"user_id": user, "token": token, "password": third});
 		let app = app.clone();
 		async move { call(&app, "POST", "/password/reset", None, body).await }
 	};
 	let refused = (401, "invalid credentials".into());
-	assert_eq!(reset("alice@example.com", "wrong").await, refused);
-	assert_eq!(reset("nobody@example.com", &mail[0].2).await, refused);
-	assert_eq!(reset("alice@example.com", &mail[0].2).await.0, 204);
-	assert_eq!(reset("alice@example.com", &mail[0].2).await, refused);
+	assert_eq!(reset(id, "wrong").await, refused);
+	assert_eq!(reset("nobody", &mail[0].2).await, refused);
+	assert_eq!(reset(id, &mail[0].2).await.0, 204);
+	assert_eq!(reset(id, &mail[0].2).await, refused);
 	assert_eq!(
 		call(&app, "GET", "/me", Some(token), Value::Null).await.0,
 		401

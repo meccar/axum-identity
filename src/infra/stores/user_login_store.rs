@@ -3,7 +3,7 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey, TextColumn, TextLimit};
 use crate::core::abstractions::user_login_store::UserLoginStore;
 use crate::core::entities::{UserLogin, UserLoginKey};
 use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
@@ -31,6 +31,30 @@ where
 			.bind("provider_key", self.provider_key.clone())
 			.bind("provider_display_name", self.provider_display_name.clone())
 			.bind("user_id", self.user_id.clone());
+	}
+	fn texts(&self) -> Vec<TextColumn<'_>> {
+		vec![
+			(
+				"login_provider",
+				Some(self.login_provider.as_str().into()),
+				TextLimit::PROVIDER,
+			),
+			(
+				"provider_key",
+				Some(self.provider_key.as_str().into()),
+				TextLimit::NAME,
+			),
+			(
+				"provider_display_name",
+				Some(self.provider_display_name.as_str().into()),
+				TextLimit::NAME,
+			),
+			(
+				"user_id",
+				Some(self.user_id.to_string().into()),
+				TextLimit::ID,
+			),
+		]
 	}
 }
 
@@ -101,6 +125,10 @@ where
 		login_provider: &str,
 		provider_key: &str,
 	) -> Result<Option<UserLogin<TId>>, Self::Error> {
+		// No login can have one, and PostgreSQL would fail.
+		if login_provider.contains('\0') || provider_key.contains('\0') {
+			return Ok(None);
+		}
 		let mut q = sqlx::QueryBuilder::<DB>::new(format!(
 			"SELECT {} FROM {} WHERE login_provider = ",
 			UserLogin::<TId>::COLUMNS.join(", "),

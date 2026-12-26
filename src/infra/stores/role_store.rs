@@ -4,7 +4,7 @@ use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::role_store::RoleStore;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::sql_entity::{SqlEntity, TextColumn, TextLimit};
 use crate::core::entities::Role;
 use crate::infra::helpers::sql_entity::ColumnBinder;
 use crate::infra::stores::BaseStore;
@@ -30,6 +30,26 @@ where
 			.bind("normalized_name", self.normalized_name.clone())
 			.bind("concurrency_stamp", self.concurrency_stamp.clone());
 	}
+	fn texts(&self) -> Vec<TextColumn<'_>> {
+		vec![
+			("id", Some(self.id.to_string().into()), TextLimit::ID),
+			(
+				"name",
+				self.name.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"normalized_name",
+				self.normalized_name.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+			(
+				"concurrency_stamp",
+				self.concurrency_stamp.as_deref().map(Into::into),
+				TextLimit::NAME,
+			),
+		]
+	}
 }
 
 pub type SqlRoleStore<DB, TId> = BaseStore<DB, Role<TId>>;
@@ -47,6 +67,6 @@ where
 	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn find_by_name(&self, name: &str) -> Result<Option<Role<TId>>, Self::Error> {
-		self.find_one_by("normalized_name", name).await
+		self.find_one_by_text("normalized_name", name).await
 	}
 }

@@ -55,7 +55,8 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 
 	/// Checks whether a user may sign in without a password, for example after an external login.
 	///
-	/// Decides on the stored user, not on `user`.
+	/// Decides on the stored user, not on `user`. This starts no session, and `is_persistent` has no
+	/// effect: use `SessionStart::persistent`.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::UserNotFound`] if the user is gone,

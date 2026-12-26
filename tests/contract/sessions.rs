@@ -6,7 +6,9 @@ use axum_identity::{
 	UserAccount,
 };
 
-use crate::common::{OTHER_PASSWORD, PASSWORD, SignIn, Users, db, migrated, sign_in, sign_in_with};
+use crate::common::{
+	OTHER_PASSWORD, PASSWORD, SignIn, Users, db, migrated, set_two_factor, sign_in, sign_in_with,
+};
 
 async fn register(sign_in: &SignIn) -> UserAccount<String> {
 	let mut user = UserAccount::<String>::create("alice");
@@ -33,10 +35,7 @@ async fn only_an_accepted_sign_in_returns_the_user() {
 		assert_eq!(refused.result, SignInResult::InvalidCredentials);
 		assert_eq!(refused.user, None);
 	}
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	let half = sign_in.authenticate("alice", PASSWORD, true).await.unwrap();
 	assert_eq!(half.result, SignInResult::RequiresTwoFactor);
 	assert_eq!(half.user, users.find_by_id(&alice.id).await.unwrap());

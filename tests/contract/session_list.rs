@@ -229,12 +229,10 @@ async fn something_sensitive_needs_a_fresh_proof() {
 	let users = sign_in.identity_manager();
 	alice = users.find_by_id(&alice.id).await.unwrap().unwrap();
 	assert_eq!(alice.email.as_deref(), Some("new@example.com"));
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
-	let both = || SessionStart::new([AuthMethod::Password, AuthMethod::SecondFactor]);
-	let token = sign_in.create_session_with(&alice, both()).await.unwrap();
+	let token = start(&sign_in, &alice).await;
+	run(&db, "UPDATE user_accounts SET two_factor_enabled = TRUE").await;
+	refused(&token, "without a second factor").await;
+	run(&db, "UPDATE security_tokens SET auth_methods = 'pwd mfa'").await;
 	let user = sign_in.find_recently_authenticated_user(token.expose());
 	assert!(user.await.is_ok());
 	let token = sign_in.confirm_password(token.expose(), PASSWORD).await;
@@ -302,6 +300,26 @@ async fn changing_the_email_address_keeps_only_this_session() {
 	assert!(matches!(error, Err(IdentityError::ConcurrencyFailure)));
 	// The change is no proof of its own.
 	assert_eq!(ids(&sign_in, &changed).await.len(), 1);
+}
+
+/// Without the check beforehand, as when someone takes the address right after it.
+#[tokio::test]
+async fn an_address_taken_meanwhile_is_reported_as_taken() {
+	let db = db!(migrated());
+	let mut options = IdentityOptions::default();
+	options.user.require_unique_email = false;
+	let sign_in = sign_in_with(&db.pool, options);
+	let alice = register(&sign_in, "alice").await;
+	register(&sign_in, "bob").await;
+	let token = start(&sign_in, &alice).await;
+	let error = sign_in
+		.change_email(token.expose(), "bob@example.com")
+		.await;
+	assert!(
+		matches!(error, Err(IdentityError::DuplicateEmail)),
+		"{error:?}"
+	);
+	assert!(is_live(&sign_in, &token).await);
 }
 
 /// What the store has to refuse by itself, because the manager checked it earlier.

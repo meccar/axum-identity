@@ -1,5 +1,6 @@
 const $ = (id) => document.getElementById(id);
 let csrfToken = "";
+let staySignedIn = false;
 
 // The browser adds the cookie by itself. No script can read it.
 async function call(method, path, body) {
@@ -18,6 +19,7 @@ async function explain(response) {
 async function show(message = "") {
 	const response = await call("GET", "/me");
 	$("login").hidden = response.ok;
+	$("code").hidden = true;
 	$("account").hidden = !response.ok;
 	$("message").textContent = message;
 	if (!response.ok) return;
@@ -25,6 +27,13 @@ async function show(message = "") {
 	csrfToken = me.csrf_token;
 	$("name").textContent = me.user_name;
 	$("email").textContent = me.email ?? "no email address";
+	$("two-factor-status").textContent = me.two_factor
+		? `On. ${me.recovery_codes_left} recovery codes left.`
+		: "Off.";
+	$("current-code").hidden = !me.two_factor;
+	for (const button of $("two-factor").querySelectorAll("button")) {
+		button.hidden = !me.two_factor && button.value !== "enroll";
+	}
 	const sessions = await (await call("GET", "/sessions")).json();
 	$("sessions").replaceChildren(...sessions.map(sessionItem));
 }
@@ -53,13 +62,74 @@ $("login").onsubmit = async (event) => {
 	event.preventDefault();
 	const input = Object.fromEntries(new FormData(event.target));
 	input.stay_signed_in = "stay_signed_in" in input;
-	if (await act("POST", "/login", input, "Signed in.")) event.target.reset();
+	const response = await call("POST", "/login", input);
+	if (response.status === 202) {
+		staySignedIn = input.stay_signed_in;
+		event.target.reset();
+		$("login").hidden = true;
+		$("code").hidden = false;
+		$("message").textContent = "";
+		return;
+	}
+	await show(response.ok ? "Signed in." : await explain(response));
+	if (response.ok) event.target.reset();
 };
+$("code").onsubmit = async (event) => {
+	event.preventDefault();
+	const input = Object.fromEntries(new FormData(event.target));
+	input.stay_signed_in = staySignedIn;
+	const response = await call("POST", "/login/code", input);
+	event.target.reset();
+	if (response.ok) return show("Signed in.");
+	// The server does not say whether another code can help: after five, start again.
+	$("message").textContent = `${await explain(response)}. Try the next code, or reload the page.`;
+};
+$("two-factor").onsubmit = async (event) => {
+	event.preventDefault();
+	const action = event.submitter.value;
+	const { password, code } = Object.fromEntries(new FormData(event.target));
+	event.target.reset();
+	$("confirm").hidden = $("recovery").hidden = true;
+	let response = await call("POST", "/password/confirm", { password });
+	if (!response.ok) return show(await explain(response));
+	await show();
+	response = await call("POST", `/two-factor/${action}`, { code: code || null });
+	if (!response.ok) return show(await explain(response));
+	if (action === "disable") return show("Two-factor sign-in is off.");
+	const result = await response.json();
+	if (action === "recovery-codes") return showRecoveryCodes(result);
+	$("secret").textContent = result.secret;
+	$("link").href = result.link;
+	$("confirm").hidden = false;
+};
+$("confirm").onsubmit = async (event) => {
+	event.preventDefault();
+	const input = Object.fromEntries(new FormData(event.target));
+	event.target.reset();
+	const response = await call("POST", "/two-factor/confirm", input);
+	if (!response.ok) return show(await explain(response));
+	$("confirm").hidden = true;
+	await showRecoveryCodes(await response.json());
+};
+async function showRecoveryCodes(codes) {
+	await show("Two-factor sign-in is on.");
+	$("recovery-codes").replaceChildren(
+		...codes.map((code) => {
+			const item = document.createElement("li");
+			item.textContent = code;
+			return item;
+		}),
+	);
+	$("recovery").hidden = false;
+}
 $("password").onsubmit = async (event) => {
 	event.preventDefault();
 	const input = Object.fromEntries(new FormData(event.target));
 	if (await act("POST", "/password/change", input, "Password changed.")) event.target.reset();
 };
-$("logout").onclick = () => act("POST", "/logout", null, "Signed out.");
+$("logout").onclick = () => {
+	$("confirm").hidden = $("recovery").hidden = true;
+	return act("POST", "/logout", null, "Signed out.");
+};
 
 show();

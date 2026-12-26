@@ -3,7 +3,10 @@ use std::error::Error;
 use super::identity_id::IdentityId;
 use crate::core::entities::UserRole;
 
-/// Abstraction for user-role management.
+/// Who has which role, by ID.
+///
+/// **Adding a role grants its rights, and nothing here checks who is asking.** Never take a
+/// [`UserRole`] from a request as it is.
 pub trait TUserRoleManager<TId: IdentityId>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 

@@ -14,12 +14,14 @@ use crate::core::abstractions::security::{
 use crate::core::abstractions::security_token_store::{
 	Contact, ContactConfirmation, NewSecurityToken, PasswordReset, SecurityTokenStore,
 };
+use crate::core::abstractions::sql_entity::TextLimit;
+use crate::core::abstractions::two_factor_store::{TwoFactorRemoval, TwoFactorStore};
 use crate::core::abstractions::user_account_store::{
 	AdministratorLockout, FailedAccess, UserAccountStore,
 };
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
-use crate::core::normalization::normalize;
+use crate::core::normalization::{LONGEST_LOOKUP, normalize};
 use crate::core::security_token::{SecretToken, TokenPurpose, hash_token, hash_token_about};
 use crate::infra::security::Argon2PasswordHasher;
 
@@ -253,12 +255,28 @@ where
 		self.save(user, Some(contact)).await
 	}
 
-	/// Saves the user as [`TIdentityManager::update`] describes, and confirms `confirm`.
-	async fn save(
+	/// Makes a change and saves it. If that fails, or is given up, the caller's copy stays as it was:
+	/// otherwise the next save would store what the caller believes has failed.
+	async fn change(
 		&self,
 		user: &mut UserAccount<TId>,
+		change: impl FnOnce(&mut UserAccount<TId>) + Send,
+	) -> Result<(), IdentityError<TStore::Error>> {
+		let mut changed = user.clone();
+		change(&mut changed);
+		self.save(&mut changed, None).await?;
+		*user = changed;
+		Ok(())
+	}
+
+	/// Saves the user as [`TIdentityManager::update`] describes, and confirms `confirm`. Changes the
+	/// caller's copy only on success.
+	async fn save(
+		&self,
+		caller: &mut UserAccount<TId>,
 		confirm: Option<Contact>,
 	) -> Result<(), IdentityError<TStore::Error>> {
+		let mut user = caller.clone();
 		let Some(stored) = self.find_by_id(&user.id).await? else {
 			return Err(IdentityError::UserNotFound);
 		};
@@ -277,6 +295,8 @@ where
 		let new_phone = user.phone_number != stored.phone_number;
 		if (user.email_confirmed && !stored.email_confirmed && !new_email)
 			|| (user.phone_number_confirmed && !stored.phone_number_confirmed && !new_phone)
+			// Only `TwoFactorManager` may, after checking a code.
+			|| user.two_factor_enabled != stored.two_factor_enabled
 		{
 			return Err(IdentityError::NotAllowed);
 		}
@@ -297,10 +317,7 @@ where
 			}
 			user.normalized_user_name = None;
 		}
-		let new_two_factor = user.two_factor_enabled != stored.two_factor_enabled;
-		if (new_name || new_email || new_phone || new_two_factor)
-			&& user.security_stamp == stored.security_stamp
-		{
+		if (new_name || new_email || new_phone) && user.security_stamp == stored.security_stamp {
 			user.security_stamp = Some(Ulid::generate().to_string());
 		}
 		let read_stamp = user.concurrency_stamp.replace(Ulid::generate().to_string());
@@ -310,23 +327,20 @@ where
 		if let Some(email) = &user.email {
 			user.normalized_email = Some(self.normalize_email(email));
 		}
-		// Not before: an error above must not leave the caller with a confirmed copy.
-		let flags = (user.email_confirmed, user.phone_number_confirmed);
 		match confirm {
 			Some(Contact::Email) => user.email_confirmed = true,
 			Some(Contact::Phone) => user.phone_number_confirmed = true,
 			None => {}
 		}
 		let store = self.manager.store();
-		let result = store.update_if_unchanged(user, read_stamp.as_deref()).await;
-		if matches!(result, Ok(true)) {
-			return Ok(());
-		}
-		// Not written, so the caller's copy must not look current.
-		user.concurrency_stamp = read_stamp;
-		(user.email_confirmed, user.phone_number_confirmed) = flags;
-		if let Err(error) = result {
-			return Err(self.duplicate_or(user, error).await);
+		let result = store.update_if_unchanged(&user, read_stamp.as_deref());
+		match result.await {
+			Ok(true) => {
+				*caller = user;
+				return Ok(());
+			}
+			Ok(false) => {}
+			Err(error) => return Err(self.duplicate_or(&user, error).await),
 		}
 		if self.find_by_id(&user.id).await?.is_some() {
 			Err(IdentityError::ConcurrencyFailure)
@@ -353,7 +367,7 @@ where
 		Ok(result != PasswordVerificationResult::Failed)
 	}
 
-	/// Like `TIdentityManager::hash_password`, without blocking the async runtime, and within the
+	/// Checks a new password against the policy and hashes it, on a blocking thread and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// # Errors
@@ -436,8 +450,8 @@ where
 		self.hashing.enter().map_err(Self::hashing_error)
 	}
 
-	/// Like `TIdentityManager::verify_password`, without blocking the async runtime, and within the
-	/// limit of `HashingOptions::max_concurrent`.
+	/// Checks a password against a hash, without blocking the async runtime, and within the limit of
+	/// `HashingOptions::max_concurrent`.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::PasswordHash`] if the check cannot be made, or
@@ -473,7 +487,7 @@ where
 			.map_err(Self::hashing_error)
 	}
 
-	/// Like `TIdentityManager::check_password`, without blocking the async runtime, and within the
+	/// Whether this is the password of the user, without blocking the async runtime, and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// To sign someone in, use [`SignInManager::authenticate`](crate::SignInManager::authenticate)
@@ -899,6 +913,53 @@ where
 	}
 }
 
+impl<TId, TStore, H> IdentityManager<TId, TStore, H>
+where
+	TId: IdentityId,
+	TStore: TwoFactorStore<TId>,
+	H: PasswordHasher + Clone + 'static,
+{
+	/// Turns two-factor off **without any proof**, and deletes the authenticator and the recovery
+	/// codes. The password alone is enough afterwards. Ends every session of the user.
+	///
+	/// Only for an administrator who has made sure who is asking, for example when a user has lost both
+	/// the authenticator and the recovery codes. Log it, and tell the user. If the password may be
+	/// known to someone else, set a new one first. Never offer it by mail: that would turn two factors
+	/// into one mailbox.
+	///
+	/// It works without the feature `mfa`, and also for a user whose two-factor setting comes from an
+	/// older version of this crate, which had no authenticators.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::SecurityStampMismatch`] if `user` is out of date,
+	/// [`IdentityError::UserNotFound`], or a store error.
+	pub async fn disable_two_factor_without_proof(
+		&self,
+		user: &mut UserAccount<TId>,
+	) -> Result<(), IdentityError<TStore::Error>> {
+		let old = user.security_stamp.clone();
+		let old = old.ok_or(IdentityError::SecurityStampMismatch)?;
+		let (security, concurrency) = (Ulid::generate(), Ulid::generate());
+		let (security, concurrency) = (security.to_string(), concurrency.to_string());
+		let removal = TwoFactorRemoval {
+			user_id: &user.id,
+			old_security_stamp: &old,
+			now: Self::seconds_since_epoch(),
+			security_stamp: &security,
+			concurrency_stamp: &concurrency,
+			session: None,
+		};
+		let removed = self.manager.store().remove_two_factor(removal).await;
+		if !removed.map_err(Self::store_error)? {
+			return Err(self.why_not_issued(&user.id).await?);
+		}
+		user.two_factor_enabled = false;
+		user.security_stamp = Some(security);
+		user.concurrency_stamp = Some(concurrency);
+		Ok(())
+	}
+}
+
 impl<TId, TStore, H> TIdentityManager<TId> for IdentityManager<TId, TStore, H>
 where
 	TId: IdentityId,
@@ -906,16 +967,6 @@ where
 	H: PasswordHasher + Clone + 'static,
 {
 	type StoreError = <TStore as Repository<UserAccount<TId>>>::Error;
-
-	fn verify_password(
-		&self,
-		password: &str,
-		password_hash: &str,
-	) -> Result<PasswordVerificationResult, IdentityError<Self::StoreError>> {
-		self.hasher()
-			.verify_password(password, password_hash)
-			.map_err(IdentityError::PasswordHash)
-	}
 
 	fn validate_password(&self, password: &str) -> Result<(), IdentityError<Self::StoreError>> {
 		let options = &self.options.password;
@@ -936,6 +987,8 @@ where
 			|| !user_name
 				.chars()
 				.all(|c| self.options.user.allowed_user_name_characters.contains(c))
+			|| !TextLimit::NAME.allows(user_name)
+			|| !TextLimit::NAME.allows(&self.normalize_user_name(user_name))
 		{
 			Err(IdentityError::InvalidUserName)
 		} else {
@@ -965,19 +1018,12 @@ where
 		normalize(email)
 	}
 
-	fn hash_password(&self, password: &str) -> Result<String, IdentityError<Self::StoreError>> {
-		self.validate_password(password)?;
-		self.hasher()
-			.hash_password(password)
-			.map_err(IdentityError::PasswordHash)
-	}
-
 	async fn create(
 		&self,
 		user: &mut UserAccount<TId>,
 		password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		if user.email_confirmed || user.phone_number_confirmed {
+		if user.email_confirmed || user.phone_number_confirmed || user.two_factor_enabled {
 			return Err(IdentityError::NotAllowed);
 		}
 		let user_name = user.user_name.clone().unwrap_or_default();
@@ -1016,21 +1062,6 @@ where
 		}
 	}
 
-	fn check_password(
-		&self,
-		user: &UserAccount<TId>,
-		password: &str,
-	) -> Result<bool, IdentityError<Self::StoreError>> {
-		if self.is_locked_out(user) {
-			return Err(IdentityError::LockedOut);
-		}
-		let Some(hash) = &user.password_hash else {
-			return Ok(false);
-		};
-		let result = self.hasher().verify_password(password, hash);
-		Ok(result.map_err(IdentityError::PasswordHash)? != PasswordVerificationResult::Failed)
-	}
-
 	fn has_password(&self, user: &UserAccount<TId>) -> bool {
 		user.password_hash.is_some()
 	}
@@ -1051,29 +1082,26 @@ where
 		user: &mut UserAccount<TId>,
 		user_name: Option<&str>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		match user_name {
-			None => {
-				user.user_name = None;
-				user.normalized_user_name = None;
-			}
+		let normalized = match user_name {
+			None => None,
 			Some(user_name) => {
 				self.validate_user_name(user_name)?;
 				let normalized = self.normalize_user_name(user_name);
-				if self
-					.manager
-					.store()
-					.find_by_name(&normalized)
-					.await
+				let found = self.manager.store().find_by_name(&normalized).await;
+				if found
 					.map_err(Self::store_error)?
 					.is_some_and(|other| other.id != user.id)
 				{
 					return Err(IdentityError::DuplicateUserName);
 				}
-				user.user_name = Some(user_name.to_owned());
-				user.normalized_user_name = Some(normalized);
+				Some(normalized)
 			}
-		}
-		self.update(user).await
+		};
+		self.change(user, |user| {
+			user.user_name = user_name.map(ToOwned::to_owned);
+			user.normalized_user_name = normalized;
+		})
+		.await
 	}
 
 	async fn change_password(
@@ -1103,22 +1131,32 @@ where
 		user: &mut UserAccount<TId>,
 		password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.password_hash = Some(self.hash_password_async(password).await?);
-		self.update_security_stamp(user).await
+		let hash = self.hash_password_async(password).await?;
+		self.change(user, |user| {
+			user.password_hash = Some(hash);
+			user.security_stamp = Some(Ulid::generate().to_string());
+		})
+		.await
 	}
 
 	async fn remove_password(
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.password_hash = None;
-		self.update_security_stamp(user).await
+		self.change(user, |user| {
+			user.password_hash = None;
+			user.security_stamp = Some(Ulid::generate().to_string());
+		})
+		.await
 	}
 
 	async fn find_by_name(
 		&self,
 		user_name: &str,
 	) -> Result<Option<UserAccount<TId>>, IdentityError<Self::StoreError>> {
+		if user_name.len() > LONGEST_LOOKUP {
+			return Ok(None);
+		}
 		let normalized = self.normalize_user_name(user_name);
 		let found = self.manager.store().find_by_name(&normalized).await;
 		// A row that `renormalize_users` has not reached yet may belong to another name.
@@ -1132,6 +1170,9 @@ where
 		&self,
 		email: &str,
 	) -> Result<Option<UserAccount<TId>>, IdentityError<Self::StoreError>> {
+		if email.len() > LONGEST_LOOKUP {
+			return Ok(None);
+		}
 		let normalized = self.normalize_email(email);
 		let found = self.manager.store().find_by_email(&normalized).await;
 		Ok(found.map_err(Self::store_error)?.filter(|user| {
@@ -1144,6 +1185,10 @@ where
 		&self,
 		user_id: &TId,
 	) -> Result<Option<UserAccount<TId>>, IdentityError<Self::StoreError>> {
+		// No ID has one. PostgreSQL would fail, and the ID can come from a request.
+		if user_id.to_string().contains('\0') {
+			return Ok(None);
+		}
 		self.manager
 			.store()
 			.find_by_id(user_id)
@@ -1174,33 +1219,30 @@ where
 		user: &mut UserAccount<TId>,
 		email: Option<&str>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		match email {
-			None => {
-				user.email = None;
-				user.normalized_email = None;
-				user.email_confirmed = false;
-			}
+		let normalized = match email {
+			None => None,
 			Some(email) => {
 				self.validate_email(email)?;
 				let normalized = self.normalize_email(email);
-				if self.options.user.require_unique_email
-					&& self
-						.manager
-						.store()
-						.find_by_email(&normalized)
-						.await
+				if self.options.user.require_unique_email {
+					let found = self.manager.store().find_by_email(&normalized).await;
+					if found
 						.map_err(Self::store_error)?
 						.is_some_and(|other| other.id != user.id)
-				{
-					return Err(IdentityError::DuplicateEmail);
+					{
+						return Err(IdentityError::DuplicateEmail);
+					}
 				}
-				user.email = Some(email.to_owned());
-				user.normalized_email = Some(normalized);
-				user.email_confirmed = false;
+				Some(normalized)
 			}
-		}
+		};
 		// This also renews the security stamp: a pending reset token may be in the old mailbox.
-		self.update(user).await
+		self.change(user, |user| {
+			user.email = email.map(ToOwned::to_owned);
+			user.normalized_email = normalized;
+			user.email_confirmed = false;
+		})
+		.await
 	}
 
 	async fn set_phone_number(
@@ -1208,26 +1250,21 @@ where
 		user: &mut UserAccount<TId>,
 		phone_number: Option<&str>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.phone_number = phone_number.map(ToOwned::to_owned);
-		user.phone_number_confirmed = false;
-		self.update(user).await
-	}
-
-	async fn set_two_factor_enabled(
-		&self,
-		user: &mut UserAccount<TId>,
-		enabled: bool,
-	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.two_factor_enabled = enabled;
-		self.update(user).await
+		self.change(user, |user| {
+			user.phone_number = phone_number.map(ToOwned::to_owned);
+			user.phone_number_confirmed = false;
+		})
+		.await
 	}
 
 	async fn update_security_stamp(
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.security_stamp = Some(Ulid::generate().to_string());
-		self.update(user).await
+		self.change(user, |user| {
+			user.security_stamp = Some(Ulid::generate().to_string());
+		})
+		.await
 	}
 
 	async fn access_failed(
@@ -1288,8 +1325,8 @@ where
 		user: &mut UserAccount<TId>,
 		enabled: bool,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.lockout_enabled = enabled;
-		self.update(user).await
+		self.change(user, |user| user.lockout_enabled = enabled)
+			.await
 	}
 
 	async fn set_lockout_end(

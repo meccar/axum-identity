@@ -39,7 +39,7 @@ where
 }
 
 /// Starts an update of one session, before `SET`. `t` is its alias.
-fn update_session<DB: Dialect>() -> QueryBuilder<DB> {
+pub(super) fn update_session<DB: Dialect>() -> QueryBuilder<DB> {
 	// PostgreSQL and SQLite want `AS`; MySQL accepts it.
 	QueryBuilder::new("UPDATE security_tokens AS t SET ")
 }
@@ -47,7 +47,7 @@ fn update_session<DB: Dialect>() -> QueryBuilder<DB> {
 /// Runs an update of one user and then one of a session, or neither if one of them matches no row.
 ///
 /// The user comes first, as everywhere: another order can deadlock on `MySQL`.
-async fn update_user_and_session<DB>(
+pub(super) async fn update_user_and_session<DB>(
 	pool: &Pool<DB>,
 	mut user: QueryBuilder<DB>,
 	mut session: QueryBuilder<DB>,
@@ -91,11 +91,12 @@ pub(super) fn push_current_user<'a, DB, TId>(
 
 /// Limits an update of session `t` to the one with this token, if it is live and belongs to the
 /// user of [`push_current_user`].
-fn push_session_of<'a, DB, TId>(
+pub(super) fn push_session_of<'a, DB, TId>(
 	q: &mut QueryBuilder<DB>,
 	user_id: &TId,
 	security_stamp: &'a str,
 	token_hash: &'a str,
+	purpose: TokenPurpose,
 	now: i64,
 ) where
 	DB: Dialect,
@@ -107,7 +108,75 @@ fn push_session_of<'a, DB, TId>(
 		.push_bind(user_id.clone())
 		.push(" AND t.security_stamp = ")
 		.push_bind(security_stamp);
-	push_token(q, token_hash, SESSION, now);
+	push_token(q, token_hash, purpose, now);
+}
+
+/// Stores a session, or a challenge that can become one.
+pub(super) fn insert_session<'a, DB, TId>(
+	session: &NewSession<'a, TId>,
+	purpose: TokenPurpose,
+) -> QueryBuilder<DB>
+where
+	DB: Dialect,
+	TId: DbId<DB>,
+	&'a str: Encode<'a, DB> + Type<DB>,
+	Option<&'a str>: Encode<'a, DB> + Type<DB>,
+	i64: Encode<'a, DB> + Type<DB>,
+	Option<i64>: Encode<'a, DB> + Type<DB>,
+{
+	// Selecting from the user checks the stamp in the same statement as the insert.
+	let mut q = QueryBuilder::<DB>::new(
+		"INSERT INTO security_tokens (token_hash, user_id, purpose, security_stamp, \
+		 created_at, expires_at, session_id, authenticated_at, auth_methods, idle_expires_at) \
+		 SELECT ",
+	);
+	q.push_bind(session.token_hash)
+		.push(", id, ")
+		.push_bind(purpose.as_str())
+		.push(", security_stamp, ")
+		.push_bind(session.created_at)
+		.push(", ")
+		.push_bind(session.expires_at)
+		.push(", ")
+		.push_bind(session.session_id)
+		.push(", ")
+		.push_bind(session.authenticated_at)
+		.push(", ")
+		.push_bind(session.auth_methods)
+		.push(", ")
+		.push_bind(session.idle_expires_at)
+		.push(" FROM user_accounts WHERE id = ")
+		.push_bind(session.user_id.clone())
+		.push(" AND security_stamp = ")
+		.push_bind(session.security_stamp);
+	q
+}
+
+/// Finds a live session or challenge with its owner.
+pub(super) fn select_session<'a, DB, TId>(
+	token_hash: &'a str,
+	purpose: TokenPurpose,
+	now: i64,
+) -> QueryBuilder<DB>
+where
+	DB: Dialect,
+	TId: DbId<DB>,
+	UserAccount<TId>: SqlEntity<DB>,
+	&'a str: Encode<'a, DB> + Type<DB>,
+	i64: Encode<'a, DB> + Type<DB>,
+{
+	let columns: Vec<_> = UserAccount::<TId>::COLUMNS
+		.iter()
+		.map(|column| format!("u.{column}"))
+		.collect();
+	let mut q = QueryBuilder::<DB>::new(format!(
+		"SELECT {}, t.session_id, t.authenticated_at, t.auth_methods, t.idle_expires_at, \
+		 t.expires_at FROM user_accounts u, security_tokens t WHERE {LIVE}",
+		columns.join(", ")
+	));
+	push_token(&mut q, token_hash, purpose, now);
+	push_not_locked(&mut q, now);
+	q
 }
 
 impl<DB, TId> SessionStore<TId> for BaseStore<DB, UserAccount<TId>>
@@ -130,31 +199,7 @@ where
 	<DB as Database>::QueryResult: RowsAffected,
 {
 	async fn issue_session(&self, session: NewSession<'_, TId>) -> Result<bool, sqlx::Error> {
-		// Selecting from the user checks the stamp in the same statement as the insert.
-		let mut q = QueryBuilder::<DB>::new(
-			"INSERT INTO security_tokens (token_hash, user_id, purpose, security_stamp, \
-			 created_at, expires_at, session_id, authenticated_at, auth_methods, idle_expires_at) \
-			 SELECT ",
-		);
-		q.push_bind(session.token_hash)
-			.push(", id, ")
-			.push_bind(SESSION.as_str())
-			.push(", security_stamp, ")
-			.push_bind(session.created_at)
-			.push(", ")
-			.push_bind(session.expires_at)
-			.push(", ")
-			.push_bind(session.session_id)
-			.push(", ")
-			.push_bind(session.authenticated_at)
-			.push(", ")
-			.push_bind(session.auth_methods)
-			.push(", ")
-			.push_bind(session.idle_expires_at)
-			.push(" FROM user_accounts WHERE id = ")
-			.push_bind(session.user_id.clone())
-			.push(" AND security_stamp = ")
-			.push_bind(session.security_stamp);
+		let mut q = insert_session::<DB, TId>(&session, SESSION);
 		let result = q.build().execute(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
@@ -164,17 +209,7 @@ where
 		token_hash: &str,
 		now: i64,
 	) -> Result<Option<StoredSession<TId>>, sqlx::Error> {
-		let columns: Vec<_> = UserAccount::<TId>::COLUMNS
-			.iter()
-			.map(|column| format!("u.{column}"))
-			.collect();
-		let mut q = QueryBuilder::<DB>::new(format!(
-			"SELECT {}, t.session_id, t.authenticated_at, t.auth_methods, t.idle_expires_at, \
-			 t.expires_at FROM user_accounts u, security_tokens t WHERE {LIVE}",
-			columns.join(", ")
-		));
-		push_token(&mut q, token_hash, SESSION, now);
-		push_not_locked(&mut q, now);
+		let mut q = select_session::<DB, TId>(token_hash, SESSION, now);
 		q.build_query_as().fetch_optional(self.pool()).await
 	}
 
@@ -261,6 +296,7 @@ where
 			renewal.user_id,
 			renewal.security_stamp,
 			renewal.old_token_hash,
+			SESSION,
 			renewal.now,
 		);
 		update_user_and_session(self.pool(), user, session).await
@@ -294,6 +330,7 @@ where
 			change.user_id,
 			change.old_security_stamp,
 			change.old_token_hash,
+			SESSION,
 			change.now,
 		);
 		update_user_and_session(self.pool(), user, session).await
@@ -328,6 +365,7 @@ where
 			change.user_id,
 			change.old_security_stamp,
 			change.old_token_hash,
+			SESSION,
 			change.now,
 		);
 		update_user_and_session(self.pool(), user, session).await
@@ -365,6 +403,10 @@ where
 		user_id: &TId,
 		session_id: &str,
 	) -> Result<bool, sqlx::Error> {
+		// No session has one, and PostgreSQL would fail.
+		if session_id.contains('\0') {
+			return Ok(false);
+		}
 		// Deleted by primary key, because another condition can deadlock on `MySQL`. The session can get
 		// a new token in between, so look again until it is gone.
 		loop {
