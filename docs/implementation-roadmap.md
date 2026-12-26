@@ -1,6 +1,6 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-09, R-10, R-13, R-14, R-18 and R-20. No critical finding is open, and the only high ones left are IMP-3, API design and missing features. **Next:** the rest of R-09.
+**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-09, R-10, R-13, R-14, R-18 and R-20. No critical finding is open, and the only high ones left are about API design (R-16 to R-19) and missing features. R-15 is done as well. [What blocks a release](release-readiness-audit.md).
 
 The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules". The work requests titled "R-10" cover SEC-3 and SEC-9, and then SEC-7, SEC-8, SEC-10 and SEC-18, but not IMP-5.
 
@@ -41,10 +41,10 @@ These change the design, so they are the maintainer's to make. Each has a recomm
 | --- | --- | --- | --- |
 | D1 | Type of `lockout_end` | Implemented as recommended, open to change until release: `Option<i64>` epoch seconds in `BIGINT` | R-05 |
 | D2 | Keep `require_unique_email = false`? | Remove the option. Supporting it means dropping the unique index, and email lookup becomes ambiguous | R-09 |
-| D3 | Support `Uuid` IDs? | Remove until tested on every backend; add back later without breaking anyone | R-15 |
+| D3 | Support `Uuid` IDs? | **Decided:** removed. A host type that stores them as text works | R-15 |
 | D4 | Keep the `T*` manager traits? | Remove them and use inherent methods. This changes a project convention | R-16 |
 | D5 | How managers reach several stores | Decide between one combined store and a service that composes them. Role names and the principal need user, role and claim stores together | R-16 |
-| D7 | Exact IDs on MySQL (DB-17)? | Decide before the first release. For new databases the first migration could create them exact. For existing ones, hosts with foreign keys to these tables would have to drop those first | R-15 |
+| D7 | Exact IDs on MySQL (DB-17)? | **Decided:** exact from the first migration, because nothing is released. [Existing databases](upgrading.md#ids-on-mysql) are moved | R-15 |
 | D6 | Refresh tokens in 0.1? | Defer. Sessions already work as bearer tokens, and can be revoked | R-26 |
 
 ## Order and dependencies
@@ -170,20 +170,20 @@ Planned as a small item that would switch password reset off until R-20. Extende
 **Severity:** High · **Complexity:** M · **Depends on:** R-06, D2 · **Closes:** IMP-2, IMP-3, IMP-4, SEC-8, SEC-12, part of SEC-7
 
 - [x] `update` applies the same validation and confirmation rules as the setters. Removing an email frees the address.
-- [ ] After any failed method, the caller's `UserAccount` equals its earlier value (tested with a store that rejects writes).
+- [x] After any failed method, the caller's `UserAccount` equals its earlier value.
 - [x] Changing the name or phone rotates the security stamp, as email and two-factor do.
 - [x] Confirming a missing email or phone returns an error.
 - [x] The managers use `PasswordValidator`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
 - [ ] The same for `LookupNormalizer`.
 - [x] Password length counts characters and has a maximum.
-- [ ] User names have a maximum length.
+- [x] User names have a maximum length.
 - [x] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
 
 ### R-10: Sign-in hardening (main part done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10 and SEC-18 (done), IMP-5
 
-Hashing runs on blocking threads with a limit. `check_password` and the other synchronous methods stay, but are deprecated in favour of the `_async` ones. Making the trait methods async is left to R-16.
+Hashing runs on blocking threads with a limit. The synchronous `check_password`, `hash_password` and `verify_password` are gone.
 
 - [x] Every refused sign-in runs exactly one password hash, including unknown users and users with no password (checked with a counting hasher).
 - [x] `NotAllowed` is returned only after a correct password, and never during a lockout.
@@ -191,10 +191,10 @@ Hashing runs on blocking threads with a limit. `check_password` and the other sy
 - [x] No manager method hashes on an async thread or holds a connection meanwhile, and dropped requests count towards the limit.
 - [x] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers. Measured: 14 to 21 ms, before the change 134 to 194 ms. On an overloaded machine it was up to 60 ms, before 436 ms.
 - [x] A weak legacy hash is upgraded even if its password fails the current policy.
-- [x] A damaged hash is an error in `verify_password`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
+- [x] A damaged hash is an error in `verify_password_async`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
 - [x] Argon2 and bcrypt settings outside safe limits are rejected (SEC-18).
 - [x] A hash is replaced only if a new one is stronger, with either hasher (SEC-10).
-- [ ] A hash in a format the hasher does not support is an error in `verify_password` too (IMP-5).
+- [ ] A hash in a format the hasher does not support is an error in `verify_password_async` too (IMP-5).
 
 ### R-11: Ownership checks on removal (done)
 
@@ -207,8 +207,6 @@ Hashing runs on blocking threads with a limit. `check_password` and the other sy
 ### R-12: Schema corrections (done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-04 · **Closes:** DB-5, DB-9, DB-10, DB-13
-
-IDs on MySQL stay as they are: see D7.
 
 - [x] "Admin" and "ADMIN" cannot both exist, and either finds the role, on every backend.
 - [x] Login keys `aBc` and `ABC` can belong to different users, and `JOSE` does not find `JOSÉ`.
@@ -226,20 +224,20 @@ Composite keys are done. What is left is API-7: bulk operations and paging are s
 - [x] A second `set_token` for the same key replaces the value.
 - [ ] A custom user store needs no more than six methods, plus those R-06 adds.
 
-### R-14: Safe upserts and limits
+### R-14: Safe upserts and limits (done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-12, R-13 · **Closes:** DB-6 (done), DB-16
 
 - [x] An upsert never changes a row other than the one matched by the named columns, on every backend.
-- [ ] Values that are too long are rejected by the managers with the same error everywhere.
-- [ ] Repeated keys in one batch give the same result on every backend.
-- [ ] A bulk insert of 16,000 rows of 1 KB succeeds on MySQL with a 4 MB packet limit.
+- [x] Values that are too long are rejected with the same error everywhere.
+- [x] Repeated keys in one batch give the same result on every backend.
+- [x] A batch larger than MySQL's largest packet succeeds: tried with 72 MB and a limit of 64 MB.
 
-### R-15: Resolve `Uuid` support
+### R-15: Resolve `Uuid` support (done)
 
 **Severity:** Medium · **Complexity:** S to remove, M to support · **Depends on:** R-01, D3 · **Closes:** DB-7
 
-- [ ] Either `Uuid` passes the whole contract suite on every backend, or it does not compile as an ID.
+- [x] Either `Uuid` passes the whole contract suite on every backend, or it does not compile as an ID.
 
 ## Milestone 3: Stable API
 
@@ -252,7 +250,7 @@ These break callers, so they belong before the first published release.
 - [ ] No public manager can create a user without validation and normalization.
 - [ ] Register and sign-in need no trait imports (if D4 is accepted).
 - [ ] The chosen design lets one service read a user's roles and claims.
-- [ ] `examples/basic.rs` registers a user and signs in.
+- [x] `examples/basic.rs` registers a user and signs in.
 
 ### R-17: A builder that builds
 
@@ -268,7 +266,8 @@ These break callers, so they belong before the first published release.
 
 - [x] Of two simultaneous registrations with one name, exactly one succeeds and the other gets `DuplicateUserName` (409).
 - [ ] A weak password returns 400 with a stable code for each failed rule.
-- [ ] Error enums are `#[non_exhaustive]`, and store errors keep their source.
+- [x] Error enums are `#[non_exhaustive]`.
+- [ ] Store errors keep their source.
 - [ ] Adding a password when one exists has its own error.
 
 ### R-19: Deliberate public surface
@@ -313,15 +312,15 @@ Uses the tokens of R-08, with new purposes.
 
 - [x] The principal holds the ID, name, email, roles and claims, and never the password hash.
 
-### R-24: Cookie sessions
+### R-24: Cookie sessions (done in M2)
 
 **Severity:** Critical (missing) · **Complexity:** L · **Depends on:** R-07, R-10, R-17, R-23
 
-- [ ] Sign-in sets an `HttpOnly`, `Secure`, `SameSite` cookie, and state-changing requests are protected against CSRF.
+- [x] Sign-in sets an `HttpOnly`, `Secure`, `SameSite` cookie, and state-changing requests are protected against CSRF.
 - [x] Sign-out makes a session unusable, and a changed or expired token gives 401.
 - [x] Changing the password ends all sessions at once.
 - [x] A session can end after a time without use.
-- [ ] `is_persistent` takes effect.
+- [x] A user can stay signed in: `SessionStart::persistent`. `TSignInManager::sign_in` starts no session, so its `is_persistent` still has no effect.
 - [x] `RequiresTwoFactor` never creates a session.
 - [x] An extractor gives handlers the current user.
 
@@ -349,7 +348,7 @@ Uses the tokens of R-08, with new purposes.
 
 | Item | Complexity | Depends on | Main acceptance test |
 | --- | --- | --- | --- |
-| TOTP, recovery codes, remembered device, and a token for the state between password and code | L | R-13, R-24 | RFC 6238 examples pass; no code works twice; wrong codes count toward lockout |
+| ~~TOTP, recovery codes, and a token for the state between password and code~~ (done as [W-12](mfa-design.md); no remembered device) | L | R-13, R-24 | RFC 6238 examples pass; no code works twice; wrong codes have limits of their own |
 | External login (OAuth/OIDC) | L | R-12, R-24, creating users without a password | Bad state is rejected; accounts are never linked by email alone |
 | Role claims | M | R-23 | A role's claims appear in the principal on every backend |
 | Phone number change by code | M | R-20 | A code works once, for one number |
@@ -373,4 +372,4 @@ Six agents audited separately. The serious new findings were then reproduced wit
 
 Resting on one agent's run: SEC-9, SEC-10, SEC-18, IMP-3, IMP-5, DB-15, DB-16 and the mutation results. Findings marked "by reading" were not run.
 
-Not covered: MariaDB, older database versions, sign-in and lockout on PostgreSQL (blocked by DB-1), and ASP.NET Core Identity's own documentation, which was compared from memory.
+Not covered: MariaDB, older database versions, and ASP.NET Core Identity's own documentation, which was compared from memory.

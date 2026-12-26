@@ -9,7 +9,8 @@ use axum_identity::{
 };
 
 use crate::common::{
-	PASSWORD, SignIn, TestDb, Users, db, migrated, real_result, sign_in, sign_in_with,
+	PASSWORD, SignIn, TestDb, Users, db, migrated, real_result, set_two_factor, sign_in,
+	sign_in_with,
 };
 
 fn now() -> i64 {
@@ -260,10 +261,7 @@ async fn a_password_alone_does_not_clear_failures_when_two_factor_is_on() {
 	let sign_in = sign_in(&db.pool);
 	let mut alice = register(&sign_in).await;
 	let users = sign_in.identity_manager();
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	for _ in 0..3 {
 		attempt(&sign_in, "wrong").await;
 	}
@@ -437,10 +435,7 @@ async fn turning_lockout_off_ends_an_automatic_lockout() {
 	options.lockout.enabled = false;
 	// With two-factor on, a sign-in leaves the lockout in place for the second half.
 	let users = strict.identity_manager();
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	let off = sign_in_with(&db.pool, options);
 	assert_eq!(
 		attempt(&off, PASSWORD).await,

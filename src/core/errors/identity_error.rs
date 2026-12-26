@@ -6,11 +6,12 @@
 ///     match error {
 ///         UserNotFound => 404,
 ///         Busy => 503,
-///         PasswordHash(_) | Store(_) => 500,
-///         PasswordMismatch | InvalidToken => 401,
+///         PasswordHash(_) | SecretProtection(_) | Store(_) => 500,
+///         PasswordMismatch | InvalidToken | InvalidCode => 401,
 ///         NotAllowed | LockedOut | ProofRequired => 403,
 ///         PasswordValidation(_) | InvalidUserName | InvalidEmail | InvalidPhoneNumber => 400,
-///         DuplicateUserName | DuplicateEmail | SecurityStampMismatch | ConcurrencyFailure => 409,
+///         DuplicateUserName | DuplicateEmail | SecurityStampMismatch | ConcurrencyFailure
+///         | TwoFactorNotSetUp => 409,
 ///     }
 /// }
 /// ```
@@ -43,9 +44,20 @@ pub enum IdentityError<E> {
 	NotAllowed,
 	#[error("invalid or expired token")]
 	InvalidToken,
+	/// The code of the second factor is wrong or used, or the authenticator accepts none at the moment.
+	#[error("invalid code")]
+	InvalidCode,
+	/// There is nothing to check a code against: two-factor is off, or no authenticator is waiting for
+	/// its first code, or that took too long.
+	#[error("two-factor is not set up")]
+	TwoFactorNotSetUp,
+	/// The secret of an authenticator could not be encrypted or decrypted, for example because its key
+	/// is missing. Nothing was counted.
+	#[error("protecting a secret failed: {0}")]
+	SecretProtection(String),
 	/// The user is signed in, but last proved who they are too long ago, in an unknown way, or without
-	/// the second factor that they have. Ask with `SignInManager::confirm_password`, or for a new
-	/// sign-in.
+	/// the second factor that they have. Ask with `SignInManager::confirm_password`, or, for
+	/// a user with two-factor on, `TwoFactorManager::confirm_identity`.
 	#[error("a fresh proof of identity is required")]
 	ProofRequired,
 	#[error("security stamp has changed")]

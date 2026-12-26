@@ -3,7 +3,7 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey, TextColumn, TextLimit};
 use crate::core::abstractions::user_role_store::UserRoleStore;
 use crate::core::entities::{UserRole, UserRoleKey};
 use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
@@ -22,6 +22,20 @@ where
 	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
 		b.bind("user_id", self.user_id.clone())
 			.bind("role_id", self.role_id.clone());
+	}
+	fn texts(&self) -> Vec<TextColumn<'_>> {
+		vec![
+			(
+				"user_id",
+				Some(self.user_id.to_string().into()),
+				TextLimit::ID,
+			),
+			(
+				"role_id",
+				Some(self.role_id.to_string().into()),
+				TextLimit::ID,
+			),
+		]
 	}
 }
 

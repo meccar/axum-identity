@@ -47,6 +47,10 @@ use crate::web::InvalidSetting;
 ///
 /// List only your own, by address or network (`10.0.0.0/8`). Whoever can connect from a listed
 /// address can claim to be anyone.
+///
+/// **Each of them has to add the address it was called from to the header, or replace the header.**
+/// One that passes it on unchanged lets every client choose its own address. In nginx, that takes
+/// `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`.
 #[derive(Debug, Clone, Default)]
 pub struct TrustedProxies {
 	networks: Vec<Network>,

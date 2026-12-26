@@ -1,6 +1,7 @@
 use crate::core::normalization::normalize;
 
-/// Normalizes usernames and email addresses before persistence and lookup.
+/// Normalizes user names and email addresses. The managers do not take one yet: they always work like
+/// [`UpperInvariantLookupNormalizer`].
 ///
 /// ```
 /// use axum_identity::core::abstractions::security::{LookupNormalizer, UpperInvariantLookupNormalizer};

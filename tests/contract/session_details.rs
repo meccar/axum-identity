@@ -17,7 +17,7 @@ use tokio::task::JoinSet;
 
 use crate::common::{
 	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated,
-	sign_in, sign_in_with,
+	set_two_factor, sign_in, sign_in_with,
 };
 
 async fn register(sign_in: &SignIn, name: &str) -> UserAccount<String> {
@@ -87,7 +87,6 @@ async fn a_session_says_when_and_how_the_user_signed_in() {
 	// Unknown stays unknown.
 	for token in [
 		sign_in.create_session(&alice).await,
-		sign_in.create_session_after_two_factor(&alice).await,
 		sign_in
 			.create_session_with(&alice, SessionStart::new([]))
 			.await,
@@ -101,19 +100,18 @@ async fn a_session_says_when_and_how_the_user_signed_in() {
 	}
 
 	let users = sign_in.identity_manager();
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	let error = sign_in.create_session_with(&alice, password()).await;
 	assert!(matches!(error, Err(IdentityError::NotAllowed)), "{error:?}");
-	let both = SessionStart::new([AuthMethod::Password, AuthMethod::SecondFactor]);
-	let token = sign_in.create_session_with(&alice, both).await.unwrap();
-	let session = info(&sign_in, &token).await.unwrap();
-	assert_eq!(
-		session.methods(),
-		Some(&[AuthMethod::Password, AuthMethod::SecondFactor][..])
-	);
+	// The host cannot claim a second factor, for nobody.
+	for on in [true, false] {
+		set_two_factor(&db.pool, &mut alice, on).await;
+		for method in [AuthMethod::SecondFactor, AuthMethod::RecoveryCode] {
+			let claimed = SessionStart::new([AuthMethod::Password, method]);
+			let error = sign_in.create_session_with(&alice, claimed).await;
+			assert!(matches!(error, Err(IdentityError::NotAllowed)), "{error:?}");
+		}
+	}
 
 	let stale = alice.clone();
 	users.update_security_stamp(&mut alice).await.unwrap();
@@ -480,9 +478,13 @@ async fn a_fresh_proof_renews_the_session_and_replaces_the_old_proof() {
 	let db = db!(migrated());
 	let sign_in = sign_in(&db.pool);
 	let alice = register(&sign_in, "alice").await;
-	let both = SessionStart::new([AuthMethod::Password, AuthMethod::SecondFactor]);
-	let old = sign_in.create_session_with(&alice, both).await.unwrap();
-	run(&db, "UPDATE security_tokens SET authenticated_at = 1").await;
+	let old = sign_in.create_session_with(&alice, password()).await;
+	let old = old.unwrap();
+	run(
+		&db,
+		"UPDATE security_tokens SET authenticated_at = 1, auth_methods = 'pwd mfa'",
+	)
+	.await;
 	let before = info(&sign_in, &old).await.unwrap();
 	assert_eq!(before.authenticated_at(), Some(1));
 	wrong(&sign_in, &old, 4).await;
@@ -592,8 +594,8 @@ async fn a_password_change_keeps_this_session_and_ends_the_others() {
 	let sign_in = idle_hour(&db);
 	let users = sign_in.identity_manager();
 	let mut alice = register(&sign_in, "alice").await;
-	let both = SessionStart::new([AuthMethod::Password, AuthMethod::SecondFactor]);
-	let old = sign_in.create_session_with(&alice, both).await.unwrap();
+	let old = sign_in.create_session_with(&alice, password()).await;
+	let old = old.unwrap();
 	let other = sign_in.create_session(&alice).await.unwrap();
 	let reset = users.generate_password_reset_token(&alice).await.unwrap();
 	let before = info(&sign_in, &old).await.unwrap();

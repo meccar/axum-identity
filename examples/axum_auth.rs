@@ -11,8 +11,9 @@
 //!
 //! Set `ADDRESS` to listen elsewhere, and `DATABASE_URL` to keep the data.
 //!
-//! Before using this for real, add TLS, and limit how often one IP address may call `/register`,
+//! Before using this for real, add TLS, limit how often one IP address may call `/register`,
 //! `/login`, `/email/confirm` and the `/password` routes, and call `delete_expired_tokens` once a day.
+//! `examples/browser_app.rs` shows rate limits, and sessions in cookies.
 
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
@@ -45,7 +46,8 @@ type SendMail = fn(address: &str, mail: Mail<'_>);
 pub(crate) enum Mail<'a> {
 	/// The link needs the user's ID as well.
 	ConfirmAddress(&'a str, &'a SecretToken),
-	ResetPassword(&'a SecretToken),
+	/// So does this one.
+	ResetPassword(&'a str, &'a SecretToken),
 }
 
 /// Only what a caller may choose. `UserAccount` cannot be used here: it is not `Deserialize`.
@@ -113,8 +115,7 @@ async fn login(
 		.await?;
 	let user = match (attempt.result, attempt.user) {
 		(SignInResult::Success, Some(user)) => user,
-		// Verify the second factor here, then call `create_session_with`
-		// and name both methods.
+		// `TwoFactorManager::start_challenge` begins the second step: see `browser_app.rs`.
 		(SignInResult::RequiresTwoFactor, _) => {
 			return Ok((StatusCode::FORBIDDEN, "second factor required").into_response());
 		}
@@ -203,7 +204,7 @@ async fn forgot_password(
 		if let Some(address) = &user.email
 			&& let Ok(token) = users.generate_password_reset_token(&user).await
 		{
-			(state.send_mail)(address, Mail::ResetPassword(&token));
+			(state.send_mail)(address, Mail::ResetPassword(&user.id, &token));
 		}
 	});
 	StatusCode::ACCEPTED
@@ -211,17 +212,18 @@ async fn forgot_password(
 
 #[derive(Deserialize)]
 struct NewPassword {
-	email: String,
+	user_id: String,
 	token: String,
 	password: String,
 }
 
+/// An ID instead of the address, for the same reason as in [`confirm_email`].
 async fn reset_password(
 	State(state): State<AppState>,
 	Json(input): Json<NewPassword>,
 ) -> Result<StatusCode, Error> {
 	let users = state.sign_in.identity_manager();
-	let user = users.find_by_email(&input.email).await?;
+	let user = users.find_by_id(&input.user_id).await?;
 	// The same error as for a wrong token.
 	let mut user = user.ok_or(IdentityError::InvalidToken)?;
 	users
@@ -274,7 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let app = app(pool, |address, mail| {
 		let (what, token) = match mail {
 			Mail::ConfirmAddress(user_id, token) => (format!("confirmation for {user_id}"), token),
-			Mail::ResetPassword(token) => ("reset".to_owned(), token),
+			Mail::ResetPassword(user_id, token) => (format!("reset for {user_id}"), token),
 		};
 		println!("{what}, to {address}: {}", token.expose());
 	});

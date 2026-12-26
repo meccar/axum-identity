@@ -202,7 +202,7 @@ async fn whatever_ends_a_session_ends_a_token_too() {
 	let db = db!(migrated());
 	let sign_in = sign_in(&db.pool);
 	let users = sign_in.identity_manager();
-	let changes: [(&str, Change); 4] = [
+	let changes: [(&str, Change); 3] = [
 		("name", |user| user.user_name.as_mut().unwrap().push('2')),
 		("email", |user| {
 			user.email = Some(format!("new{}", user.email.as_ref().unwrap()));
@@ -210,7 +210,6 @@ async fn whatever_ends_a_session_ends_a_token_too() {
 		("phone", |user| {
 			user.phone_number.as_mut().unwrap().push('2');
 		}),
-		("two-factor", |user| user.two_factor_enabled = true),
 	];
 	for contact in BOTH {
 		let mut alice = register(&sign_in, &format!("alice{contact:?}")).await;

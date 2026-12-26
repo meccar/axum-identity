@@ -15,6 +15,12 @@
 	<button>Sign in</button>
 </form>
 
+<form id="code" hidden>
+	<p><label>Code from your app, or a recovery code
+		<input name="code" autocomplete="one-time-code" required></label></p>
+	<button>Continue</button>
+</form>
+
 <main id="account" hidden>
 	<p>Signed in as <strong id="name"></strong>, <span id="email"></span></p>
 	<button id="logout">Sign out</button>
@@ -28,5 +34,25 @@
 		<p><label>New <input name="new" type="password" autocomplete="new-password" required></label></p>
 		<button>Change password</button>
 	</form>
+
+	<h2>Two-factor sign-in</h2>
+	<p id="two-factor-status"></p>
+	<form id="two-factor">
+		<p><label>Password <input name="password" type="password" autocomplete="current-password" required></label></p>
+		<p id="current-code"><label>Code from your app, or a recovery code
+			<input name="code" autocomplete="one-time-code"></label></p>
+		<button value="enroll">Set up an authenticator app</button>
+		<button value="recovery-codes">New recovery codes</button>
+		<button value="disable">Turn off</button>
+	</form>
+	<form id="confirm" hidden>
+		<p>Enter this key in your app: <code id="secret"></code> (<a id="link">open the app</a>)</p>
+		<p><label>First code <input name="code" autocomplete="one-time-code" required></label></p>
+		<button>Turn on</button>
+	</form>
+	<div id="recovery" hidden>
+		<p>Keep these recovery codes somewhere safe. Each works once, and they are not shown again.</p>
+		<ul id="recovery-codes"></ul>
+	</div>
 </main>
 </html>

@@ -62,10 +62,17 @@ impl CookieSessions {
 		})
 	}
 
-	#[must_use]
-	pub fn with_cookie(mut self, cookie: SessionCookieOptions) -> Self {
+	/// # Errors
+	/// Returns an error for a cookie that is
+	/// [insecure](SessionCookieOptions::insecure_for_local_development), unless the origin is on this
+	/// computer: `localhost`, a name that ends in `.localhost`, or an address such as `127.0.0.1`.
+	pub fn with_cookie(mut self, cookie: SessionCookieOptions) -> Result<Self, InvalidSetting> {
+		if !cookie.is_secure() && !is_local(&self.own_origin) {
+			let setting = "origin for an insecure cookie";
+			return Err(InvalidSetting::new(setting, &self.own_origin));
+		}
 		self.cookie = cookie;
-		self
+		Ok(self)
 	}
 
 	/// The cookie to set at sign-in and to remove at sign-out.
@@ -140,6 +147,21 @@ impl CookieSessions {
 			&& !is_web_socket(request.headers())
 			&& request.method() != Method::CONNECT
 	}
+}
+
+/// Whether an origin that went through [`parse_origin`] is on this computer.
+fn is_local(origin: &str) -> bool {
+	let Some(host) = origin.parse::<Uri>().ok().and_then(|uri| {
+		let host = uri.host()?;
+		Some(host.trim_matches(['[', ']']).to_owned())
+	}) else {
+		return false;
+	};
+	host == "localhost"
+		|| host.ends_with(".localhost")
+		|| host
+			.parse::<std::net::IpAddr>()
+			.is_ok_and(|address| address.is_loopback())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -290,6 +312,33 @@ pub(crate) fn refusal() -> Response {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn an_insecure_cookie_needs_an_origin_on_this_computer() {
+		let set = |origin| {
+			let cookie = SessionCookieOptions::new();
+			let sessions = CookieSessions::new(origin).unwrap();
+			assert!(sessions.clone().with_cookie(cookie.clone()).is_ok());
+			sessions.with_cookie(cookie.insecure_for_local_development())
+		};
+		for local in [
+			"http://localhost:3000",
+			"http://app.localhost",
+			"http://127.0.0.1:3000",
+			"https://[::1]:8443",
+		] {
+			assert!(set(local).is_ok(), "{local}");
+		}
+		for public in [
+			"https://app.example.com",
+			"http://localhost.example.com",
+			"http://notlocalhost",
+			"http://192.168.0.1:3000",
+			"http://[2001:db8::1]",
+		] {
+			assert!(set(public).is_err(), "{public}");
+		}
+	}
 
 	#[test]
 	fn origins_are_written_as_browsers_do() {

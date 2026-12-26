@@ -1,34 +1,37 @@
 # Rate limiting design (W-14)
 
-Limits how often something may be tried, by account, address or both. **Planned, not implemented.** Overview: [authentication-architecture.md](authentication-architecture.md).
+Limits how often something may be tried, by account, address or both. **W-14a, everything but Redis, is implemented.** W-14b, Redis, is planned. How to use it: [README](../README.md#rate-limits). Overview: [authentication-architecture.md](authentication-architecture.md).
 
 ## Rate limiting is not lockout
 
-| | Account lockout (exists) | Rate limiting (planned) |
+| | Account lockout | Rate limiting |
 | --- | --- | --- |
 | Protects | One account from guessing | The service from load, mail floods and guessing across many accounts |
 | Counts | Wrong passwords | All attempts, right or wrong |
 | Key | User ID | Address, submitted account name, or both |
 | Stored in | `user_accounts`, exact | Memory or Redis. May be lost |
 | When reached | Even the right password is refused, with the usual answer | 429 with `Retry-After` |
-| If it fails | The sign-in fails | Falls back to a local limiter |
+| If it fails | The sign-in fails | In memory, it cannot. Redis will fall back to memory |
 
 **No credential may rely on the rate limiter alone.** Limits that protect passwords and codes stay in the database.
 
-## Current implementation
+## Before this work
 
 | Part | Status |
 | --- | --- |
 | Lockout after 5 failures for 5 minutes, exact under parallel attempts | Verified |
 | Limit on simultaneous password hashes | Verified |
-| Limit on hashes waiting | Missing: the queue has no maximum |
+| Limit on hashes waiting | Added with M1 |
 | Any limit by address or action | Missing |
 
-`change_password` does not count failures. `generate_password_reset_token` adds a row on every call. The host is told to limit both.
+`generate_password_reset_token` adds a row on every call. The host is told to limit it.
 
-## Missing capabilities
+## What is left
 
-A limiter interface, policies, an in-memory and a shared implementation, reliable client addresses, and a 429 answer.
+- A limiter that several instances share (W-14b).
+- The actions of W-15.
+- A load test with more sign-ins than the machine can hash.
+- `Forwarded` (RFC 7239) is not read, only `X-Forwarded-For`.
 
 ## Security requirements
 
@@ -44,21 +47,22 @@ A limiter interface, policies, an in-memory and a shared implementation, reliabl
 
 ### Interface
 
-```rust
-// Sketch, in core. No dependency.
-pub trait RateLimiter: Send + Sync {
-    type Error: Error + Send + Sync + 'static;
-    fn acquire(&self, key: &LimitKey, quota: Quota) -> impl Future<Output = Result<Decision, Self::Error>> + Send;
+```rust,ignore
+// In `core::rate_limit`. No dependency.
+pub trait RateLimiter: Clone + Send + Sync + 'static {
+    fn acquire(&self, key: &LimitKey, quota: Quota) -> impl Future<Output = Decision> + Send;
 }
 pub enum Decision { Allowed, Limited { retry_after: Duration } }
-pub enum LimitedAction { SignIn, Registration, PasswordResetRequest, PasswordResetUse, SecondFactor, ExternalStart, ExternalCallback, PasswordChange }
+pub enum LimitedAction { SignIn, Registration, EmailConfirmation, PasswordResetRequest, PasswordResetUse, PasswordChange, EmailChange }
 ```
+
+There is no error type on purpose: a limiter that depends on a server has to fall back by itself, instead of leaving that to every caller.
 
 A combined check asks for several keys in turn and stops at the first refusal. Keys already counted stay counted. That is slightly strict, and avoids scripts across keys, which a Redis cluster does not allow in general.
 
 ### Algorithm
 
-GCRA, a form of token bucket. It stores one time per key, allows a burst, has no window edges at which twice the limit gets through, and knows exactly when to try again.
+GCRA, a form of token bucket. It stores one time per key, allows a burst, and knows exactly when to try again. In the long run it lets through the quota. After a pause, up to twice as much can pass within one period: what was saved up, and what becomes free meanwhile.
 
 ### Implementations
 
@@ -70,7 +74,11 @@ GCRA, a form of token bucket. It stores one time per key, allows a burst, has no
 
 Several instances without Redis each apply the limit, so the total is the limit times their number. That is acceptable for load, and no credential depends on it.
 
-**In-memory size:** a fixed maximum of keys. When full, those closest to being free again go first.
+**In-memory size:** a fixed maximum of keys. The default is 100,000 keys of about 200 bytes, in 16 parts with a lock each. Which part a key falls into is random for each process, so nobody can aim at one.
+
+Each quota has its own table. When a part is full, its largest table gives up the key that is closest to being free again. One table for all would not do: a single use of "3 per hour" is remembered for 20 minutes, a used-up "60 per 5 minutes" for 5, so invented reset requests would push out every sign-in limit.
+
+**What is left:** a flood of keys with the *same* quota can make the limiter forget keys that were used only a little. Choose a maximum well above the number of clients you expect.
 
 **Redis failure:** after a short timeout the in-memory limiter decides, and the host's log gets an event ([PD-6](authentication-architecture.md#decisions-needed)). Refusing everyone would turn a Redis outage into a sign-in outage.
 
@@ -84,8 +92,10 @@ Suggestions to tune with real traffic. No source prescribes these numbers.
 | Registration | - | - | 10 per hour |
 | Password reset request | - | 3 per hour | 20 per hour |
 | Password reset use | - | - | 20 per hour |
+| Email confirmation | - | - | 20 per hour |
+| Email change in a session | - | 10 per hour, by user ID | - |
 | Second factor | - | Exact limits in the database | 30 per 5 minutes |
-| External start and callback | - | - | 60 per 5 minutes |
+| External start and callback (W-15) | - | - | 60 per 5 minutes |
 | Password change | - | Exact limit [in the session](session-security-design.md#fresh-proof), and 10 per hour by user ID | - |
 
 - The order is address, then pair, then account. One address alone therefore uses up at most a fifth of an account's limit.
@@ -95,14 +105,15 @@ Suggestions to tune with real traffic. No source prescribes these numbers.
 
 ### Where it is applied
 
-- `web::client_address` works out the address: the connection's. Only if that is a listed proxy, `X-Forwarded-For` is read **from the right**, and the first address that is not a listed proxy counts. Everything to its left can be forged.
-- A middleware applies address limits by route.
-- Account limits need the request body, so the handler calls a helper **before** `authenticate`. The example will show it.
+- The middleware `web::limit::client_address` works out the address: the connection's. Only if that is a listed proxy, `X-Forwarded-For` is read **from the right**, and the first address that is not a listed proxy counts. Everything to its left can be forged.
+- Without an address, because the server was not told to pass it on, every request gets 500. A limit that silently does nothing would be worse.
+- The middleware `limit_address` applies address limits by route.
+- Account limits need the request body, so the handler calls `ActionLimits::acquire_account` **before** `authenticate`. [`examples/browser_app.rs`](../examples/browser_app.rs) shows it.
 - The managers do not limit by themselves. They do not know the address, and a hidden limit would surprise hosts that have one.
 
 ### Bounded hashing queue (milestone item F-2)
 
-`HashingOptions::max_waiting`: when that many hashes wait, the next fails at once with `IdentityError::Busy`, answered with 503 and `Retry-After`. It must fail alike for known and unknown users. That needs care: `SignInManager` now treats every hasher error as a damaged hash and hashes again, which would turn a full queue into "wrong password" for known users only. So the pool returns a typed error, and sign-in passes `Busy` on at once, with no second hash and no counted failure.
+`HashingOptions::max_waiting`: when that many hashes wait, the next fails at once with `IdentityError::Busy`, answered with 503 and `Retry-After`. It must fail alike for known and unknown users. That needs care: `SignInManager` now treats every hasher error as a damaged hash and hashes again, which would turn a full queue into "wrong password" for known users only. So the pool now returns a typed error, and sign-in passes `Busy` on at once, with no second hash and no counted failure.
 
 ## Public API changes
 
@@ -132,14 +143,15 @@ Nothing is limited until the host sets it up. The hashing queue gets a high maxi
 
 ## Acceptance criteria
 
-- [ ] Of 100 parallel requests with a quota of 10, exactly 10 pass, in memory and with two Redis clients.
-- [ ] A limited sign-in runs no hash and no query.
-- [ ] Known and unknown accounts cannot be told apart by a limit.
-- [ ] A forged forwarding header does not change the key.
-- [ ] With Redis stopped, sign-in works and local limits apply.
-- [ ] One million different keys do not exceed the set maximum.
+- [x] Of 100 parallel requests with a quota of 10, exactly 10 pass, in memory.
+- [ ] The same with two Redis clients (W-14b).
+- [x] A limited sign-in runs no hash and no query.
+- [x] Known and unknown accounts cannot be told apart by a limit.
+- [x] A forged forwarding header does not change the key.
+- [ ] With Redis stopped, sign-in works and local limits apply (W-14b).
+- [x] One million different keys do not exceed the set maximum, and a flood for one action does not lift the limits of another.
 - [ ] `core` builds without Redis, checked in CI.
 
 ## Dependencies on other workstreams
 
-The interface and in-memory limiter need only F-2, so they can be built alongside W-13. Redis can come last. W-12 and W-15 add actions, and neither waits for it.
+The interface and in-memory limiter need only F-2, so they can be built alongside W-13. Redis can come last. W-15 adds actions, and does not wait for it.

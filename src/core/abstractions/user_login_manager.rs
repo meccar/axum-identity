@@ -3,7 +3,10 @@ use std::error::Error;
 use super::identity_id::IdentityId;
 use crate::core::entities::UserLogin;
 
-/// Abstraction for user login management.
+/// Links between users and identities at external providers.
+///
+/// This only stores them. Add a login only after the provider has proved the identity in the same
+/// flow, because whoever controls it could then sign in as the user.
 pub trait TUserLoginManager<TId: IdentityId>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 

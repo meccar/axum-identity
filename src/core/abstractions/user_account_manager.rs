@@ -3,7 +3,10 @@ use std::error::Error;
 use super::identity_id::IdentityId;
 use crate::core::entities::UserAccount;
 
-/// Abstraction for user account management.
+/// Reads and writes users as they are given.
+///
+/// Nothing here validates, normalizes, hashes or checks who is asking. Applications use
+/// `IdentityManager`, which does the first three.
 pub trait TUserAccountManager<TId: IdentityId>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 
@@ -12,11 +15,13 @@ pub trait TUserAccountManager<TId: IdentityId>: Send + Sync {
 		user_id: &TId,
 	) -> impl std::future::Future<Output = Result<Option<UserAccount<TId>>, Self::Error>> + Send;
 
+	/// Expects a normalized address, as `IdentityManager::find_by_email` passes it.
 	fn find_by_email(
 		&self,
 		email: &str,
 	) -> impl std::future::Future<Output = Result<Option<UserAccount<TId>>, Self::Error>> + Send;
 
+	/// Stores the user without checks: a password in `password_hash` would be stored readable.
 	fn create(
 		&self,
 		user: &UserAccount<TId>,

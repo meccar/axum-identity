@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+/// Not used by the crate yet: the store type chooses the database.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum DatabaseProvider {
 	#[default]
@@ -8,6 +9,7 @@ pub enum DatabaseProvider {
 	MySql,
 }
 
+/// Not used by the crate yet: the type parameter `TId` chooses the ID.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum IdentityIdType {
 	#[default]
@@ -16,6 +18,7 @@ pub enum IdentityIdType {
 	Uuid,
 }
 
+/// Not used by the crate yet. It changes nothing: see [`IdentityOptions`] for the settings that do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct IdentityConfig {
 	pub database_provider: DatabaseProvider,
@@ -70,6 +73,7 @@ pub struct IdentityOptions {
 	pub sign_in: SignInOptions,
 	pub token: TokenOptions,
 	pub hashing: HashingOptions,
+	/// Has no effect yet. Call `migrate` when the application is deployed.
 	pub auto_migrate: bool,
 }
 
@@ -183,9 +187,9 @@ pub struct TokenOptions {
 	/// How recently the user must have proved who they are, for something sensitive such as
 	/// `SignInManager::change_email`. 5 minutes by default.
 	pub fresh_proof_secs: u64,
-	/// How long a session lasts without being used. Persistent sessions have no such limit. It never extends `session_lifetime_secs`, and
-	/// can end up to a tenth early, because not every use is written to the database. Zero, the
-	/// default, means no limit.
+	/// How long a session lasts without being used. Persistent sessions have no such limit. It never
+	/// extends `session_lifetime_secs`, and can end up to a tenth early, because not every use is
+	/// written to the database. Zero, the default, means no limit.
 	///
 	/// Set it only when every instance runs a version that knows it: older ones neither check nor
 	/// extend it. It applies to sessions started afterwards. Those that have a limit keep it, and are

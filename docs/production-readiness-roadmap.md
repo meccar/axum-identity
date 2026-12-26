@@ -1,6 +1,6 @@
 # Production readiness roadmap
 
-The order of work from [today's state](production-readiness-audit.md) to a production-oriented release. **M1 is implemented, and the rest is planned.**
+The order of work from [today's state](production-readiness-audit.md) to a production-oriented release. **M1, M2 and the two-factor part of M3 are implemented, and the rest is planned.**
 
 W-12 to W-15 are the workstreams of this plan. R-… means the [implementation roadmap](implementation-roadmap.md).
 
@@ -66,6 +66,8 @@ If only one part can be done, do M1 and M2: they make the existing features usab
 
 ### F-3 Owner checks and email matching
 
+**Done.** "Now" describes the code before it.
+
 | Topic | Plan |
 | --- | --- |
 | Now | `remove_claim` and `remove_login` take no user. `to_uppercase` turns `ı` into `I`, so another address is found |
@@ -78,7 +80,7 @@ If only one part can be done, do M1 and M2: they make the existing features usab
 
 ### F-4 Proof and passwords
 
-**Mostly done.** Left: changing an address only after confirmation, short phone codes, `create_without_password`, and "First proof". The methods are called `confirm_email(user, token)` and `confirm_email_without_proof`.
+**Mostly done.** "Now" describes the code before it. Left: changing an address only after confirmation, short phone codes, `create_without_password`, and "First proof". The methods are called `confirm_email(user, token)` and `confirm_email_without_proof`.
 
 | Topic | Plan |
 | --- | --- |
@@ -110,18 +112,34 @@ This covers R-20 and most of R-09.
 - [x] Upgrading a filled database of the previous version works on all three, and the upgrade guide lists the breaking changes.
 - [x] `make verify`, `make test-databases` and `make audit` pass, and `cargo tree` shows no new dependency.
 
+### M2 Browser sessions and limits (done)
+
+- [x] The criteria of [W-13](session-security-design.md#acceptance-criteria) are met. What needs the second factor is named there.
+- [x] Those of [W-14](rate-limiting-design.md#acceptance-criteria) that do not name Redis are met.
+- [x] A small browser application, [`examples/browser_app.rs`](../examples/browser_app.rs), signs in, works and signs out. A test runs it, and it was tried by hand in a browser based on Chromium.
+- [x] No new dependency and no migration.
+- [x] A security review found one medium defect, in the limiter, and six low ones. All are fixed, except a deadlock on MySQL that existed before and is [documented](security-model.md#checklist-for-host-applications).
+
+### M3 Two-factor (W-12 done, rest of F-4 open)
+
+- [x] The criteria of [W-12](mfa-design.md#acceptance-criteria) are met, except one:
+- [ ] A manual test with two authenticator apps.
+- [x] The browser example signs in with a second factor, and a test runs it.
+- [x] Without the feature `mfa`, `cargo tree` shows no new dependency.
+- [x] SEC-7, SEC-8, SEC-10 and SEC-18 are closed with tests.
+- [ ] The [rest of F-4](#f-4-proof-and-passwords).
+
 ### Later milestones
 
 | Milestone | Done when |
 | --- | --- |
-| M2 | The criteria of [W-13](session-security-design.md#acceptance-criteria) are met, and those of [W-14](rate-limiting-design.md#acceptance-criteria) that do not name Redis. A small browser application signs in, works and signs out |
-| M3 | The criteria of [W-12](mfa-design.md#acceptance-criteria) are met. SEC-7, SEC-8, SEC-10 and SEC-18 are closed with tests |
 | M4 | The criteria of [W-15](oauth-oidc-design.md#acceptance-criteria) are met, with a trial against two real providers |
 | M5 | The release gate below |
 
 ### Release gate
 
-- [ ] No open finding of medium severity or higher. DB-7, DB-16 and DB-17 are fixed or ruled out in the documentation.
+- [x] DB-7, DB-16 and DB-17 are fixed.
+- [ ] No open finding of medium severity or higher. Open: IMP-1 and IMP-5 of the [feature matrix](feature-matrix.md#implementation-defects).
 - [ ] Someone who did not write the code has reviewed sign-in, two-factor, cookies and external sign-in.
 - [ ] Load tests: more sign-ins than can be hashed, a slow database, Redis stopped.
 - [ ] Every optional feature is tested alone and with all others, on each database.
@@ -142,4 +160,4 @@ Passing this gate makes the crate a reasonable candidate. Whether it is ready fo
 
 ## Decisions needed
 
-[PD-1 to PD-6](authentication-architecture.md#decisions-needed). PD-2 (idle default) and PD-5 (names) were carried out as recommended with M1.
+[PD-1 to PD-6](authentication-architecture.md#decisions-needed). PD-2 (idle default) and PD-5 (names) were carried out as recommended with M1, and PD-4 (sibling domains) with M2.

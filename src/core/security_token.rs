@@ -13,6 +13,8 @@ pub enum TokenPurpose {
 	Session,
 	EmailConfirmation,
 	PhoneConfirmation,
+	/// Between the password and the second factor.
+	TwoFactor,
 }
 
 impl TokenPurpose {
@@ -24,6 +26,7 @@ impl TokenPurpose {
 			Self::Session => "session",
 			Self::EmailConfirmation => "email-confirmation",
 			Self::PhoneConfirmation => "phone-confirmation",
+			Self::TwoFactor => "two-factor",
 		}
 	}
 }
@@ -42,6 +45,12 @@ impl SecretToken {
 	/// Panics if the operating system cannot supply random bytes. There is no safe way to go on.
 	pub(crate) fn generate() -> Self {
 		Self(hex(&random_bytes()))
+	}
+
+	/// For other secrets that are shown once.
+	#[cfg(feature = "mfa")]
+	pub(crate) fn from_text(text: String) -> Self {
+		Self(text)
 	}
 
 	#[cfg(feature = "web")]

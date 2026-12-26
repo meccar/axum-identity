@@ -1,6 +1,6 @@
 #![cfg(feature = "sqlite")]
 
-#[cfg(feature = "web")]
+#[cfg(all(feature = "web", feature = "mfa"))]
 #[path = "sqlite/browser_example.rs"]
 mod browser_example;
 mod common;

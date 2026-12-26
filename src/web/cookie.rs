@@ -67,10 +67,16 @@ impl SessionCookieOptions {
 	/// Drops `Secure` and the `__Host-` prefix, which needs it, for `http://localhost` in browsers that
 	/// ask for it, such as Safari. **Never use it anywhere else:** the cookie then crosses the
 	/// network in plain text, and other hosts can overwrite it.
+	/// [`CookieSessions::with_cookie`](crate::web::csrf::CookieSessions::with_cookie) refuses it for
+	/// an origin that is not on this computer.
 	#[must_use]
 	pub fn insecure_for_local_development(mut self) -> Self {
 		self.secure = false;
 		self
+	}
+
+	pub(crate) fn is_secure(&self) -> bool {
+		self.secure
 	}
 
 	/// The name as the browser sees it.
@@ -117,30 +123,50 @@ impl SessionCookieOptions {
 			.any(|value| value.as_bytes().starts_with(start.as_bytes()))
 	}
 
+	/// Returns the token in this cookie of a request, for other cookies than the one of the session,
+	/// such as the challenge of a two-factor sign-in. `None` also if there are several: one of them may
+	/// have been planted.
+	///
+	/// The origin of the request must have been checked, as
+	/// [`authenticate_with`](crate::web::auth::authenticate_with) does.
+	#[must_use]
+	pub fn find_token(&self, headers: &HeaderMap) -> Option<SecretToken> {
+		match self.find(headers) {
+			FoundCookie::One(token) => Some(token),
+			FoundCookie::None | FoundCookie::Unusable => None,
+		}
+	}
+
 	/// Finds the cookie in a request, and hides all cookies from anything that prints the headers.
 	pub(crate) fn read(&self, headers: &mut HeaderMap) -> FoundCookie {
-		let name = self.name();
-		let mut found = FoundCookie::None;
 		if let axum::http::header::Entry::Occupied(mut values) = headers.entry(COOKIE) {
 			for header in values.iter_mut() {
 				header.set_sensitive(true);
-				// HTTP/2 may send several of these headers.
-				for pair in header.as_bytes().split(|&byte| byte == b';') {
-					let pair = pair.trim_ascii();
-					let split = pair.iter().position(|&byte| byte == b'=');
-					let (key, value) = split.map_or((pair, &[][..]), |at| {
-						(pair[..at].trim_ascii(), pair[at + 1..].trim_ascii())
-					});
-					if key != name.as_bytes() {
-						continue;
-					}
-					found = match (found, std::str::from_utf8(value)) {
-						(FoundCookie::None, Ok(value)) => {
-							FoundCookie::One(SecretToken::from_request(value))
-						}
-						_ => FoundCookie::Unusable,
-					};
+			}
+		}
+		self.find(headers)
+	}
+
+	fn find(&self, headers: &HeaderMap) -> FoundCookie {
+		let name = self.name();
+		let mut found = FoundCookie::None;
+		// HTTP/2 may send several of these headers.
+		for header in headers.get_all(COOKIE) {
+			for pair in header.as_bytes().split(|&byte| byte == b';') {
+				let pair = pair.trim_ascii();
+				let split = pair.iter().position(|&byte| byte == b'=');
+				let (key, value) = split.map_or((pair, &[][..]), |at| {
+					(pair[..at].trim_ascii(), pair[at + 1..].trim_ascii())
+				});
+				if key != name.as_bytes() {
+					continue;
 				}
+				found = match (found, std::str::from_utf8(value)) {
+					(FoundCookie::None, Ok(value)) => {
+						FoundCookie::One(SecretToken::from_request(value))
+					}
+					_ => FoundCookie::Unusable,
+				};
 			}
 		}
 		found
@@ -288,6 +314,8 @@ mod tests {
 			}
 			let found = options.read(&mut headers);
 			assert!(headers.values().all(HeaderValue::is_sensitive));
+			let token = options.find_token(&headers);
+			assert_eq!(token.is_some(), matches!(found, FoundCookie::One(_)));
 			match found {
 				FoundCookie::None => "none".to_owned(),
 				FoundCookie::One(token) => format!("one {}", token.expose()),

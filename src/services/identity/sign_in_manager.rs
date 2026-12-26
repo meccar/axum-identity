@@ -30,9 +30,9 @@ use super::{IdentityManager, UserAccountManager};
 const MAX_TRIES: usize = 3;
 
 /// How many wrong passwords end a session.
-const MAX_SESSION_ATTEMPTS: i32 = 5;
+pub(super) const MAX_SESSION_ATTEMPTS: i32 = 5;
 
-type StoreError<TId, TStore> = <TStore as Repository<UserAccount<TId>>>::Error;
+pub(super) type StoreError<TId, TStore> = <TStore as Repository<UserAccount<TId>>>::Error;
 
 /// Why [`SignInManager::authenticate`] refused an attempt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -268,7 +268,7 @@ where
 		user: &mut UserAccount<TId>,
 		allowed: bool,
 	) -> Result<bool, IdentityError<StoreError<TId, TStore>>> {
-		// With two-factor on, only the host knows when the sign-in is complete.
+		// With two-factor on, the sign-in is not complete yet: `TwoFactorStore::complete_challenge` does it.
 		let reset_failures = allowed && !user.two_factor_enabled;
 		let completion = SignInCompletion {
 			now: IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
@@ -335,9 +335,9 @@ where
 	/// Starts a session for a user who has just proved who they are, and returns its token.
 	///
 	/// Pass the user returned by [`Self::authenticate`]. The session ends after
-	/// `TokenOptions::session_lifetime_secs`, or as soon as it is revoked, the password, email
-	/// address, two-factor setting or security stamp changes, an administrator locks the user, or the
-	/// user is deleted. With `TokenOptions::session_idle_secs`, it also ends when it is not used for so
+	/// `TokenOptions::session_lifetime_secs`, or as soon as it is revoked, the password, user
+	/// name, email address, phone number, two-factor setting or security stamp changes, an
+	/// administrator locks the user, or the user is deleted. With `TokenOptions::session_idle_secs`, it also ends when it is not used for so
 	/// long. An automatic lockout does not matter here.
 	///
 	/// The session says neither when nor how the user signed in, because this method cannot know.
@@ -347,73 +347,83 @@ where
 	///
 	/// # Errors
 	/// Returns [`IdentityError::NotAllowed`] if two-factor is on, because the second step is still
-	/// missing: see [`Self::create_session_after_two_factor`]. Also `NotAllowed` if a required
+	/// missing: see `TwoFactorManager::start_challenge`. Also `NotAllowed` if a required
 	/// confirmation is missing, [`IdentityError::LockedOut`], [`IdentityError::UserNotFound`],
 	/// [`IdentityError::SecurityStampMismatch`] if `user` is out of date, or a store error.
 	pub async fn create_session(
 		&self,
 		user: &UserAccount<TId>,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		self.issue_session(user, None, false).await
+		self.issue_session(user, None).await
 	}
 
 	/// Like [`Self::create_session`], and records that the user has just passed `start.methods`.
 	/// [`Principal::session`] shows them.
 	///
-	/// If two-factor is on, the methods must include [`AuthMethod::SecondFactor`]. The host vouches for
-	/// them: see [`Self::create_session_after_two_factor`] for what that takes.
-	///
 	/// # Errors
-	/// The same as [`Self::create_session`].
+	/// The same as [`Self::create_session`]. Also [`IdentityError::NotAllowed`] if the methods include a
+	/// second factor: only `TwoFactorManager`, which checks one, can say so.
 	pub async fn create_session_with(
 		&self,
 		user: &UserAccount<TId>,
 		start: SessionStart,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		let second_factor = start.methods.contains(&AuthMethod::SecondFactor);
-		self.issue_session(user, Some(&start), second_factor).await
+		if start
+			.methods
+			.iter()
+			.any(|method| *method != AuthMethod::Password)
+		{
+			return Err(IdentityError::NotAllowed);
+		}
+		self.issue_session(user, Some(&start)).await
 	}
 
-	/// Like [`Self::create_session`], for a user whose password **and** second factor the host has
-	/// verified. This crate has no second factor of its own and cannot check either here.
-	///
-	/// Between the two steps, keep the user ID and the `security_stamp` of the user returned by
-	/// [`Self::authenticate`] on the server. Do not take the ID from the second request: then a code
-	/// alone would be enough. Load the user with [`Self::validate_security_stamp`].
-	///
-	/// # Errors
-	/// The same as [`Self::create_session`], except for two-factor.
-	pub async fn create_session_after_two_factor(
+	/// Reads the user again, and refuses one who may not sign in. Whoever calls it has seen a proof of
+	/// who they are.
+	pub(super) async fn read_allowed(
 		&self,
 		user: &UserAccount<TId>,
-	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		self.issue_session(user, None, true).await
+	) -> Result<UserAccount<TId>, IdentityError<StoreError<TId, TStore>>> {
+		let stored = self.read_current(user).await?;
+		// Not an automatic lockout: strangers can cause one.
+		if IdentityManager::<TId, TStore, H>::is_locked_by_administrator(&stored) {
+			return Err(IdentityError::LockedOut);
+		}
+		if self.can_sign_in(&stored)? {
+			Ok(stored)
+		} else {
+			Err(IdentityError::NotAllowed)
+		}
+	}
+
+	/// When a session that starts now ends, and its idle limit.
+	pub(super) fn session_limits(&self, now: i64, persistent: bool) -> (i64, Option<i64>) {
+		let options = &self.manager.options().token;
+		let after = |seconds| now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
+		let lifetime = if persistent {
+			options.persistent_session_lifetime_secs
+		} else {
+			options.session_lifetime_secs
+		};
+		let idle = options.session_idle_secs;
+		(
+			after(lifetime),
+			(idle > 0 && !persistent).then(|| after(idle)),
+		)
 	}
 
 	async fn issue_session(
 		&self,
 		user: &UserAccount<TId>,
 		start: Option<&SessionStart>,
-		two_factor_verified: bool,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		let stored = self.read_current(user).await?;
-		// Not an automatic lockout: strangers can cause one, and the user has proved who they are.
-		if IdentityManager::<TId, TStore, H>::is_locked_by_administrator(&stored) {
-			return Err(IdentityError::LockedOut);
-		}
-		if !self.can_sign_in(&stored)? || (stored.two_factor_enabled && !two_factor_verified) {
+		if self.read_allowed(user).await?.two_factor_enabled {
 			return Err(IdentityError::NotAllowed);
 		}
-		let options = &self.manager.options().token;
 		let now = IdentityManager::<TId, TStore, H>::seconds_since_epoch();
-		let after = |seconds| now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
 		let methods = start.and_then(|start| format_methods(&start.methods));
 		let persistent = start.is_some_and(|start| start.persistent);
-		let lifetime = if persistent {
-			options.persistent_session_lifetime_secs
-		} else {
-			options.session_lifetime_secs
-		};
+		let (expires_at, idle_expires_at) = self.session_limits(now, persistent);
 		let token = SecretToken::generate();
 		let issued = match user.security_stamp.as_deref() {
 			Some(security_stamp) => {
@@ -423,12 +433,11 @@ where
 					security_stamp,
 					session_id: &Ulid::generate().to_string(),
 					created_at: now,
-					expires_at: after(lifetime),
+					expires_at,
 					// Without a method, nothing is known about the proof, so nor is its time.
 					authenticated_at: methods.is_some().then_some(now),
 					auth_methods: methods.as_deref(),
-					idle_expires_at: (options.session_idle_secs > 0 && !persistent)
-						.then(|| after(options.session_idle_secs)),
+					idle_expires_at,
 				};
 				let issued = self.store().issue_session(session).await;
 				issued.map_err(IdentityError::Store)?
@@ -442,7 +451,7 @@ where
 		}
 	}
 
-	fn store(&self) -> &TStore {
+	pub(super) fn store(&self) -> &TStore {
 		self.manager.manager().store()
 	}
 
@@ -484,7 +493,7 @@ where
 	/// The attempt is counted first, in the session: whoever has stolen one must not be able to try
 	/// passwords with it, not even in parallel. The last one allowed ends the session if it is wrong.
 	/// Strangers cannot cause that, and failed sign-ins do not count here.
-	async fn check_password_in_session(
+	pub(super) async fn check_password_in_session(
 		&self,
 		token_hash: &str,
 		password: &str,
@@ -523,7 +532,7 @@ where
 		}
 	}
 
-	async fn end_exhausted_session(
+	pub(super) async fn end_exhausted_session(
 		&self,
 		token_hash: &str,
 	) -> Result<(), IdentityError<StoreError<TId, TStore>>> {
@@ -636,8 +645,8 @@ where
 	/// Pass the returned user on, for example to [`TIdentityManager::set_user_name`], which refuses it
 	/// if the user has changed since.
 	///
-	/// [`Self::confirm_password`] gives a fresh proof. Not to a user with two-factor on, though: this
-	/// crate cannot check a second factor yet, so they have to sign in again.
+	/// [`Self::confirm_password`] gives a fresh proof, and to a user with two-factor on
+	/// `TwoFactorManager::confirm_identity`.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::InvalidToken`] if the session is not valid,
@@ -647,24 +656,29 @@ where
 		&self,
 		session: &str,
 	) -> Result<UserAccount<TId>, IdentityError<StoreError<TId, TStore>>> {
-		let session = self
-			.use_session(&hash_token(TokenPurpose::Session, session))
-			.await?;
+		let session = self.recent_session(session).await?;
+		let methods = SessionInfo::new(None, None, session.auth_methods.as_deref(), 0);
+		let second_factor = methods
+			.methods()
+			.is_some_and(|methods| methods.contains(&AuthMethod::SecondFactor));
+		if session.user.two_factor_enabled && !second_factor {
+			return Err(IdentityError::ProofRequired);
+		}
+		Ok(session.user)
+	}
+
+	/// Returns a session whose owner has proved who they are a short time ago, in whatever way.
+	pub(super) async fn recent_session(
+		&self,
+		session: &str,
+	) -> Result<StoredSession<TId>, IdentityError<StoreError<TId, TStore>>> {
+		let token_hash = hash_token(TokenPurpose::Session, session);
+		let session = self.use_session(&token_hash).await?;
 		let session = session.ok_or(IdentityError::InvalidToken)?;
-		let info = SessionInfo::new(
-			None,
-			session.authenticated_at,
-			session.auth_methods.as_deref(),
-			session.expires_at,
-		);
+		let info = SessionInfo::new(None, session.authenticated_at, None, 0);
 		let limit = Duration::from_secs(self.manager.options().token.fresh_proof_secs);
-		let second_factor = || {
-			info.methods()
-				.is_some_and(|methods| methods.contains(&AuthMethod::SecondFactor))
-		};
-		if info.authenticated_within(limit) && (!session.user.two_factor_enabled || second_factor())
-		{
-			Ok(session.user)
+		if info.authenticated_within(limit) {
+			Ok(session)
 		} else {
 			Err(IdentityError::ProofRequired)
 		}
@@ -676,6 +690,10 @@ where
 	///
 	/// Whoever has the address can reset the password, so this needs a fresh proof of identity: see
 	/// [`Self::find_recently_authenticated_user`]. The session keeps everything else that it says.
+	///
+	/// Tell the old address about it. And limit it by user ID, as
+	/// [`LimitedAction::EmailChange`](crate::LimitedAction::EmailChange): `DuplicateEmail` tells the
+	/// caller that someone else has the address.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or the user changed
@@ -782,7 +800,8 @@ where
 			.map_err(IdentityError::Store)
 	}
 
-	/// Signs the user out everywhere, and returns how many sessions were deleted.
+	/// Signs the user out everywhere, and returns how many sessions were deleted. A sign-in that waits
+	/// for its second factor has to start again.
 	///
 	/// A sign-in that finishes at the same moment can start a new session. If the password may be
 	/// known to someone else, change it instead.
@@ -794,6 +813,11 @@ where
 		user_id: &TId,
 	) -> Result<u64, IdentityError<StoreError<TId, TStore>>> {
 		let store = self.manager.manager().store();
+		// First, so that a pending second step cannot finish after the sessions are gone.
+		store
+			.revoke_tokens(user_id, TokenPurpose::TwoFactor)
+			.await
+			.map_err(IdentityError::Store)?;
 		store
 			.revoke_tokens(user_id, TokenPurpose::Session)
 			.await

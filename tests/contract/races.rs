@@ -18,7 +18,7 @@ use tokio::sync::oneshot;
 
 use crate::common::{
 	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated,
-	outdated_hasher, real_result, sign_in,
+	outdated_hasher, real_result, set_two_factor, sign_in,
 };
 
 struct Gate {
@@ -209,11 +209,7 @@ async fn two_factor_enabled_during_sign_in_applies() {
 	let sign_in = sign_in(&db.pool);
 	let mut alice = register(&sign_in).await;
 	let result = change_during_sign_in(&db, PASSWORD, async {
-		let users = sign_in.identity_manager();
-		users
-			.set_two_factor_enabled(&mut alice, true)
-			.await
-			.unwrap();
+		set_two_factor(&db.pool, &mut alice, true).await;
 	})
 	.await;
 	assert_eq!(result, SignInResult::RequiresTwoFactor);

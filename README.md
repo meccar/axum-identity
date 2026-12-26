@@ -6,7 +6,7 @@ Membership and authentication for [Axum](https://github.com/tokio-rs/axum), insp
 
 ## Overview
 
-`axum-identity` provides identity entities, SQLx stores, user/role/claim/login/token managers, password policy, lockout, password reset, email and phone confirmation, sessions and route protection for Rust Axum applications.
+`axum-identity` provides identity entities, SQLx stores, user/role/claim/login/token managers, password policy, lockout, password reset, email and phone confirmation, two-factor sign-in, sessions and route protection for Rust Axum applications.
 
 Goals:
 
@@ -19,9 +19,9 @@ Goals:
 
 - Rust traits and async store methods replace `UserManager<TUser>` inheritance and DI containers.
 - Types are explicit generic types rather than ASP.NET's `IServiceCollection` registration model.
-- Sessions are random tokens sent as `Authorization: Bearer`. Cookie sessions and ready-made endpoints are not implemented yet.
-- Email and phone confirmation tokens, and the second step of two-factor sign-in, are not implemented yet.
-- Argon2id is the default password hasher. Existing bcrypt hashes remain verifiable and are upgraded after successful sign-in.
+- Sessions are random tokens in the database, sent as `Authorization: Bearer` or in a cookie. There are no ready-made endpoints.
+- The second factor is an authenticator app or a recovery code. There are no codes by mail or SMS, and hosts cannot add a kind of their own.
+- Argon2id is the default password hasher. With the feature `bcrypt`, existing bcrypt hashes remain verifiable and are upgraded after successful sign-in.
 
 ## Installation
 
@@ -45,6 +45,7 @@ Published crates.io releases are not yet available. Rust 1.94+ and edition 2024 
 | `mysql`    |      no | Enables SQLx MySQL support and embedded MySQL migrations           |
 | `bcrypt`   |     yes | Enables `BcryptPasswordHasher`                                     |
 | `web`      |     yes | Enables Axum and `axum_identity::web`: middleware, extractors, error responses |
+| `mfa`      |      no | Enables `TwoFactorManager`: authenticator apps and recovery codes  |
 
 Use exactly one database feature when possible:
 
@@ -228,10 +229,11 @@ Role names match whatever their case: `admin` and `Admin` are one role. Claims m
 | --- | --- |
 | After `token.session_lifetime_secs` (8 hours), however active the user is, and after `token.session_idle_secs` without use, if you set it | `revoke_session(token)`: sign out here |
 | A new, reset or removed password | `revoke_sessions(&user_id)`: sign out everywhere |
-| A changed user name, email address, phone number or two-factor setting | `update_security_stamp(&mut user)`: also ends pending resets and confirmations |
+| A changed user name, email address or phone number | `update_security_stamp(&mut user)`: also ends pending resets and confirmations |
 | An administrator's lockout, also after it is lifted | |
 | Deleting the user | |
-| The fifth wrong password in `confirm_password` or `change_password` | |
+| The fifth wrong password in `confirm_password`, `change_password` or `confirm_identity`, or the fifth wrong first code of a new authenticator | |
+| Two-factor turned on or off, or another authenticator: every other session | |
 
 An automatic lockout after failed sign-ins does not end sessions, because strangers can cause one.
 
@@ -244,7 +246,121 @@ Start a session with `create_session_with(&user, SessionStart::new([AuthMethod::
 | `sign_in.confirm_password(token, password)` | Before something sensitive. The session then says that the user has just proved who they are with a password |
 | `sign_in.change_password(token, current, new)` | Changes the password and ends every other session |
 
-Both return a new token, and the old one stops working. **The crate does not yet refuse anything because a proof is old**: compare `authenticated_at()` with the current time in your handler, and treat `None` as too old.
+Both return a new token, and the old one stops working.
+
+`sign_in.change_email(token, address)` works like `change_password`, but needs a proof of identity from the last 5 minutes (`token.fresh_proof_secs`): the sign-in itself, or `confirm_password`. Otherwise it returns `ProofRequired`, a 403. For something sensitive of your own, `find_recently_authenticated_user(token)` checks the same. With two-factor on, the proof must include the second factor: ask with [`confirm_identity`](#two-factor-sign-in). Limit `change_email` by user ID (`LimitedAction::EmailChange`), because `DuplicateEmail` tells who has an account, and tell the old address about the change.
+
+`sign_in.list_sessions(&user_id)` shows where the user is signed in, and `revoke_session_by_id(&user_id, id)` ends one of these. Pass the ID of the signed-in user.
+
+### Browser sessions
+
+`authenticate_with` reads the token from a cookie, which scripts cannot read, and answers 403 to requests from other sites:
+
+```rust
+use axum::{Router, middleware::from_fn_with_state};
+use axum_identity::SessionAuthenticator;
+use axum_identity::web::auth::{SessionTransport, authenticate_with};
+use axum_identity::web::csrf::CookieSessions;
+
+fn protect<M: SessionAuthenticator>(routes: Router, sign_in: M) -> Router {
+    // The address that the browser shows.
+    let browsers = CookieSessions::new("https://app.example.com").expect("a valid origin");
+    routes.layer(from_fn_with_state(
+        (sign_in, SessionTransport::Cookie(browsers)),
+        authenticate_with::<M>,
+    ))
+}
+```
+
+- **Put the sign-in route inside this layer too.** Another site could otherwise sign your user in to someone else's account.
+- At sign-in, return `(browsers.cookie().cookie(&token), body)`, and at sign-out, after `revoke_session`, `browsers.cookie().removal()`. After `change_password`, `confirm_password` and `change_email`, set the cookie again: the token is new. For a user who wanted to stay signed in, make it persistent again; the example shows how.
+- The extractor `SessionToken` gives the token, wherever it came from.
+- "Stay signed in" is `SessionStart::new(…).persistent(true)` together with `.persistent(lifetime)` on the cookie.
+- Never change anything in a `GET` handler: those are not checked.
+- `trust_origin` adds another origin, `require_csrf_token` a second layer, and `SessionTransport::Both` accepts `Authorization: Bearer` as well.
+- Requests that are not a plain `GET`, `HEAD` or `OPTIONS` need an `Origin` or `Sec-Fetch-Site` header, which browsers send. For other clients without a `Bearer` token, there is `allow_clients_without_origin`.
+
+[`examples/browser_app.rs`](examples/browser_app.rs) is a small application with a page: `cargo run --example browser_app --features mfa`.
+
+### Two-factor sign-in
+
+With the feature `mfa`, users can add an authenticator app (TOTP). They also get ten recovery codes, in case they lose it. Create one `TwoFactorManager` when the application starts:
+
+```rust
+use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::{IdentityError, SecondFactor, SecretKeyError, SecretKeys, SecretToken};
+use axum_identity::{SignInManager, SignInResult, TwoFactorManager};
+
+type Users = SqlUserAccountStore<sqlx::Sqlite, String>;
+type TwoFactor = TwoFactorManager<String, Users, SecretKeys>;
+
+/// `key` is 32 random bytes, for example from `SecretKeys::generate_key`.
+fn two_factor(
+    sign_in: &SignInManager<String, Users>,
+    key: &[u8; 32],
+) -> Result<TwoFactor, SecretKeyError> {
+    let keys = SecretKeys::new("2027", key)?;
+    Ok(TwoFactorManager::new(sign_in.clone(), keys, "My App"))
+}
+
+/// The first step. Give the client the token of the challenge, not a session.
+async fn password(
+    sign_in: &SignInManager<String, Users>,
+    two_factor: &TwoFactor,
+    name: &str,
+    password: &str,
+) -> Result<Option<SecretToken>, IdentityError<sqlx::Error>> {
+    let attempt = sign_in.authenticate(name, password, true).await?;
+    match (attempt.result, attempt.user) {
+        (SignInResult::RequiresTwoFactor, Some(user)) => {
+            two_factor.start_challenge(&user).await.map(Some)
+        }
+        // `Success`: this user has no second factor, so call `create_session_with`.
+        _ => Ok(None),
+    }
+}
+
+/// The second step: the session, or `None` for a wrong code.
+async fn code(
+    two_factor: &TwoFactor,
+    challenge: &str,
+    code: &str,
+) -> Result<Option<SecretToken>, IdentityError<sqlx::Error>> {
+    let factor = SecondFactor::Code(code);
+    let attempt = two_factor.complete_sign_in(challenge, factor, false).await?;
+    Ok(attempt.session)
+}
+```
+
+**The key encrypts the secrets of all authenticators.** Load it from a secret store, never from the database, and back it up separately. Without it, users need their recovery codes. To replace it, put the new one first and keep the old one with `with_old_key`. For a key service, implement `SecretProtector`.
+
+| The user wants to | Call | Needs |
+| --- | --- | --- |
+| Set up an authenticator | `begin_enrollment(token, None)`: show the secret, and the link as a QR code. Then `confirm_enrollment(token, code)`: show the recovery codes | A recent proof |
+| Change to another device | The same, with a code from the old one or a recovery code instead of `None` | A recent proof and a code |
+| Get new recovery codes | `regenerate_recovery_codes(token, code)` | The same |
+| Turn it off | `disable(token, factor)` | The same |
+| Do something sensitive | `confirm_identity(token, password, factor)`, before for example `change_email` | |
+
+- A recent proof is a sign-in or `confirm_password` from the last 5 minutes. Otherwise the answer is `ProofRequired`.
+- A code works once, so nobody can use the one from the sign-in again. For the next action, the user waits for the next code.
+- `confirm_enrollment`, `disable` and `confirm_identity` return a new session token. The first two end all other sessions.
+- Five wrong codes in a row start a pause of 15 minutes, and 100 within 30 days disable the authenticator. Recovery codes still work. `TwoFactorAttempt::failure` has the reason, for logs and for a message to the user, but not for the answer.
+- If a user has lost everything, an administrator who has made sure who is asking calls `IdentityManager::disable_two_factor_without_proof`.
+- For browsers, keep the challenge in a cookie of its own, as the example does.
+
+### Rate limits
+
+`InMemoryRateLimiter` counts for one instance of your application. Two parts work together:
+
+| Part | Limits | Where |
+| --- | --- | --- |
+| Middleware `limit_address` | One address | A layer around the route |
+| `ActionLimits::acquire_account` | An account, and an account from one address | In the handler, **before** `authenticate` |
+
+`ActionLimits::suggested(LimitedAction::SignIn)` has values to start with. The [documentation of `web::limit`](src/web/limit.rs) shows the set-up. Serve the application with `into_make_service_with_connect_info::<SocketAddr>()`, and list your proxies in `TrustedProxies`. Each has to add the caller's address to `X-Forwarded-For` or replace the header. Without the first, every request gets 500, and without the second, all users behind the proxy share one limit.
+
+A limit does not replace lockout: it is forgotten at a restart. For several instances, implement the trait `RateLimiter` with a shared store.
 
 ### Password reset
 
@@ -261,24 +377,25 @@ type Users = IdentityManager<String, SqlUserAccountStore<sqlx::Sqlite, String>>;
 async fn request_reset(users: &Users, email: &str) -> Result<(), IdentityError<sqlx::Error>> {
     if let Some(user) = users.find_by_email(email).await? {
         let token = users.generate_password_reset_token(&user).await?;
-        // The stored address, not the one typed in.
-        send_mail(user.email.as_deref(), token.expose());
+        // The stored address, not the one typed in. The link needs the ID and the token.
+        send_mail(user.email.as_deref(), &user.id, token.expose());
     }
     Ok(())
 }
 
+/// By ID, not by address: otherwise the time it takes tells who has an account.
 async fn reset(
     users: &Users,
-    email: &str,
+    user_id: &String,
     token: &str,
     new_password: &str,
 ) -> Result<(), IdentityError<sqlx::Error>> {
-    let user = users.find_by_email(email).await?;
+    let user = users.find_by_id(user_id).await?;
     let mut user = user.ok_or(IdentityError::InvalidToken)?;
     users.reset_password(&mut user, token, new_password).await
 }
 
-fn send_mail(_address: Option<&str>, _token: &str) {}
+fn send_mail(_address: Option<&str>, _user_id: &str, _token: &str) {}
 ```
 
 Limit how often one address can be sent mail. Asking again does not cancel earlier tokens, because anyone can ask.
@@ -328,7 +445,7 @@ Aggregate options with `#[serde(default)]`.
 | `sign_in`      | `SignInOptions`   | Default sign-in options  |
 | `token`        | `TokenOptions`    | Default token lifetimes  |
 | `hashing`      | `HashingOptions`  | Default hashing options  |
-| `auto_migrate` | `bool`            | `false` (not read yet)   |
+| `auto_migrate` | `bool`            | `false`. **No effect yet**   |
 
 ### `PasswordOptions`
 
@@ -368,7 +485,7 @@ How many passwords a manager and its clones hash at the same time, on Tokio's bl
 
 | Option                         | Default                                                               |
 | ------------------------------ | --------------------------------------------------------------------- |
-| `require_unique_email`         | `true`                                                                |
+| `require_unique_email`         | `true`. `false` only skips the first check: the unique index still applies |
 | `allowed_user_name_characters` | `abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-._@+` |
 
 ### `SignInOptions`
@@ -387,21 +504,12 @@ How many passwords a manager and its clones hash at the same time, on Tokio's bl
 | `phone_confirmation_lifetime_secs` | `900` |
 | `session_lifetime_secs`        | `28800` |
 | `session_idle_secs`            | `0` (no limit) |
+| `persistent_session_lifetime_secs` | `1209600` (14 days) |
+| `fresh_proof_secs`             | `300` |
 
-### `IdentityConfig`
+### Settings without an effect
 
-| Field               | Default                    |
-| ------------------- | -------------------------- |
-| `database_provider` | `DatabaseProvider::Sqlite` |
-| `id_type`           | `IdentityIdType::String`   |
-
-Constructors:
-
-- `IdentityConfig::sqlite()`
-- `IdentityConfig::postgres()`
-- `IdentityConfig::mysql()`
-- `IdentityConfig::with_database_provider(...)`
-- `IdentityConfig::with_id_type(...)`
+`IdentityOptions::auto_migrate`, `IdentityConfig` with `DatabaseProvider` and `IdentityIdType`, and the options given to `IdentityBuilder` change nothing yet. The store type chooses the database, and the type parameter `TId` the ID. [The full list](docs/feature-matrix.md#public-items-without-an-effect).
 
 ### Planned options
 
@@ -431,12 +539,13 @@ The following ASP.NET-style options are **Planned**:
 | `generate_email_confirmation_token` / `generate_phone_confirmation_token` | `async fn generate_*_confirmation_token(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Issues a single-use, expiring token for the current address |
 | `confirm_email` / `confirm_phone_number` | `async fn confirm_*(&mut UserAccount<TId>, token) -> Result<(), IdentityError<E>>` | Uses up the token and confirms |
 | `confirm_email_without_proof` / `confirm_phone_number_without_proof` | `async fn confirm_*_without_proof(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>` | For administrators and imports only |
+| `disable_two_factor_without_proof` | `async fn disable_two_factor_without_proof(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>` | For administrators: turns two-factor off and ends all sessions |
 | `delete_expired_tokens` | `async fn delete_expired_tokens() -> Result<u64, IdentityError<E>>` | Deletes rows of expired tokens and sessions |
 | `renormalize_users` | `async fn renormalize_users() -> Result<RenormalizedUsers<TId>, IdentityError<E>>` | Run [once after an upgrade](docs/upgrading.md#names-and-email-addresses) |
 
-The `_async` variants do the same as the methods of `TIdentityManager` below, without blocking the async runtime, and within `HashingOptions::max_concurrent`.
+The `_async` methods hash on blocking threads, within `HashingOptions::max_concurrent`.
 
-The methods that take or return a token need a store that implements `SecurityTokenStore`, as the SQL stores do.
+The methods that take or return a token, and `delete_expired_tokens`, need a store that implements `SecurityTokenStore`, and `disable_two_factor_without_proof` one that implements `TwoFactorStore`. The SQL stores implement both.
 
 ### `TIdentityManager<TId>`
 
@@ -457,7 +566,6 @@ The methods that take or return a token need a store that implements `SecurityTo
 | `update` / `delete` | `async fn update/delete(...) -> Result<...>` | Updates or deletes a user. `update` returns `ConcurrencyFailure` if the user changed since it was loaded |
 | `set_email` | `async fn set_email(...) -> Result<(), IdentityError<E>>` | Changes the email address, which is then unconfirmed. Ends all sessions |
 | `set_phone_number` | `async fn set_phone_number(...) -> Result<(), IdentityError<E>>` | The same for the phone number |
-| `set_two_factor_enabled`                        | `async fn set_two_factor_enabled(&mut UserAccount<TId>, enabled) -> Result<(), IdentityError<E>>` | Stores the two-factor enabled flag                         |
 | `update_security_stamp`                         | `async fn update_security_stamp(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`           | Generates a new security stamp                             |
 | `access_failed` | `async fn access_failed(&mut UserAccount<TId>) -> Result<bool, IdentityError<E>>` | Counts a failed sign-in and reports whether the user is locked out |
 | `reset_access_failed_count` | `async fn reset_access_failed_count(...) -> Result<(), IdentityError<E>>` | Clears failures and the automatic lockout, never an administrator's |
@@ -467,7 +575,7 @@ The methods that take or return a token need a store that implements `SecurityTo
 
 Available methods: `has_password`, `add_password`, and `set_user_name`.
 
-Planned methods: changing an address by token, dedicated access-failed count getter, and full external 2FA methods.
+Planned methods: changing an address only after the new one is confirmed. `set_email` and `set_phone_number` replace it at once and mark it unconfirmed.
 
 ### `SignInManager<TId, TStore, H>`
 
@@ -475,26 +583,45 @@ Planned methods: changing an address by token, dedicated access-failed count get
 | ------------------ | ------------------------------------------------------------------- | --------------------------------------- |
 | `new`              | `fn new(user_manager, hasher: H, options: IdentityOptions) -> Self` | Constructs a sign-in manager            |
 | `identity_manager` | `fn identity_manager(&self) -> &IdentityManager<...>`               | Returns the underlying identity manager |
+| `with_password_validator` | `fn with_password_validator(self, impl PasswordValidator) -> Self` | Adds a check for new passwords |
 | `authenticate` | `async fn authenticate(name, password, lockout_on_failure) -> Result<SignInAttempt<TId>, IdentityError<E>>` | Like `password_sign_in`, and returns the verified user for the session |
 | `create_session` | `async fn create_session(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Starts a session for a user who has just proved who they are. Refuses users with two-factor on |
-| `create_session_with` | `async fn create_session_with(&UserAccount<TId>, SessionStart) -> Result<SecretToken, IdentityError<E>>` | The same, and records how the user signed in. With two-factor on, the methods must include `SecondFactor`, which **your** code has checked |
-| `create_session_after_two_factor` | `async fn create_session_after_two_factor(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | The same, once **your** code has checked the second factor |
+| `create_session_with` | `async fn create_session_with(&UserAccount<TId>, SessionStart) -> Result<SecretToken, IdentityError<E>>` | The same, and records how the user signed in. Refuses a second factor among the methods: only `TwoFactorManager` checks one |
 | `find_session_user` | `async fn find_session_user(token) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the owner of a valid session |
 | `authenticate_session` | `async fn authenticate_session(token) -> Result<Option<Principal<TId>>, IdentityError<E>>` | The same, with roles and claims. From the trait `SessionAuthenticator` |
 | `confirm_password` | `async fn confirm_password(token, password) -> Result<SecretToken, IdentityError<E>>` | Asks for the password again and renews the session. The fifth wrong one ends it |
 | `change_password` | `async fn change_password(token, current, new) -> Result<SecretToken, IdentityError<E>>` | Changes the password, keeps this session and ends the others. Counts like `confirm_password` |
-| `revoke_session` / `revoke_sessions` | `async fn revoke_session(token) -> Result<bool, ...>`, `revoke_sessions(&TId) -> Result<u64, ...>` | Ends one session, or all sessions of a user |
+| `change_email` | `async fn change_email(token, email) -> Result<SecretToken, IdentityError<E>>` | Changes the address, keeps this session and ends the others. Needs a fresh proof |
+| `find_recently_authenticated_user` | `async fn find_recently_authenticated_user(token) -> Result<UserAccount<TId>, IdentityError<E>>` | The owner of a session with a fresh proof, or `ProofRequired` |
+| `list_sessions` / `revoke_session_by_id` | `async fn list_sessions(&TId) -> Result<Vec<SessionInfo>, ...>`, `revoke_session_by_id(&TId, session_id) -> Result<bool, ...>` | Shows a user's sessions, and ends one of them |
+| `revoke_session` / `revoke_sessions` | `async fn revoke_session(token) -> Result<bool, ...>`, `revoke_sessions(&TId) -> Result<u64, ...>` | Ends one session, or all sessions of a user and any sign-in that waits for its second factor |
 | `validate_security_stamp` | `async fn validate_security_stamp(&TId, stamp) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the user if a session with this stamp is still valid. Only for hosts with sessions of their own |
+
+### `TwoFactorManager<TId, TStore, P, H>`
+
+Needs the feature `mfa`. All methods are async and return `Result<…, IdentityError<E>>`.
+
+| Method | Signature | Description |
+| --- | --- | --- |
+| `new` | `fn new(sign_in, protector: P, issuer) -> Self` | `issuer` is the name that the app shows |
+| `start_challenge` | `start_challenge(&UserAccount<TId>) -> SecretToken` | The second step begins. Only for the user that `authenticate` returned |
+| `complete_sign_in` | `complete_sign_in(challenge, SecondFactor, persistent) -> TwoFactorAttempt<TId>` | Checks the code and starts the session |
+| `confirm_identity` | `confirm_identity(token, password, SecondFactor) -> SecretToken` | A fresh proof with both factors |
+| `begin_enrollment` | `begin_enrollment(token, Option<SecondFactor>) -> Enrollment` | A new secret, which changes nothing yet |
+| `confirm_enrollment` | `confirm_enrollment(token, code) -> TwoFactorEnabled` | Turns two-factor on, or changes the device |
+| `regenerate_recovery_codes` | `regenerate_recovery_codes(token, code) -> Vec<SecretToken>` | Replaces all recovery codes |
+| `disable` | `disable(token, SecondFactor) -> SecretToken` | Turns two-factor off |
+| `status` | `status(&TId) -> TwoFactorStatus` | What is set up, and how many recovery codes are left |
 
 ### `TSignInManager<TId>`
 
 | Method             | Signature                                                                                                 | Description                                       |
 | ------------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------- |
 | `password_sign_in` | `async fn password_sign_in(name, password, lockout_on_failure) -> Result<SignInResult, IdentityError<E>>` | Performs password sign-in policy checks           |
-| `sign_in`          | `async fn sign_in(&UserAccount<TId>, persistent) -> Result<SignInResult, IdentityError<E>>`               | Evaluates whether direct sign-in is allowed       |
+| `sign_in`          | `async fn sign_in(&UserAccount<TId>, persistent) -> Result<SignInResult, IdentityError<E>>`               | Checks whether the user may sign in. Starts no session, and `persistent` has no effect |
 | `can_sign_in`      | `fn can_sign_in(&UserAccount<TId>) -> Result<bool, IdentityError<E>>`                                     | Applies configured email/phone confirmation rules |
 
-Planned: cookie sessions, second-factor verification, external login sign-in, remembered 2FA client behavior.
+Planned: external login sign-in.
 
 ### `SignInResult`
 
@@ -523,8 +650,8 @@ Planned: `role_exists`, role claim add/remove/get.
 | ------------------------------ | ---------------------------------------------------------------------- | ------------------------------------- |
 | `new` / `store`                | `fn new(store)`, `fn store(&self) -> &TStore`                          | Constructs and exposes the user store |
 | `find_by_id`                   | `async fn find_by_id(&TId) -> Result<Option<UserAccount<TId>>, E>`     | Finds a user                          |
-| `find_by_email`                | `async fn find_by_email(email) -> Result<Option<UserAccount<TId>>, E>` | Finds a user by email                 |
-| `create` / `update` / `delete` | `async fn create/update/delete(...) -> Result<...>`                    | Performs basic user persistence       |
+| `find_by_email`                | `async fn find_by_email(email) -> Result<Option<UserAccount<TId>>, E>` | Expects a normalized address          |
+| `create` / `update` / `delete` | `async fn create/update/delete(...) -> Result<...>`                    | Stores the user **as given**: no validation, normalization or hashing. Use `IdentityManager` |
 
 ### `UserClaimManager<TId, TStore>` / `TUserClaimManager<TId>`
 
@@ -574,17 +701,18 @@ Planned: role-name convenience methods, `is_in_role`, and batch add/remove.
 | ----------------------- | ------------------------------------------------------------------------------------------------------------------- |
 | `Entity`                | `id(&self) -> Id`                                                                                                   |
 | `Repository<E>`         | `find_by_id`, `create`, `update`, `delete`, `bulk_create`, `bulk_upsert`, `bulk_update`, `bulk_delete`, `find_page`; `exists` has a default |
-| `UserAccountStore<TId>` | `Repository` methods plus `find_by_email`, `find_by_name`                                                           |
+| `UserAccountStore<TId>` | `Repository` methods plus `find_by_email`, `find_by_name`, `update_if_unchanged`, `record_failed_access`, `reset_failed_access`, `set_lockout_end`, `upgrade_password_hash`, `complete_sign_in` |
 | `RoleStore<TId>`        | `Repository` methods plus `find_by_name`                                                                            |
 | `UserClaimStore<TId>`   | `add_claim`, `get_claims`, `remove_claim`, `remove_claims`                                                          |
 | `UserLoginStore<TId>`   | `add_login`, `remove_login`, `get_logins`, `find_by_login`                                                          |
 | `UserRoleStore<TId>`    | `add_to_role`, `remove_from_role`, `get_roles_for_user`, `get_users_in_role`                                        |
 | `UserTokenStore<TId>`   | `set_token`, `get_token`, `remove_token`, `remove_tokens`                                                           |
 | `SecurityTokenStore<TId>` | `issue_token`, `find_token_owner`, `reset_password`, `confirm_contact`, `revoke_token`, `revoke_tokens`, `delete_expired_tokens`     |
-| `SessionStore<TId>` | `issue_session`, `find_session`, `extend_session`, `count_session_attempt`, `clear_session_attempts`, `end_exhausted_session`, `renew_session`, `change_password_in_session` |
+| `SessionStore<TId>` | `issue_session`, `find_session`, `extend_session`, `count_session_attempt`, `uncount_session_attempt`, `end_exhausted_session`, `renew_session`, `change_password_in_session`, `change_email_in_session`, `list_sessions`, `revoke_session_by_id` |
+| `TwoFactorStore<TId>` | 13 methods for challenges, authenticators and recovery codes: see its documentation |
 | `AuthorizationStore<TId>` | `find_role_names`, `find_claims`                                                                                  |
 
-ASP.NET-style separate password, email, phone, lockout, 2FA, security-stamp and role-claim store traits are **Planned**.
+Role claims are **Planned**. Separate store traits for passwords, addresses and lockout, as in ASP.NET, are not.
 
 ### `PasswordHasher`
 
@@ -605,7 +733,7 @@ pub trait PasswordHasher: Send + Sync {
 }
 ```
 
-Available: `PasswordVerificationResult` has `Failed`, `Success`, and `SuccessRehashNeeded`. `Argon2PasswordHasher` is the default implementation and verifies legacy bcrypt hashes as `SuccessRehashNeeded`.
+Available: `PasswordVerificationResult` has `Failed`, `Success`, and `SuccessRehashNeeded`. `Argon2PasswordHasher` is the default implementation and, with the feature `bcrypt`, verifies bcrypt hashes as `SuccessRehashNeeded`.
 
 ## Extending
 
@@ -664,7 +792,7 @@ impl<TId: IdentityId> UserAccountStore<TId> for MyUserStore {
 
 A custom store can implement `Repository` plus the specialized store trait. Production implementations should enforce normalized lookup indexes and transaction semantics.
 
-For password reset, sessions and role checks, also implement `SecurityTokenStore`, `SessionStore` and `AuthorizationStore`.
+For password reset, sessions and role checks, also implement `SecurityTokenStore`, `SessionStore` and `AuthorizationStore`, and for two-factor `TwoFactorStore`.
 
 ### Implement a custom password hasher
 
@@ -695,31 +823,66 @@ Never put a password or hash in an error message. The managers call the hasher o
 
 The entity is `UserAccount<TId>`. A custom `TUser`, as in ASP.NET Core Identity, is **Planned**.
 
-For a custom key, implement `IdentityId`:
+For an ID type of your own, implement `IdentityId`, and the SQLx traits so that it is **stored as text of at most 36 characters**: the ID columns are text on every database. This one holds UUIDs. `Uuid` itself does not work, because SQLx sends it as binary.
 
 ```rust
 use std::fmt;
 
 use axum_identity::core::abstractions::identity_id::IdentityId;
 use serde::{Deserialize, Serialize};
+use sqlx::encode::IsNull;
+use sqlx::error::BoxDynError;
+use sqlx::{Database, Decode, Encode, Type};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-struct MyId(String);
+struct UserId(uuid::Uuid);
 
-impl fmt::Display for MyId {
+impl fmt::Display for UserId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.0)
+        self.0.fmt(f)
     }
 }
 
-impl IdentityId for MyId {
+impl IdentityId for UserId {
+    /// Unique, and impossible to guess.
     fn generate() -> Self {
-        todo!("return an ID that is unique and cannot be guessed")
+        Self(uuid::Uuid::new_v4())
+    }
+}
+
+impl<DB: Database> Type<DB> for UserId
+where
+    String: Type<DB>,
+{
+    fn type_info() -> DB::TypeInfo {
+        String::type_info()
+    }
+
+    fn compatible(ty: &DB::TypeInfo) -> bool {
+        String::compatible(ty)
+    }
+}
+
+impl<'q, DB: Database> Encode<'q, DB> for UserId
+where
+    String: Encode<'q, DB>,
+{
+    fn encode_by_ref(&self, buffer: &mut DB::ArgumentBuffer) -> Result<IsNull, BoxDynError> {
+        self.to_string().encode(buffer)
+    }
+}
+
+impl<'r, DB: Database> Decode<'r, DB> for UserId
+where
+    String: Decode<'r, DB>,
+{
+    fn decode(value: DB::ValueRef<'r>) -> Result<Self, BoxDynError> {
+        Ok(Self(String::decode(value)?.parse()?))
     }
 }
 ```
 
-The SQL stores also need the SQLx traits for the ID type.
+IDs are compared exactly. On MySQL, a column of yours that refers to `user_accounts.id` or `roles.id` has to be `VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`.
 
 ## Data model
 
@@ -731,7 +894,9 @@ The migrations create:
 - `user_claims`: user claim type/value rows
 - `user_logins`: provider/key/login association
 - `user_tokens`: provider/name/value token rows, stored as given
-- `security_tokens`: hashes of password reset tokens and sessions
+- `security_tokens`: hashes of password reset and confirmation tokens, sessions and two-factor challenges
+- `user_totp`: encrypted authenticator secrets
+- `user_recovery_codes`: hashes of recovery codes
 
 The entities expose matching Rust fields:
 
@@ -749,13 +914,13 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 ## Security notes
 
 - Passwords are hashed using `Argon2PasswordHasher` by default.
-- Existing bcrypt hashes verify successfully and receive `SuccessRehashNeeded`; successful sign-in automatically replaces the hash with Argon2id.
+- With the feature `bcrypt`, existing bcrypt hashes verify, and a successful sign-in replaces them with Argon2id. Hashes of passwords over 72 bytes or with a zero byte stay. **Without the feature, users with such a hash cannot sign in.**
 - Configure Argon2id through `Argon2Options`, and bcrypt with `BcryptPasswordHasher::new(cost)`. Settings outside [safe limits](docs/security-model.md#sec-18-weak-or-ignored-hashing-settings-fixed) are refused. A stored hash is replaced at sign-in if it is weaker than the configured settings.
-- Hashing runs on blocking threads, a limited number at a time: see [`HashingOptions`](#hashingoptions). `verify_password`, `hash_password` and `check_password` block the calling thread and are deprecated: use their `_async` variants.
+- Hashing runs on blocking threads, a limited number at a time: see [`HashingOptions`](#hashingoptions).
 - Never log plaintext passwords or password hashes.
 - Lockout is on for users created with `IdentityManager::create`: 5 failures lock the account for 5 minutes. Anyone who knows a user name can cause this, so also limit sign-ins by IP address. See [the security model](docs/security-model.md) for the trade-off.
-- `Authorization: Bearer` tokens are as good as a password until they expire: use TLS, and keep them out of logs and URLs.
-- This crate does not limit requests. Limit sign-in, registration and password reset yourself.
+- Session tokens are as good as a password until they expire: use TLS, and keep them out of logs and URLs.
+- Nothing is limited until you set it up. Limit sign-in, registration, confirmation and password reset with [rate limits](#rate-limits).
 - What the crate does by itself, and what it leaves to you, is listed in [the security model](docs/security-model.md#scope).
 - `SignInOptions` can require a confirmed email address or phone number. Confirming one needs [a token](#confirming-an-email-address-or-phone-number).
 
@@ -775,15 +940,19 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 - [ ] Complete role-name membership convenience methods — essential for v0.1
 - [ ] Complete claim replace/batch/users-for-claim APIs — essential for v0.1
 - [x] Email and phone confirmation by token
-- [ ] Changing an address only after confirmation, and short phone codes — essential for v0.1
+- [ ] Changing an address only after confirmation — essential for v0.1
+- [ ] Short phone codes — post-v0.1
 - [x] Idle limit for sessions, and asking for the password again
-- [ ] Cookie sessions with CSRF protection — essential for v0.1
+- [x] Cookie sessions with CSRF protection, and a list of sessions
+- [x] Rate limits in memory
+- [ ] Rate limits shared by several instances — post-v0.1
 - [ ] External login provider callback flows — post-v0.1
-- [ ] Authenticator, TOTP and recovery-code two-factor flows — post-v0.1
+- [x] Two-factor sign-in with an authenticator app (TOTP) and recovery codes
 - [ ] Role-claim entity, store and manager — post-v0.1
-- [ ] Separate validator, normalizer, confirmation and error-describer services — post-v0.1
+- [x] Custom password validator
+- [ ] Custom normalizer and error-describer services — post-v0.1
 - [ ] Claims identity and store options — post-v0.1
-- [ ] `IdentityBuilder::build()` and complete Axum service registration — under investigation
+- [ ] `IdentityBuilder::build()` and complete Axum service registration — essential for v0.1
 
 ## Development
 

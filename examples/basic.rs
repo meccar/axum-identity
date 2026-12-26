@@ -33,7 +33,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let mut user = UserAccount::<String>::create("");
 	let name = format!("user-{}", user.id);
 	user.user_name = Some(name.clone());
-	let password = "Correct-horse1";
+	let password = "correct horse battery";
 	sign_in
 		.identity_manager()
 		.create(&mut user, password)

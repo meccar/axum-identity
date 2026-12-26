@@ -23,6 +23,9 @@ type StoreError<TId, S> = <S as Repository<UserAccount<TId>>>::Error;
 pub trait SessionStore<TId: IdentityId>: SecurityTokenStore<TId> {
 	/// Stores a session if the user exists and still has the security stamp in `session`. Returns
 	/// `false`, storing nothing, otherwise.
+	///
+	/// **This checks no password, second factor, confirmation or lockout**, and stores the methods in
+	/// `session` as they are. Applications start sessions with `SignInManager` or `TwoFactorManager`.
 	fn issue_session(
 		&self,
 		session: NewSession<'_, TId>,

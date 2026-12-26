@@ -44,7 +44,7 @@ async fn headers(headers: HeaderMap) -> String {
 	format!("{headers:?}")
 }
 
-async fn wrong_id_type(_: AuthenticatedUser<uuid::Uuid>) {}
+async fn wrong_id_type(_: AuthenticatedUser<crate::common::UserId>) {}
 
 fn guarded(path: &str, policy: Policy<String>) -> Router<SignIn> {
 	Router::new()

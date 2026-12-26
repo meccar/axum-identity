@@ -12,6 +12,8 @@ erDiagram
     user_accounts ||--o{ user_logins : has
     user_accounts ||--o{ user_tokens : has
     user_accounts ||--o{ security_tokens : has
+    user_accounts ||--o| user_totp : has
+    user_accounts ||--o{ user_recovery_codes : has
 ```
 
 | Table | Primary key | Other indexes |
@@ -23,14 +25,16 @@ erDiagram
 | `user_logins` | `login_provider`, `provider_key` | `user_id` |
 | `user_tokens` | `user_id`, `login_provider`, `name` | None |
 | `security_tokens` | `token_hash` | `user_id`, `expires_at`, `idle_expires_at`, unique `session_id` |
+| `user_totp` | `user_id` | None |
+| `user_recovery_codes` | `user_id`, `code_hash` | None |
 
 No unique index has a `WHERE` clause. Each allows any number of `NULL`s, so users without an email address do not collide.
 
 All child tables cascade when the user or role is deleted. There is no role-claims table.
 
-`security_tokens` holds password reset tokens and sessions, as hashes. It has no entity: `SecurityTokenStore` reads and writes it in statements that also check the user, and `SessionStore` those for sessions. See [SEC-2](security-model.md).
+`security_tokens` holds password reset tokens, confirmation tokens, sessions and two-factor challenges, as hashes. It has no entity: `SecurityTokenStore` reads and writes it in statements that also check the user, and `SessionStore` those for sessions. See [SEC-2](security-model.md).
 
-These columns are used by sessions only:
+These columns are used by sessions and two-factor challenges only. A challenge becomes a session in the same row:
 
 | Column | Meaning. `NULL` in every session from before it existed |
 | --- | --- |
@@ -38,14 +42,28 @@ These columns are used by sessions only:
 | `authenticated_at`, `auth_methods` | When and how the user last proved who they are, such as `pwd mfa`. `NULL` means not known |
 | `idle_expires_at` | When the session ends without use. `NULL` means no such limit |
 | `last_used_at` | Written together with the idle limit, so it can be a tenth of that limit old |
-| `attempts` | Passwords tried inside the session. Never `NULL` |
+| `attempts` | Passwords tried inside the session, or codes at the challenge. Never `NULL` |
+
+`user_totp` and `user_recovery_codes` have no entity either. `TwoFactorStore` reads and writes them:
+
+| Column of `user_totp` | Meaning |
+| --- | --- |
+| `secret` | Encrypted by the `SecretProtector`. `NULL` until the first code was accepted |
+| `pending_secret`, `pending_expires_at` | A new one that waits for its first code |
+| `last_used_step` | The 30 seconds that the last accepted code belongs to. Only later ones are accepted |
+| `failed_count` | Wrong codes in a row |
+| `window_start`, `window_failures`, `previous_failures` | Wrong codes in the current window of 30 days and in the one before |
+| `retry_after` | The end of a pause |
+| `confirmed_at` | When the authenticator was set up |
+
+`user_recovery_codes` keeps used codes, with `used_at`, until new ones replace them all.
 
 ## Column types
 
 | Rust type | SQLite | PostgreSQL | MySQL |
 | --- | --- | --- | --- |
-| ID (`TId`) | `TEXT` | `TEXT` | `VARCHAR(36)` |
-| `Option<String>` text | `TEXT` | `TEXT` | `VARCHAR(256)`; `TEXT` for `password_hash`, claim and token values |
+| ID (`TId`), always text | `TEXT` | `TEXT` | `VARCHAR(36)`, exact |
+| `Option<String>` text | `TEXT` | `TEXT` | `VARCHAR(256)`; `VARCHAR(128)` for the provider of a login or token; `TEXT` for `password_hash`, claim and token values |
 | `lockout_end`, `auto_lockout_end`: `Option<i64>`, seconds since the Unix epoch | `INTEGER`, checked | `BIGINT` | `BIGINT` |
 | `created_at`, `expires_at` and the other times in `security_tokens`: `i64`, seconds since the Unix epoch | `INTEGER` | `BIGINT` | `BIGINT` |
 | `bool` | `BOOLEAN` | `BOOLEAN` | `TINYINT(1)` |
@@ -55,8 +73,7 @@ These columns are used by sessions only:
 
 | | SQLite | PostgreSQL | MySQL |
 | --- | --- | --- | --- |
-| Normalized names and emails, external login keys, token names, stamps, token hashes, session IDs | Exact | Exact | Exact (`utf8mb4_0900_bin`) |
-| `id`, `user_id`, `role_id` | Exact | Exact | **Ignores case and accents** (DB-17) |
+| IDs, normalized names and emails, external login keys, token names, stamps, token hashes, session IDs | Exact | Exact | Exact (`utf8mb4_0900_bin`) |
 | Display names, claims | Exact | Exact | Ignores case and accents; the crate never compares them in SQL |
 
 `utf8mb4_0900_bin` also keeps trailing spaces apart, which the older `utf8mb4_bin` does not.
@@ -67,6 +84,19 @@ What counts as the same name is decided in Rust, before the database sees it:
 | --- | --- |
 | User name, email address, role name | Trim ASCII whitespace, compose characters (Unicode NFC), upper case. A character that would become ASCII, such as `ı`, `ß` or the Kelvin sign, stays as it is, so `admın` is not `admin`. For roles this is public as `normalize_role_name` |
 | External login provider and key, token provider and name, claims | None. Only the same characters match, because only the provider knows what its keys mean |
+
+## Longest values
+
+The same on every database, checked before anything is sent (`SqlEntity::texts`). A value that is too long, or contains a null character, gives `sqlx::Error::InvalidArgument`, which names the column and not the value.
+
+| Value | Limit |
+| --- | --- |
+| IDs | 36 characters |
+| Provider of a login or token | 128 characters |
+| Names, email addresses, phone numbers, keys, stamps | 256 characters |
+| Password hashes, claim types and values, token values | 65,535 bytes |
+
+The managers refuse names and addresses that are too long before that, with `InvalidUserName` and `InvalidEmail`. **On SQLite and PostgreSQL, a longer value from before can still be read, but its row cannot be saved** until it is shortened.
 
 ## Compatibility matrix
 
@@ -87,7 +117,9 @@ What counts as the same name is decided in Rust, before the database sees it:
 | Sessions, roles and claims on protected routes | ✅ | ✅ | ✅ |
 | Read a user whose `lockout_end` is set | ✅ | ✅ | ✅ |
 | External logins, names, emails and tokens match exactly | ✅ | ✅ | ✅ |
-| IDs match exactly | ✅ | ✅ | ❌ DB-17 |
+| IDs match exactly | ✅ | ✅ | ✅ |
+| The same limits for text, and no null characters | ✅ | ✅ | ✅ |
+| Batches larger than a MySQL packet | ✅ | ✅ | ✅ |
 | One of several simultaneous registrations wins, the others get `Duplicate…` | ✅ | ✅ | ✅ |
 | One of several simultaneous links of an external login wins | ✅ | ✅ | ✅ |
 | Password sign-in | ✅ | ✅ | ✅ |
@@ -97,10 +129,11 @@ What counts as the same name is decided in Rust, before the database sees it:
 | `set_token` replaces a value, also in parallel | ✅ | ✅ | ✅ |
 | Every `Repository` method on composite keys | ✅ | ✅ | ✅ |
 | `String` IDs | ✅ | ✅ | ✅ |
-| `Uuid` IDs | ⚠️ stored as 16-byte blobs in a `TEXT` column | ❌ | ❌ |
+| `Uuid` as ID | Does not compile | Does not compile | Does not compile |
+| An ID type of the host, stored as text | ✅ | ✅ | ✅ |
 | `bulk_upsert` by ID, name, email or composite key | ✅ | ✅ | ✅ |
 | `bulk_upsert` that collides through another unique key | ✅ refused | ✅ refused | ✅ refused |
-| `bulk_upsert` with the same key twice in a batch | ⚠️ the last one wins | ⚠️ error (DB-16) | ⚠️ the last one wins |
+| `bulk_upsert` with the same key twice in a batch | ✅ refused | ✅ refused | ✅ refused |
 | Upgrade of existing roles and logins | ✅ | ✅ | ✅ |
 | Covered by CI at run time | ✅ | ✅ | ✅ |
 
@@ -146,9 +179,11 @@ SQLite once made this worse. It reads an unknown name in double quotes as a stri
 
 `VALUES(col)` in this position is deprecated in MySQL 8 but still works, and MariaDB has no alternative.
 
-### DB-7: UUID IDs work only on SQLite (medium, live)
+### DB-7: UUID IDs worked only on SQLite (fixed, was medium)
 
-SQLx sends UUIDs as binary or native `uuid`; the ID columns are text. `Uuid` still implements `IdentityId`, so the mismatch compiles and fails at run time.
+**Cause:** `Uuid` implemented `IdentityId`, but SQLx sends it as binary or native `uuid`, and the ID columns are text. It compiled, and failed at run time on PostgreSQL and MySQL. On SQLite it stored 16-byte blobs, which no text ID and no host table would match.
+
+**Fix:** `Uuid` is no `IdentityId` any more, so the compiler refuses it. An [ID type of the host](../README.md#extending) that stores UUIDs as text works on all three: `limits::an_id_type_of_the_host_works_when_stored_as_text`.
 
 ### DB-8: Unique violations were not translated (fixed, was medium)
 
@@ -188,22 +223,24 @@ When nothing is pending it only reads, so a restart does not depend on other wri
 
 Exported files run by the host's own migrator are recorded in the host's history table, so a later `migrate()` tries to apply them again and fails. Use one or the other. `export_migrations` now writes every migration.
 
-### DB-16: Limits differ between backends (medium, live)
+### DB-16: Limits differed between backends (fixed, was medium)
 
-- MySQL rejects names and keys over 256 characters, which the others accept.
-- Bulk inserts are split by parameter count only, so large rows can exceed MySQL's packet limit.
-- PostgreSQL rejects an upsert batch that contains the same key twice. On the others the last one wins.
+**Cause:** the crate left limits to the database. MySQL refused text over 256 characters, which the others stored. Batches were split by the number of parameters only: one of 72 MB broke the connection to MySQL, whose packets hold 64 MB. A key given twice in an upsert was an error on PostgreSQL, and the last one won on the others. PostgreSQL refuses null characters, the others stored them.
+
+**Fix:** [one set of limits](#longest-values), at most 200 rows for each statement, and a batch with a repeated key is refused as a whole, with nothing changed. Tests: `tests/contract/limits.rs`.
+
+**What is left:**
+
 - An upsert by email or name whose new row carries the ID of a third user fails on MySQL. The others update the row they found and ignore that ID. No other row changes on any of them.
 - On MySQL and PostgreSQL, two simultaneous batches that touch the same rows in a different order can deadlock. The database ends one of them with an error, and it changed nothing: sort batches, or try again.
 
-### DB-17: MySQL ignores case and accents in IDs (low, live)
+### DB-17: MySQL ignored case and accents in IDs (fixed, was low)
 
-`id`, `user_id` and `role_id` keep the default collation, so on MySQL `find_by_id("01abc…")` finds `01ABC…`. Generated IDs are upper case and never differ only in case. It matters in two cases:
+**Cause:** ID columns had the default collation, so on MySQL `find_by_id("01abc…")` found `01ABC…`. Generated IDs never differ only in case, but IDs that the host chooses can: two of them could not both exist, an upsert by ID replaced the other row, and a check in Rust (`if id == protected { deny }`) was stricter than the query after it.
 
-- **You choose your own `String` IDs.** Two that differ only in case cannot both exist, and an upsert by ID replaces the existing row.
-- **You compare an ID in Rust and then use it in a query.** `if id == protected { deny }` is exact, the query after it is not. Compare the ID of the row you loaded.
+**Fix:** every ID column of the crate is `utf8mb4_0900_bin`. This is written into the first migrations, because nothing has been released. MySQL cannot change these columns while foreign keys use them, and the crate cannot drop those of host tables. Test: `limits::ids_match_exactly`.
 
-**Not changed on purpose:** MySQL refuses to change these columns while foreign keys use them. The crate could drop and re-create its own, but not those of the host's tables, so the upgrade would fail there. This needs a decision: D7 in the [roadmap](implementation-roadmap.md#decisions-needed).
+**An existing MySQL database is refused by `migrate()`, and nothing in it changes.** [How to move its data](upgrading.md#ids-on-mysql).
 
 ## Performance
 
@@ -226,7 +263,7 @@ Median times in milliseconds before and after the fixes to DB-3 to DB-13. 20,000
 
 ## Changing the schema
 
-1. Edit or add the migration in all three directories. The crate is unpublished, but databases may already exist from the Git version: an edited migration fails its checksum there, so prefer a new file.
+1. Edit or add the migration in all three directories. After the first release, never edit a migration: an edited one fails its checksum in every existing database.
 2. Update the entity, `COLUMNS` and `bind_columns` together.
 3. On MySQL, give every text column that the crate compares `CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_bin`. A new unique key also belongs in `SqlEntity::UNIQUE_KEYS`.
 4. For MySQL, put one statement in each file, because it cannot roll back DDL. `export_migrations` picks up new files by itself.

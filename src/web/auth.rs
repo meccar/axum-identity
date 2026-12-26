@@ -35,8 +35,8 @@ use std::convert::Infallible;
 use std::future::{Future, ready};
 
 use axum::extract::{FromRequestParts, OptionalFromRequestParts, Request, State};
-use axum::http::header::{AUTHORIZATION, Entry, WWW_AUTHENTICATE};
-use axum::http::{HeaderMap, StatusCode, request::Parts};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, Entry, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, request::Parts};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
@@ -95,6 +95,9 @@ pub async fn authenticate<M: SessionAuthenticator>(
 ///
 /// With cookies, put **every** route inside this layer that sets or uses one, also the sign-in: see
 /// [`CookieSessions`]. A request from another site gets 403, and the route does not run.
+///
+/// Answers to a user whom a cookie has signed in get `Cache-Control: no-store`, unless the route says
+/// something else: it must not allow shared caches to keep what belongs to one user.
 pub async fn authenticate_with<M: SessionAuthenticator>(
 	State((authenticator, transport)): State<(M, SessionTransport)>,
 	request: Request,
@@ -157,7 +160,15 @@ async fn identify<M: SessionAuthenticator>(
 		}
 		request.extensions_mut().insert(Presented(token));
 	}
-	let response = next.run(request).await;
+	let signed_in = request.extensions().get::<SignedIn<M::Id>>().is_some();
+	let mut response = next.run(request).await;
+	// Unlike an `Authorization` header, a cookie does not keep shared caches from storing the answer.
+	if signed_in && browsers.is_some() {
+		let headers = response.headers_mut();
+		headers
+			.entry(CACHE_CONTROL)
+			.or_insert(HeaderValue::from_static("no-store"));
+	}
 	if let Some(browsers) = browsers
 		&& origin == OriginCheck::Unknown
 		&& browsers.cookie.is_set_by(&response)

@@ -2,7 +2,7 @@
 
 What the crate can and cannot do today, checked at commit `abac764` on 25 December 2026. **Verdict: not ready for production.** The password, session and storage core holds up. Two-factor sign-in, browser sessions, rate limiting and external sign-in are missing, and nine findings are open.
 
-**Milestone M1 has changed this picture since.** It closes SEC-12 and SEC-17, and adds session details, an idle limit and a limited hashing queue. The rest of this page still describes `abac764`.
+**Milestone M1 has changed this picture since.** It closes SEC-12 and SEC-17, and adds session details, an idle limit and a limited hashing queue. **M2** adds cookie sessions with CSRF protection, a list of sessions and an in-memory rate limiter. The rest of this page still describes `abac764`. **It is history: the current state is in the [release readiness audit](release-readiness-audit.md).**
 
 The plan is in [production-readiness-roadmap.md](production-readiness-roadmap.md).
 
@@ -50,7 +50,7 @@ All are present. None was contradicted.
 | DB-9 Missing indexes | Present in the migrations. **No test** | None |
 | DB-10 Inexact matching on MySQL | Verified, as for DB-6 | `external_identities_match_exactly` |
 
-DB-7 falls in the range "DB-3 to DB-10", but is **not fixed**: `Uuid` IDs work only on SQLite.
+DB-7 falls in the range "DB-3 to DB-10", but was not fixed then: `Uuid` IDs worked only on SQLite. **Fixed since.**
 
 ## Open findings
 
@@ -64,11 +64,13 @@ DB-7 falls in the range "DB-3 to DB-10", but is **not fixed**: `Uuid` IDs work o
 | SEC-18 ▸ **Fixed since.** Weak Argon2 settings accepted | Low | Release |
 | SEC-9 leftovers: synchronous methods still block, but are deprecated. The hashing queue now has a maximum | Medium under load | W-14 |
 | SEC-3 leftovers: old hash formats take a different time, registration reveals taken names | Low | - |
-| DB-7 `Uuid` IDs, DB-16 limits differ, DB-17 inexact IDs on MySQL | Medium, medium, low | Release |
+| DB-7 `Uuid` IDs, DB-16 limits differ, DB-17 inexact IDs on MySQL. **All fixed since** | Medium, medium, low | Release |
 
 ## The four workstreams today
 
 ### W-12 Two-factor
+
+**Implemented since**, see [mfa-design.md](mfa-design.md). This was the state before:
 
 | Part | Status | Where |
 | --- | --- | --- |
@@ -126,7 +128,7 @@ The session row holds no last use, sign-in method or sign-in time, and `SessionA
 | `IdentityError` and `SignInResult` are not `#[non_exhaustive]` | Each new variant breaks callers. Fix once, before adding any |
 | `SecurityTokenStore` is public | A new required method breaks custom stores. New abilities go in new traits, and sign-in has to require them |
 | Each manager has its own store, with no shared transaction | Two-factor and external sign-up change several tables at once. That needs single store methods |
-| Fields of `UserAccount` are public and `update` saves them | Code can switch `two_factor_enabled` off without the two-factor manager |
+| Fields of `UserAccount` are public and `update` saves them | Code could switch `two_factor_enabled` off without the two-factor manager. **Fixed since:** `create` and `update` refuse it |
 | Licence files named in `Cargo.toml` and README do not exist | Blocks publishing |
 
 ## Not covered

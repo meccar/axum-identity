@@ -10,7 +10,8 @@ use axum_identity::{
 };
 
 use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, migrated, sign_in, sign_in_with,
+	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, migrated, set_two_factor, sign_in,
+	sign_in_with,
 };
 
 async fn register(sign_in: &SignIn, name: &str) -> UserAccount<String> {
@@ -177,15 +178,9 @@ async fn security_changes_end_every_session() {
 	assert_eq!(owner(&sign_in, &token).await, None, "lifted lockout");
 
 	let token = session(&sign_in, &alice).await;
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	assert_eq!(owner(&sign_in, &token).await, None, "two-factor");
-	users
-		.set_two_factor_enabled(&mut alice, false)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, false).await;
 	let token = session(&sign_in, &alice).await;
 
 	// Changes that do not concern who may sign in, or that a stranger can cause, do not.
@@ -229,35 +224,14 @@ async fn a_session_is_not_started_for_a_user_who_may_not_sign_in() {
 		"{error}"
 	);
 
-	users
-		.set_two_factor_enabled(&mut alice, true)
-		.await
-		.unwrap();
+	set_two_factor(&db.pool, &mut alice, true).await;
 	let error = sign_in.create_session(&alice).await.unwrap_err();
-	assert!(matches!(error, IdentityError::NotAllowed), "{error}");
-	let token = sign_in
-		.create_session_after_two_factor(&alice)
-		.await
-		.unwrap();
-	assert_eq!(
-		owner(&sign_in, token.expose()).await,
-		Some(alice.id.clone())
-	);
-	let error = strict
-		.create_session_after_two_factor(&alice)
-		.await
-		.unwrap_err();
 	assert!(matches!(error, IdentityError::NotAllowed), "{error}");
 
 	users
 		.set_lockout_end(&mut alice, Some(i64::MAX))
 		.await
 		.unwrap();
-	let error = sign_in
-		.create_session_after_two_factor(&alice)
-		.await
-		.unwrap_err();
-	assert!(matches!(error, IdentityError::LockedOut), "{error}");
 	let error = sign_in.create_session(&alice).await.unwrap_err();
 	assert!(matches!(error, IdentityError::LockedOut), "{error}");
 }
