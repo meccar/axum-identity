@@ -9,15 +9,15 @@ use axum_identity::core::abstractions::session_store::{
 };
 use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::{
-	Argon2PasswordHasher, AuthMethod, IdentityError, IdentityOptions, SecretToken,
-	SessionAuthenticator, SessionInfo, SessionStart, SignInManager, SignInResult, TIdentityManager,
-	TSignInManager, UserAccount, UserAccountManager,
+	AuthMethod, IdentityError, IdentityOptions, SecretToken, SessionAuthenticator, SessionInfo,
+	SessionStart, SignInManager, SignInResult, TIdentityManager, TSignInManager, UserAccount,
+	UserAccountManager,
 };
 use tokio::task::JoinSet;
 
 use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated, sign_in,
-	sign_in_with,
+	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated,
+	sign_in, sign_in_with,
 };
 
 async fn register(sign_in: &SignIn, name: &str) -> UserAccount<String> {
@@ -538,7 +538,7 @@ async fn the_fifth_wrong_password_ends_the_session_and_only_that() {
 
 /// Counts password checks, and takes long enough for requests to overlap.
 #[derive(Clone)]
-struct SlowHasher(Argon2PasswordHasher, Arc<AtomicUsize>);
+struct SlowHasher(FastHasher, Arc<AtomicUsize>);
 
 impl PasswordHasher for SlowHasher {
 	fn hash_password(&self, password: &str) -> Result<String, String> {
@@ -680,7 +680,7 @@ async fn only_a_live_session_can_prove_or_change_anything() {
 
 /// Fails for some passwords, like one with a maximum length.
 #[derive(Clone)]
-struct PickyHasher(Argon2PasswordHasher);
+struct PickyHasher(FastHasher);
 
 impl PasswordHasher for PickyHasher {
 	fn hash_password(&self, password: &str) -> Result<String, String> {
@@ -761,7 +761,7 @@ async fn a_session_with_no_attempts_left_ends_at_the_next_one() {
 
 /// The hasher runs between the check of the session and the write, so everything can change there.
 #[derive(Clone)]
-struct MeddlingHasher(Argon2PasswordHasher, sqlx::Pool<crate::backend::Db>, String);
+struct MeddlingHasher(FastHasher, sqlx::Pool<crate::backend::Db>, String);
 
 impl PasswordHasher for MeddlingHasher {
 	fn hash_password(&self, password: &str) -> Result<String, String> {

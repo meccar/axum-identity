@@ -8,8 +8,8 @@
 ///         Busy => 503,
 ///         PasswordHash(_) | Store(_) => 500,
 ///         PasswordMismatch | InvalidToken => 401,
-///         NotAllowed | LockedOut => 403,
-///         PasswordValidation(_) | InvalidUserName | InvalidEmail => 400,
+///         NotAllowed | LockedOut | ProofRequired => 403,
+///         PasswordValidation(_) | InvalidUserName | InvalidEmail | InvalidPhoneNumber => 400,
 ///         DuplicateUserName | DuplicateEmail | SecurityStampMismatch | ConcurrencyFailure => 409,
 ///     }
 /// }
@@ -31,6 +31,8 @@ pub enum IdentityError<E> {
 	InvalidUserName,
 	#[error("invalid email address")]
 	InvalidEmail,
+	#[error("invalid phone number")]
+	InvalidPhoneNumber,
 	#[error("user name is already taken")]
 	DuplicateUserName,
 	#[error("email address is already taken")]
@@ -41,6 +43,11 @@ pub enum IdentityError<E> {
 	NotAllowed,
 	#[error("invalid or expired token")]
 	InvalidToken,
+	/// The user is signed in, but last proved who they are too long ago, in an unknown way, or without
+	/// the second factor that they have. Ask with `SignInManager::confirm_password`, or for a new
+	/// sign-in.
+	#[error("a fresh proof of identity is required")]
+	ProofRequired,
 	#[error("security stamp has changed")]
 	SecurityStampMismatch,
 	#[error("concurrency conflict")]

@@ -7,6 +7,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::security_token_store::SecurityTokenStore;
 use crate::core::entities::UserAccount;
+use crate::core::session::SessionInfo;
 
 type StoreError<TId, S> = <S as Repository<UserAccount<TId>>>::Error;
 
@@ -87,7 +88,35 @@ pub trait SessionStore<TId: IdentityId>: SecurityTokenStore<TId> {
 		&self,
 		change: SessionPasswordChange<'_, TId>,
 	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
+
+	/// Like [`Self::change_password_in_session`], for the email address, which becomes unconfirmed. The
+	/// count of attempts stays.
+	///
+	/// Fails with an error if another user has the address.
+	fn change_email_in_session(
+		&self,
+		change: SessionEmailChange<'_, TId>,
+	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
+
+	/// Returns the live sessions of a user, newest first and at most [`MAX_LISTED_SESSIONS`], with
+	/// their times. See [`SessionInfo::with_times`].
+	fn list_sessions(
+		&self,
+		user_id: &TId,
+		now: i64,
+	) -> impl Future<Output = Result<Vec<SessionInfo>, StoreError<TId, Self>>> + Send;
+
+	/// Deletes the session with this ID if it belongs to the user, also if it gets a new token at the
+	/// same moment. Returns whether there was one.
+	fn revoke_session_by_id(
+		&self,
+		user_id: &TId,
+		session_id: &str,
+	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
 }
+
+/// How many sessions [`SessionStore::list_sessions`] returns at most.
+pub const MAX_LISTED_SESSIONS: usize = 1000;
 
 /// A session to store. Times are seconds since the Unix epoch.
 #[derive(Clone, Copy)]
@@ -201,6 +230,29 @@ impl<TId: fmt::Debug> fmt::Debug for SessionPasswordChange<'_, TId> {
 	}
 }
 
+/// What to check and write for [`SessionStore::change_email_in_session`].
+#[derive(Clone, Copy)]
+pub struct SessionEmailChange<'a, TId> {
+	pub user_id: &'a TId,
+	pub old_security_stamp: &'a str,
+	pub old_token_hash: &'a str,
+	pub now: i64,
+	pub new_token_hash: &'a str,
+	pub email: &'a str,
+	pub normalized_email: &'a str,
+	pub security_stamp: &'a str,
+	pub concurrency_stamp: &'a str,
+}
+
+impl<TId: fmt::Debug> fmt::Debug for SessionEmailChange<'_, TId> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("SessionEmailChange")
+			.field("user_id", &self.user_id)
+			.field("now", &self.now)
+			.finish_non_exhaustive()
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -236,7 +288,18 @@ mod tests {
 			security_stamp: "secret-5",
 			concurrency_stamp: "secret-6",
 		};
-		let text = format!("{session:?} {renewal:?} {change:?}");
+		let email = SessionEmailChange {
+			user_id: &"alice",
+			old_security_stamp: "secret-1",
+			old_token_hash: "secret-2",
+			now: 1,
+			new_token_hash: "secret-3",
+			email: "secret-4",
+			normalized_email: "secret-5",
+			security_stamp: "secret-6",
+			concurrency_stamp: "secret-7",
+		};
+		let text = format!("{session:?} {renewal:?} {change:?} {email:?}");
 		assert!(text.contains("alice"));
 		assert!(!text.contains("secret"), "{text}");
 	}

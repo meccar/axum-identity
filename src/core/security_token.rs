@@ -1,4 +1,4 @@
-//! Random credentials that the crate issues: password reset tokens and sessions.
+//! Random credentials that the crate issues: password reset and confirmation tokens, and sessions.
 
 use std::fmt;
 
@@ -11,6 +11,8 @@ use sha2::{Digest, Sha256};
 pub enum TokenPurpose {
 	PasswordReset,
 	Session,
+	EmailConfirmation,
+	PhoneConfirmation,
 }
 
 impl TokenPurpose {
@@ -20,6 +22,8 @@ impl TokenPurpose {
 		match self {
 			Self::PasswordReset => "password-reset",
 			Self::Session => "session",
+			Self::EmailConfirmation => "email-confirmation",
+			Self::PhoneConfirmation => "phone-confirmation",
 		}
 	}
 }
@@ -37,11 +41,7 @@ impl SecretToken {
 	/// # Panics
 	/// Panics if the operating system cannot supply random bytes. There is no safe way to go on.
 	pub(crate) fn generate() -> Self {
-		let mut bytes = [0; 32];
-		rand::rngs::OsRng
-			.try_fill_bytes(&mut bytes)
-			.expect("the operating system supplies random bytes");
-		Self(hex(&bytes))
+		Self(hex(&random_bytes()))
 	}
 
 	#[cfg(feature = "web")]
@@ -74,7 +74,30 @@ pub(crate) fn hash_token(purpose: TokenPurpose, token: &str) -> String {
 	hex(&hasher.finalize())
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// Like [`hash_token`], for a token that is about one email address or phone number. With any other,
+/// the hash differs, so the token proves nothing about it.
+pub(crate) fn hash_token_about(purpose: TokenPurpose, address: &str, token: &str) -> String {
+	let mut hasher = Sha256::new();
+	hasher.update(purpose.as_str());
+	hasher.update([0]);
+	// With the length, no two pairs of address and token give the same input.
+	hasher.update((address.len() as u64).to_be_bytes());
+	hasher.update(address);
+	hasher.update(token);
+	hex(&hasher.finalize())
+}
+
+/// # Panics
+/// Panics if the operating system cannot supply random bytes.
+pub(crate) fn random_bytes() -> [u8; 32] {
+	let mut bytes = [0; 32];
+	rand::rngs::OsRng
+		.try_fill_bytes(&mut bytes)
+		.expect("the operating system supplies random bytes");
+	bytes
+}
+
+pub(crate) fn hex(bytes: &[u8]) -> String {
 	use fmt::Write;
 	bytes
 		.iter()
@@ -109,5 +132,19 @@ mod tests {
 			hash_token(TokenPurpose::Session, "abc"),
 			hash_token(TokenPurpose::PasswordReset, "abc")
 		);
+	}
+
+	#[test]
+	fn the_hash_of_a_confirmation_token_depends_on_everything() {
+		use TokenPurpose::{EmailConfirmation, PhoneConfirmation};
+		let hashes = std::collections::HashSet::from([
+			hash_token_about(EmailConfirmation, "ab", "c"),
+			hash_token_about(EmailConfirmation, "a", "bc"),
+			hash_token_about(EmailConfirmation, "ab", "d"),
+			hash_token_about(EmailConfirmation, "aB", "c"),
+			hash_token_about(PhoneConfirmation, "ab", "c"),
+			hash_token(EmailConfirmation, "c"),
+		]);
+		assert_eq!(hashes.len(), 6);
 	}
 }

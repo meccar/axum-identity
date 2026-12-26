@@ -23,6 +23,9 @@ pub use crate::core::entities::{
 	UserToken, UserTokenKey, normalize_role_name,
 };
 pub use crate::core::errors::{IdentityError, IdentityErrorDescription, IdentityResult};
+pub use crate::core::rate_limit::{
+	ActionLimits, Decision, InMemoryRateLimiter, LimitKey, LimitedAction, Quota, RateLimiter,
+};
 pub use crate::core::security_token::{SecretToken, TokenPurpose};
 pub use crate::core::session::{AuthMethod, SessionInfo, SessionStart};
 pub use crate::infra::identity_builder::IdentityBuilder;

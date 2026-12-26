@@ -1,5 +1,8 @@
 #![cfg(feature = "sqlite")]
 
+#[cfg(feature = "web")]
+#[path = "sqlite/browser_example.rs"]
+mod browser_example;
 mod common;
 mod contract;
 #[cfg(feature = "web")]

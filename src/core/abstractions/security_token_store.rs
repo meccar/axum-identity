@@ -9,7 +9,7 @@ use crate::core::security_token::TokenPurpose;
 
 type StoreError<TId, S> = <S as Repository<UserAccount<TId>>>::Error;
 
-/// Stores password reset tokens and sessions. [`SessionStore`](super::session_store::SessionStore) adds
+/// Stores password reset and confirmation tokens, and sessions. [`SessionStore`](super::session_store::SessionStore) adds
 /// what only sessions need.
 ///
 /// It extends the user store because a token is only as good as the user's security stamp: both
@@ -41,6 +41,18 @@ pub trait SecurityTokenStore<TId: IdentityId>: UserAccountStore<TId> {
 	fn reset_password(
 		&self,
 		reset: PasswordReset<'_, TId>,
+	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
+
+	/// Marks the user's email address or phone number as confirmed, if the user owns a live token with
+	/// this hash for it, and deletes every live token of that user for the same purpose.
+	///
+	/// Must be one atomic step that checks that the user still has `security_stamp`, that the address
+	/// is still `address`, that no administrator's lockout is in force, and that **this call** deleted
+	/// the token: of parallel calls with one token, only one may succeed. Returns `false`, changing
+	/// nothing, otherwise.
+	fn confirm_contact(
+		&self,
+		confirmation: ContactConfirmation<'_, TId>,
 	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
 
 	/// Deletes one token. Returns `false` if there was none.
@@ -108,6 +120,47 @@ impl<TId: fmt::Debug> fmt::Debug for PasswordReset<'_, TId> {
 	}
 }
 
+/// What a confirmation token is about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Contact {
+	Email,
+	Phone,
+}
+
+impl Contact {
+	/// The purpose of the tokens that confirm it.
+	#[must_use]
+	pub const fn purpose(self) -> TokenPurpose {
+		match self {
+			Self::Email => TokenPurpose::EmailConfirmation,
+			Self::Phone => TokenPurpose::PhoneConfirmation,
+		}
+	}
+}
+
+/// What to check and write for [`SecurityTokenStore::confirm_contact`].
+pub struct ContactConfirmation<'a, TId> {
+	pub contact: Contact,
+	/// The email address or phone number as stored for the user.
+	pub address: &'a str,
+	pub token_hash: &'a str,
+	pub user_id: &'a TId,
+	pub security_stamp: &'a str,
+	pub now: i64,
+	/// The new one, so that older copies of the user cannot be saved over the confirmation.
+	pub concurrency_stamp: &'a str,
+}
+
+impl<TId: fmt::Debug> fmt::Debug for ContactConfirmation<'_, TId> {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.debug_struct("ContactConfirmation")
+			.field("contact", &self.contact)
+			.field("user_id", &self.user_id)
+			.field("now", &self.now)
+			.finish_non_exhaustive()
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -130,7 +183,16 @@ mod tests {
 			security_stamp: "secret-3",
 			concurrency_stamp: "stamp",
 		};
-		let text = format!("{token:?} {reset:?}");
+		let confirmation = ContactConfirmation {
+			contact: Contact::Email,
+			address: "secret-0",
+			token_hash: "secret-1",
+			user_id: &"alice",
+			security_stamp: "secret-2",
+			now: 1,
+			concurrency_stamp: "stamp",
+		};
+		let text = format!("{token:?} {reset:?} {confirmation:?}");
 		assert!(text.contains("alice"));
 		assert!(!text.contains("secret"), "{text}");
 	}

@@ -1,8 +1,8 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-10, R-13, R-14 and R-18. No critical finding is open, and the only high ones left are API design and missing features. **Next:** the rest of R-10, then R-09.
+**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-09, R-10, R-13, R-14, R-18 and R-20. No critical finding is open, and the only high ones left are IMP-3, API design and missing features. **Next:** the rest of R-09.
 
-The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules" and still open. The work request titled "R-10: Authentication hardening" covers SEC-3 and SEC-9, not SEC-10, SEC-18 and IMP-5.
+The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules". The work requests titled "R-10" cover SEC-3 and SEC-9, and then SEC-7, SEC-8, SEC-10 and SEC-18, but not IMP-5.
 
 Based on an audit of commit `6e110b8` covering features, implementation, database, security, testing and API design.
 
@@ -165,23 +165,25 @@ Planned as a small item that would switch password reset off until R-20. Extende
 - [x] Protected routes answer 401 signed out, 403 without the role or claim, and 500 if the database fails.
 - [x] A user with two-factor on gets no session from a password alone. This replaces "two-factor cannot be enabled", which would have broken hosts that check the second factor themselves (IMP-7).
 
-### R-09: Manager rules applied consistently
+### R-09: Manager rules applied consistently (main part done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-06, D2 · **Closes:** IMP-2, IMP-3, IMP-4, SEC-8, SEC-12, part of SEC-7
 
-- [ ] `update` applies the same validation, uniqueness and confirmation rules as the setters. Removing an email frees the address.
+- [x] `update` applies the same validation and confirmation rules as the setters. Removing an email frees the address.
 - [ ] After any failed method, the caller's `UserAccount` equals its earlier value (tested with a store that rejects writes).
-- [ ] Changing the name or phone rotates the security stamp. Email and two-factor already do.
-- [ ] Confirming a missing email or phone returns an error.
-- [ ] The managers use `PasswordValidator` and `LookupNormalizer`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
-- [ ] Password length counts characters, and names and passwords have maximum lengths.
+- [x] Changing the name or phone rotates the security stamp, as email and two-factor do.
+- [x] Confirming a missing email or phone returns an error.
+- [x] The managers use `PasswordValidator`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
+- [ ] The same for `LookupNormalizer`.
+- [x] Password length counts characters and has a maximum.
+- [ ] User names have a maximum length.
 - [x] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
 
 ### R-10: Sign-in hardening (main part done)
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3 and SEC-9 (done), SEC-10, SEC-18, IMP-5
+**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10 and SEC-18 (done), IMP-5
 
-Hashing runs on blocking threads with a limit. `check_password` and the other synchronous methods stay as they are, with `_async` variants beside them. Making the trait methods async is left to R-16.
+Hashing runs on blocking threads with a limit. `check_password` and the other synchronous methods stay, but are deprecated in favour of the `_async` ones. Making the trait methods async is left to R-16.
 
 - [x] Every refused sign-in runs exactly one password hash, including unknown users and users with no password (checked with a counting hasher).
 - [x] `NotAllowed` is returned only after a correct password, and never during a lockout.
@@ -190,7 +192,9 @@ Hashing runs on blocking threads with a limit. `check_password` and the other sy
 - [x] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers. Measured: 14 to 21 ms, before the change 134 to 194 ms. On an overloaded machine it was up to 60 ms, before 436 ms.
 - [x] A weak legacy hash is upgraded even if its password fails the current policy.
 - [x] A damaged hash is an error in `verify_password`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
-- [ ] The same for hashes in a format the hasher does not support (IMP-5). Argon2 settings below a safe minimum are rejected.
+- [x] Argon2 and bcrypt settings outside safe limits are rejected (SEC-18).
+- [x] A hash is replaced only if a new one is stronger, with either hasher (SEC-10).
+- [ ] A hash in a format the hasher does not support is an error in `verify_password` too (IMP-5).
 
 ### R-11: Ownership checks on removal (done)
 
@@ -278,14 +282,16 @@ These break callers, so they belong before the first published release.
 
 ## Milestone 4: Usable 0.1
 
-### R-20: Confirmation tokens
+### R-20: Confirmation tokens (main part done)
 
 **Severity:** High (missing) · **Complexity:** M · **Depends on:** R-09 · **Closes:** rest of SEC-7
 
 Uses the tokens of R-08, with new purposes.
 
 - [x] Password reset requires a token.
-- [ ] Email confirmation and email change require a token, which fails for any other address.
+- [x] Email and phone confirmation require a token, which fails for any other address.
+- [ ] Changing an address takes effect only after the new one is confirmed.
+- [ ] Short phone codes, with a limit for wrong ones.
 
 ### R-21: Roles by name
 

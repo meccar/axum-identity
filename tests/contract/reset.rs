@@ -5,17 +5,17 @@ use std::time::Duration;
 
 use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::{
-	Argon2PasswordHasher, IdentityError, IdentityManager, IdentityOptions, SecretToken,
-	SignInResult, TIdentityManager, TSignInManager, UserAccount, UserAccountManager,
+	IdentityError, IdentityManager, IdentityOptions, SecretToken, SignInResult, TIdentityManager,
+	TSignInManager, UserAccount, UserAccountManager,
 };
 use tokio::sync::{Barrier, oneshot};
 
 use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated, sign_in,
-	sign_in_with,
+	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated,
+	sign_in, sign_in_with,
 };
 
-const THIRD_PASSWORD: &str = "Third3#Pass";
+const THIRD_PASSWORD: &str = "Third3#Password";
 
 async fn register(sign_in: &SignIn, name: &str) -> UserAccount<String> {
 	let mut user = UserAccount::<String>::create(name);
@@ -157,7 +157,7 @@ async fn an_expired_token_is_refused_and_can_be_purged() {
 /// Pauses while hashing the new password, which is after the early check of the token.
 #[derive(Clone)]
 struct PausingHasher {
-	inner: Argon2PasswordHasher,
+	inner: FastHasher,
 	gate: Arc<Mutex<Option<Gate>>>,
 }
 
@@ -329,7 +329,7 @@ async fn race(sign_in: &SignIn, alice: &UserAccount<String>, tokens: Vec<SecretT
 		.map(|(n, token)| {
 			let (sign_in, mut alice, start) = (sign_in.clone(), alice.clone(), start.clone());
 			tokio::spawn(async move {
-				let password = format!("Racing{n}#Pass");
+				let password = format!("Racing{n}#Password");
 				start.wait().await;
 				let users = sign_in.identity_manager();
 				let result = users

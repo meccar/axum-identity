@@ -55,6 +55,10 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 - A refused sign-in must not show why: unknown user, wrong password and lockout give the same `SignInResult` after one hash and the same statements. The reason goes in `SignInAttempt::failure`. `NotAllowed` confirms a password, so it needs `complete_sign_in` too.
 - Hash only through `HashingPool` (the `_async` methods), never on an async thread or while holding a connection. Pass `IdentityError::Busy` on at once: count nothing, and treat known and unknown users alike.
 - Tokens are issued with `issue_token` and a `TokenPurpose`, sessions with `SessionStore::issue_session`, and only their hash is stored. A statement that extends or renews a session must check itself that it is live (`push_token`) and never revive it. A change to user and session locks the user first (`update_user_and_session`). Clear `attempts` only together with a new token. An unknown sign-in time or method stays `NULL`. A credential is checked and used up in one statement. Whatever should end sessions and pending resets rotates `security_stamp`.
+- An address becomes confirmed only through `SecurityTokenStore::confirm_contact` or a `*_without_proof` method. `create` and `update` refuse the flags. A new address, phone number or user name renews `security_stamp`.
+- Delete tokens by `token_hash`. On MySQL, a condition on another column also locks live tokens, and deadlocks.
+- Rules for passwords belong in `validate_password`, for new passwords only, never in sign-in. A hasher that cannot take some input says so in `check_input`, and `imitate` has to cope with it, or it tells who exists.
+- `SuccessRehashNeeded` only if the new hash is stronger. Tests use `FastHasher` from `tests/common`, because `Argon2PasswordHasher::new` refuses weak settings.
 - `tests/sqlite/example.rs` runs `examples/axum_auth.rs`, and README Rust blocks are doctests: keep both on real APIs.
 - New security behaviour needs a negative test (wrong, expired, reused, locked).
 

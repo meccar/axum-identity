@@ -25,6 +25,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// # Errors
 	///
 	/// Returns [`IdentityError::PasswordHash`] if password verification fails.
+	#[deprecated(
+		note = "blocks the calling thread and ignores the limits in `HashingOptions`: use `IdentityManager::verify_password_async`"
+	)]
 	fn verify_password(
 		&self,
 		password: &str,
@@ -114,6 +117,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// # Errors
 	///
 	/// Returns [`IdentityError::PasswordHash`] if password hashing fails.
+	#[deprecated(
+		note = "blocks the calling thread and ignores the limits in `HashingOptions`: use `IdentityManager::hash_password_async`"
+	)]
 	fn hash_password(&self, password: &str) -> Result<String, IdentityError<Self::StoreError>>;
 
 	/// Creates a new user account.
@@ -121,6 +127,13 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// Sets `lockout_enabled`, whatever its value in `user`, unless
 	/// `LockoutOptions::allowed_for_new_users` is false. To exempt one user, call
 	/// [`Self::set_lockout_enabled`] afterwards.
+	///
+	/// The names and the password are checked, and the password is hashed, before anyone looks whether
+	/// the name or address is taken. So a taken one is not answered faster, and cannot be found out
+	/// with a password that is refused anyway. The answer itself still tells: see the security model.
+	///
+	/// Neither address can be confirmed yet. To import a user whose address is known to be theirs, call
+	/// `IdentityManager::confirm_email_without_proof` afterwards.
 	///
 	/// # Arguments
 	///
@@ -157,6 +170,9 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// # Errors
 	///
 	/// Returns an error if the password check fails.
+	#[deprecated(
+		note = "blocks the calling thread and ignores the limits in `HashingOptions`: use `IdentityManager::check_password_async`"
+	)]
 	fn check_password(
 		&self,
 		user: &UserAccount<TId>,
@@ -293,9 +309,12 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// `user` must be as recent as the stored row: load it, change it, save it. Every save renews
 	/// `concurrency_stamp`, and so invalidates other copies.
 	///
-	/// A changed user name or email address is validated, and a new address becomes unconfirmed. A
-	/// changed email address or two-factor setting also renews the security stamp, which ends every
-	/// session and pending password reset of the user.
+	/// A changed user name or email address is validated, and a new email address or phone number becomes
+	/// unconfirmed. A changed user name, email address, phone number or two-factor setting also renews
+	/// the security stamp, which ends every session and pending token of the user.
+	///
+	/// It cannot confirm anything: setting `email_confirmed` or `phone_number_confirmed` is refused with
+	/// [`IdentityError::NotAllowed`].
 	///
 	/// To change a password, use [`Self::set_password`]. A `password_hash` other than the stored one
 	/// is refused with [`IdentityError::ConcurrencyFailure`], unless `security_stamp` is new too:
@@ -352,25 +371,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		email: Option<&str>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Confirms the user's email address.
-	///
-	/// # Arguments
-	///
-	/// * `user` - The user account.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the email is confirmed successfully, or an error otherwise.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the email confirmation fails.
-	fn confirm_email(
-		&self,
-		user: &mut UserAccount<TId>,
-	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
-
-	/// Sets the phone number for the user.
+	/// Sets the phone number for the user. A new number is unconfirmed, and ends every session and
+	/// pending token of the user.
 	///
 	/// # Arguments
 	///
@@ -388,24 +390,6 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		&self,
 		user: &mut UserAccount<TId>,
 		phone_number: Option<&str>,
-	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
-
-	/// Confirms the user's phone number.
-	///
-	/// # Arguments
-	///
-	/// * `user` - The user account.
-	///
-	/// # Returns
-	///
-	/// `Ok(())` if the phone number is confirmed successfully, or an error otherwise.
-	///
-	/// # Errors
-	///
-	/// Returns an error if the phone number confirmation fails.
-	fn confirm_phone_number(
-		&self,
-		user: &mut UserAccount<TId>,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
 	/// Enables or disables two-factor authentication for the user. A change ends every session and
@@ -537,7 +521,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 		password: &str,
 	) -> impl std::future::Future<Output = Result<(), IdentityError<Self::StoreError>>> + Send;
 
-	/// Changes the username and updates its normalized lookup value.
+	/// Changes the username and updates its normalized lookup value. A new name ends every session and
+	/// pending token of the user.
 	fn set_user_name(
 		&self,
 		user: &mut UserAccount<TId>,

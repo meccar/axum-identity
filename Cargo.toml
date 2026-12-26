@@ -45,6 +45,10 @@ sqlx = { version = "0.9.1", features = ["tls-rustls"] }
 name = "axum_auth"
 required-features = ["sqlite", "web"]
 
+[[example]]
+name = "browser_app"
+required-features = ["sqlite", "web"]
+
 [lints.rust]
 unused_imports = "warn"
 unused_must_use = "deny"

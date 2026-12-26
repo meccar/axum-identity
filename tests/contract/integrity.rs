@@ -11,15 +11,16 @@ use axum_identity::infra::stores::{
 	SqlUserLoginStore, SqlUserRoleStore, SqlUserTokenStore, role_store::SqlRoleStore,
 };
 use axum_identity::{
-	Argon2PasswordHasher, IdentityError, IdentityManager, IdentityOptions, Role, RoleManager,
-	TIdentityManager, TUserLoginManager, TUserTokenManager, UserAccount, UserAccountManager,
-	UserLogin, UserLoginKey, UserLoginManager, UserRole, UserRoleKey, UserToken, UserTokenKey,
-	UserTokenManager,
+	IdentityError, IdentityManager, IdentityOptions, Role, RoleManager, TIdentityManager,
+	TUserLoginManager, TUserTokenManager, UserAccount, UserAccountManager, UserLogin, UserLoginKey,
+	UserLoginManager, UserRole, UserRoleKey, UserToken, UserTokenKey, UserTokenManager,
 };
 use tokio::task::JoinSet;
 
 use crate::backend::Db;
-use crate::common::{PASSWORD, TestDb, Users, db, fast_hasher, full_user, migrated, sign_in};
+use crate::common::{
+	FastHasher, PASSWORD, TestDb, Users, db, fast_hasher, full_user, migrated, sign_in,
+};
 
 type Logins = SqlUserLoginStore<Db, String>;
 type Members = SqlUserRoleStore<Db, String>;
@@ -457,7 +458,7 @@ async fn an_upsert_can_use_each_unique_column() {
 
 /// Holds every registration between the check for duplicates and the insert until all are there.
 #[derive(Clone)]
-struct MeetingHasher(Argon2PasswordHasher, Arc<Barrier>);
+struct MeetingHasher(FastHasher, Arc<Barrier>);
 
 impl PasswordHasher for MeetingHasher {
 	fn hash_password(&self, password: &str) -> Result<String, String> {

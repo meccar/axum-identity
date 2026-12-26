@@ -56,13 +56,13 @@ DB-7 falls in the range "DB-3 to DB-10", but is **not fixed**: `Uuid` IDs work o
 
 | Finding | Severity | Blocks |
 | --- | --- | --- |
-| SEC-7 ▸ `confirm_email` and `confirm_phone_number` need no proof | Medium | W-15, release |
-| SEC-8 ▸ Unique characters ignored, bytes counted, no maximum length | Medium | Release |
+| SEC-7 ▸ **Fixed since.** `confirm_email` and `confirm_phone_number` need no proof | Medium | W-15, release |
+| SEC-8 ▸ **Fixed since.** Unique characters ignored, bytes counted, no maximum length | Medium | Release |
 | SEC-12 ▸ `mıke@x.com` finds `mike@x.com` | Medium | W-15, release |
 | SEC-17 Claims and logins removed without an owner check | Low for the crate, serious in a careless host | W-15 |
-| SEC-10 ▸ bcrypt as main hasher writes a new hash at every sign-in | Low | - |
-| SEC-18 ▸ Weak Argon2 settings accepted | Low | Release |
-| SEC-9 leftovers: synchronous methods still block, and the hashing queue has no maximum | Medium under load | W-14 |
+| SEC-10 ▸ **Fixed since.** bcrypt as main hasher writes a new hash at every sign-in | Low | - |
+| SEC-18 ▸ **Fixed since.** Weak Argon2 settings accepted | Low | Release |
+| SEC-9 leftovers: synchronous methods still block, but are deprecated. The hashing queue now has a maximum | Medium under load | W-14 |
 | SEC-3 leftovers: old hash formats take a different time, registration reveals taken names | Low | - |
 | DB-7 `Uuid` IDs, DB-16 limits differ, DB-17 inexact IDs on MySQL | Medium, medium, low | Release |
 

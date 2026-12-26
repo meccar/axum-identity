@@ -24,11 +24,15 @@ impl<T> IntoResponse for IdentityError<T> {
 			| IdentityError::ConcurrencyFailure => (StatusCode::CONFLICT, "conflict").into_response(),
 			IdentityError::InvalidUserName
 			| IdentityError::InvalidEmail
+			| IdentityError::InvalidPhoneNumber
 			| IdentityError::PasswordValidation(_) => {
 				(StatusCode::BAD_REQUEST, "invalid request").into_response()
 			}
 			IdentityError::NotAllowed => {
 				(StatusCode::FORBIDDEN, "operation not allowed").into_response()
+			}
+			IdentityError::ProofRequired => {
+				(StatusCode::FORBIDDEN, "confirm your identity first").into_response()
 			}
 			IdentityError::SecurityStampMismatch => {
 				(StatusCode::CONFLICT, "security state changed").into_response()
@@ -71,12 +75,18 @@ mod tests {
 			(IdentityError::ConcurrencyFailure, 409, "conflict"),
 			(IdentityError::InvalidUserName, 400, "invalid request"),
 			(IdentityError::InvalidEmail, 400, "invalid request"),
+			(IdentityError::InvalidPhoneNumber, 400, "invalid request"),
 			(
 				IdentityError::PasswordValidation(vec!["rule".into()]),
 				400,
 				"invalid request",
 			),
 			(IdentityError::NotAllowed, 403, "operation not allowed"),
+			(
+				IdentityError::ProofRequired,
+				403,
+				"confirm your identity first",
+			),
 			(
 				IdentityError::SecurityStampMismatch,
 				409,

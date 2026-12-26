@@ -126,7 +126,7 @@ No table for rate limits. All changes go into new migration files for each of th
 | `remove_login` and `remove_claim` take the owner's ID | Every call, and custom stores | Compiler |
 | Sessions require `SessionStore` | Custom user stores | Compiler |
 | New methods on the public `T*` traits | Anyone who implements them | Compiler. Prefer methods on the managers |
-| `confirm_email` and `confirm_phone_number` get names that say they check nothing | Every call | Compiler |
+| `confirm_email` and `confirm_phone_number` take a token. The versions without proof have names that say so (done) | Every call | Compiler |
 | Stricter password rules and minimum Argon2 settings | New passwords, and hosts with weak settings | Runtime |
 | `set_two_factor_enabled` is replaced, and `update` refuses a changed flag | Hosts with a second factor of their own. See [PD-3](#decisions-needed) | Compiler, and at run time for `update` |
 | Email normalization | Lookups of addresses with letters such as `ı` | Runtime, and a data step |

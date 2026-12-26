@@ -4,16 +4,28 @@ use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::security_token_store::SecurityTokenStore;
 use crate::core::abstractions::session_store::{
-	IdleExtension, NewSession, SessionPasswordChange, SessionRenewal, SessionStore, StoredSession,
+	IdleExtension, MAX_LISTED_SESSIONS, NewSession, SessionEmailChange, SessionPasswordChange,
+	SessionRenewal, SessionStore, StoredSession,
 };
 use crate::core::abstractions::sql_entity::SqlEntity;
 use crate::core::entities::UserAccount;
 use crate::core::security_token::TokenPurpose;
+use crate::core::session::SessionInfo;
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
-use crate::infra::stores::security_token_store::{LIVE, push_token};
+use crate::infra::stores::security_token_store::{LIVE, push_live, push_token};
 
 const SESSION: TokenPurpose = TokenPurpose::Session;
+
+/// ID, time and methods of the proof, end, start and last use.
+type Details = (
+	Option<String>,
+	Option<i64>,
+	Option<String>,
+	i64,
+	i64,
+	Option<i64>,
+);
 
 /// Adds the condition that no administrator's lockout of user `u` is in force.
 fn push_not_locked<'q, DB>(q: &mut QueryBuilder<DB>, now: i64)
@@ -59,7 +71,7 @@ where
 
 /// Limits an update of user `u` to the user with this security stamp, unless an administrator has
 /// locked them.
-fn push_current_user<'a, DB, TId>(
+pub(super) fn push_current_user<'a, DB, TId>(
 	q: &mut QueryBuilder<DB>,
 	user_id: &TId,
 	security_stamp: &'a str,
@@ -105,6 +117,8 @@ where
 	Self: SecurityTokenStore<TId, Error = sqlx::Error>,
 	UserAccount<TId>: SqlEntity<DB>,
 	StoredSession<TId>: for<'r> FromRow<'r, DB::Row>,
+	Details: for<'r> FromRow<'r, DB::Row>,
+	(String,): for<'r> FromRow<'r, DB::Row>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'q> Option<&'q str>: Encode<'q, DB> + Type<DB>,
 	for<'q> i64: Encode<'q, DB> + Type<DB>,
@@ -283,5 +297,92 @@ where
 			change.now,
 		);
 		update_user_and_session(self.pool(), user, session).await
+	}
+
+	async fn change_email_in_session(
+		&self,
+		change: SessionEmailChange<'_, TId>,
+	) -> Result<bool, sqlx::Error> {
+		let mut user = QueryBuilder::<DB>::new("UPDATE user_accounts AS u SET email = ");
+		user.push_bind(change.email)
+			.push(", normalized_email = ")
+			.push_bind(change.normalized_email)
+			.push(", email_confirmed = FALSE, security_stamp = ")
+			.push_bind(change.security_stamp)
+			.push(", concurrency_stamp = ")
+			.push_bind(change.concurrency_stamp);
+		push_current_user(
+			&mut user,
+			change.user_id,
+			change.old_security_stamp,
+			change.now,
+		);
+		let mut session = update_session::<DB>();
+		session
+			.push("token_hash = ")
+			.push_bind(change.new_token_hash)
+			.push(", security_stamp = ")
+			.push_bind(change.security_stamp);
+		push_session_of(
+			&mut session,
+			change.user_id,
+			change.old_security_stamp,
+			change.old_token_hash,
+			change.now,
+		);
+		update_user_and_session(self.pool(), user, session).await
+	}
+
+	async fn list_sessions(
+		&self,
+		user_id: &TId,
+		now: i64,
+	) -> Result<Vec<SessionInfo>, sqlx::Error> {
+		let mut q = QueryBuilder::<DB>::new(format!(
+			"SELECT t.session_id, t.authenticated_at, t.auth_methods, t.expires_at, t.created_at, \
+			 t.last_used_at FROM user_accounts u, security_tokens t WHERE {LIVE} AND u.id = "
+		));
+		q.push_bind(user_id.clone());
+		push_live(&mut q, SESSION, now);
+		push_not_locked(&mut q, now);
+		q.push(format!(
+			" ORDER BY t.created_at DESC, t.session_id DESC LIMIT {MAX_LISTED_SESSIONS}"
+		));
+		let sessions: Vec<Details> = q.build_query_as().fetch_all(self.pool()).await?;
+		Ok(sessions
+			.into_iter()
+			.map(
+				|(id, authenticated_at, methods, expires_at, started_at, last_used_at)| {
+					SessionInfo::new(id, authenticated_at, methods.as_deref(), expires_at)
+						.with_times(started_at, last_used_at)
+				},
+			)
+			.collect())
+	}
+
+	async fn revoke_session_by_id(
+		&self,
+		user_id: &TId,
+		session_id: &str,
+	) -> Result<bool, sqlx::Error> {
+		// Deleted by primary key, because another condition can deadlock on `MySQL`. The session can get
+		// a new token in between, so look again until it is gone.
+		loop {
+			let mut q = QueryBuilder::<DB>::new(
+				"SELECT token_hash FROM security_tokens WHERE session_id = ",
+			);
+			q.push_bind(session_id)
+				.push(" AND user_id = ")
+				.push_bind(user_id.clone())
+				.push(" AND purpose = ")
+				.push_bind(SESSION.as_str());
+			let found: Option<(String,)> = q.build_query_as().fetch_optional(self.pool()).await?;
+			let Some((token_hash,)) = found else {
+				return Ok(false);
+			};
+			if self.revoke_token(&token_hash, SESSION).await? {
+				return Ok(true);
+			}
+		}
 	}
 }

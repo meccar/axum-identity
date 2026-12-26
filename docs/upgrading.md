@@ -67,6 +67,34 @@ for id in &result.collisions {
 
 It signs nobody out, and running it again does no harm. SQL cannot do this, because the databases disagree on upper case.
 
+## New rules for passwords
+
+The defaults have changed: at least 15 and at most 128 characters, at least 5 different ones, and no kinds of characters demanded. [Why](security-model.md#sec-8-password-policy-gaps-fixed). They apply to new passwords only, so **every existing password keeps working**. Change the hint on your registration page, or keep the old rules:
+
+```rust
+let mut options = axum_identity::IdentityOptions::default();
+options.password.required_length = 8;
+options.password.required_unique_chars = 1;
+options.password.require_digit = true;
+options.password.require_lowercase = true;
+options.password.require_uppercase = true;
+options.password.require_non_alphanumeric = true;
+```
+
+Options that you read from a file keep the values in it. `max_length` is new, so it is 128 unless you add it. Length counts characters, not bytes.
+
+With `BcryptPasswordHasher`, new passwords of more than 72 bytes, or with a zero byte, are refused.
+
+## Confirmed addresses
+
+Flags that are already set stay set, although nothing in the crate has ever checked them. If your application called `confirm_email` without a proof of its own, decide whether to trust them. This asks everyone again:
+
+```sql
+UPDATE user_accounts SET email_confirmed = FALSE, phone_number_confirmed = FALSE;
+```
+
+No migration is needed for the new tokens.
+
 ## Steps
 
 1. **Check** for values that need a decision:
@@ -152,8 +180,8 @@ Code that compiles unchanged can still behave differently:
 - `create` sets `lockout_enabled = true` unless `lockout.allowed_for_new_users` is false.
 - `sign_in` reads the user from the database, and returns `SecurityStampMismatch` or `UserNotFound` for a stale copy.
 - `reset_password` accepts only tokens from `generate_password_reset_token`. Links sent before the upgrade, which carried the security stamp, stop working.
-- `set_email` and `set_two_factor_enabled` rotate the security stamp, which signs the user out everywhere. Start a new session if the user should stay signed in.
-- `IdentityManager::update` does the same if the email address or two-factor setting differs from the stored one. It refuses a different `password_hash` with `ConcurrencyFailure`, unless `security_stamp` is new too: use `set_password`, or set both to import a hash. It also validates a new name or address, and marks a new address unconfirmed, so set `email_confirmed` with `confirm_email` afterwards. It reads the user first, which costs one query.
+- `set_email` and `set_two_factor_enabled` rotate the security stamp, which signs the user out everywhere. Start a new session if the user should stay signed in. **`set_user_name` and `set_phone_number` do the same.** A new phone number is unconfirmed.
+- `IdentityManager::update` does the same if the user name, email address, phone number or two-factor setting differs from the stored one. It refuses a different `password_hash` with `ConcurrencyFailure`, unless `security_stamp` is new too: use `set_password`, or set both to import a hash. It also validates a new name or address, and marks a new address or number unconfirmed. **`update` and `create` answer `NotAllowed` if they are asked to set `email_confirmed` or `phone_number_confirmed`.** For an import, call `confirm_email_without_proof` afterwards. It reads the user first, which costs one query.
 - `set_lockout_end(Some(_))` ends all sessions, and copies of the user loaded earlier can no longer be saved. A custom `UserAccountStore` receives both new stamps there and has to write them.
 - `RoleManager` ignores case and surrounding spaces, and sets `normalized_name` itself. Creating `admin` next to `Admin` fails with a unique violation. `Policy::role` and `Principal::has_role` compare names the same way. Claims still match exactly.
 - `RoleStore::find_by_name` expects a name that went through `normalize_role_name`. A custom role store has to look up `normalized_name`.
@@ -169,12 +197,20 @@ Code that compiles unchanged can still behave differently:
 - Passwords are hashed on Tokio's blocking threads, at most `hashing.max_concurrent` at a time. A custom hasher that depends on the async worker thread, for example on thread-local data, has to change. Create one manager and clone it: each new one has a limit of its own.
 - `mıke@x.com` and `mike@x.com` are two addresses, and so are two names that differ like this. See [above](#names-and-email-addresses).
 - When `hashing.max_waiting` passwords wait (256 by default), the next request fails at once with `IdentityError::Busy`, which Axum answers with 503 and `Retry-After`. It used to wait without end.
+- `create` checks the password before it looks for duplicates. For a taken name *and* a bad password, the error is now about the password.
+- `Argon2PasswordHasher::new` returns an error for [weak or excessive settings](security-model.md#sec-18-weak-or-ignored-hashing-settings-fixed), and `salt_len` takes effect. An application that unwraps the result does not start with such settings. Tests that used them to be fast need a hasher of their own.
+- Lower Argon2 settings no longer replace stronger hashes at sign-in. After lowering them, the old hashes stay until the password changes.
+- `BcryptPasswordHasher` rehashes only hashes with a lower cost.
 - Email addresses with spaces, line breaks or control characters are rejected. Stored ones stay.
 
 ## Code that no longer compiles
 
 | Error | Do this |
 | --- | --- |
+| `confirm_email` or `confirm_phone_number` takes one more argument, or is not found in code generic over `TIdentityManager` | Send a token from `generate_email_confirmation_token` and pass it on. If you have checked a proof of your own, call `confirm_email_without_proof`. Both need `IdentityManager` |
+| `confirm_contact` is missing in a custom `SecurityTokenStore` | Implement it as its documentation says, in one transaction |
+| `BcryptPasswordHasher` is not a value | `BcryptPasswordHasher::default()`, or `new(cost)` |
+| Warning: `verify_password`, `hash_password` or `check_password` is deprecated | Use the `_async` method of `IdentityManager`. Without an async runtime, call the hasher itself, or allow the warning |
 | `UserAccount` or `UserToken` is not `Serialize` | Return `UserProfile::from(&user)`, or a type of your own |
 | `UserAccount` or `UserToken` is not `Deserialize` | Accept a type with only the fields the caller may set. A cache or export needs its own type, stored as carefully as the database |
 | `reset_password` not found, in code generic over `TIdentityManager`, or a mock that implements it | Use `IdentityManager`, or bound the store with `SecurityTokenStore` |

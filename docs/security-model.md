@@ -2,7 +2,7 @@
 
 Audited at commit `6e110b8` and updated with each fix since. "Tested" findings were reproduced by running the crate; "by reading" ones were not.
 
-**The crate is not ready for production.** No critical or high finding is open, but medium ones are, and features a real application needs are missing. Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
+**The crate is not ready for production.** No finding in the table below is open, but some have remainders, medium findings about [storage](database-design.md) are open, and features a real application needs are missing. Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
 
 ## Scope
 
@@ -10,10 +10,11 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 
 | Topic | The crate does by itself | The host has to |
 | --- | --- | --- |
-| Passwords | Hashes them and applies the policy | Use TLS, limit the request size, keep passwords out of logs |
+| Passwords | Hashes them and applies the policy. Does not know which ones are common | Use TLS, limit the request size, keep passwords out of logs |
 | Guessing | Locks a new user after 5 failures, if you pass `lockout_on_failure: true` | Limit requests by IP address and overall: sign-in, registration, reset |
-| Sessions | Random tokens, stored as hashes. Ends them on expiry, sign-out, a password, email or two-factor change, an administrator's lockout, or deletion | Call `create_session` only after a verified sign-in, and call `revoke_session` at sign-out |
+| Sessions | Random tokens, stored as hashes. Ends them on expiry, sign-out, a password, user name, email, phone or two-factor change, an administrator's lockout, or deletion | Call `create_session` only after a verified sign-in, and call `revoke_session` at sign-out |
 | Password reset | Tokens that work once, for one user, for 1 hour | Send them only to the stored address, and answer alike for unknown users |
+| Email and phone confirmation | Tokens that work once, for one user and address, for 24 hours or 15 minutes | Send them only to the stored address, limit how often, and decide what an unconfirmed user may do |
 | Finding out who has an account | Answers alike for unknown users, wrong passwords and locked accounts | Never show or act visibly on `SignInAttempt::failure`. Registration still reveals taken names |
 | Load | Limits how many passwords are hashed at once | Create one manager and clone it. Set request timeouts |
 | Two-factor | Refuses `create_session` while it is on | Verify the second factor, then call `create_session_after_two_factor` |
@@ -32,19 +33,19 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Password | Never stored | Request logs in the host |
 | `password_hash` | Argon2id PHC string | Code that reads the public field and prints it |
 | `security_stamp` | Plain text | The same. It no longer grants anything by itself, but hosts with sessions of their own compare it |
-| Reset token | SHA-256 hash | The mail that carries it, and logs of the URL it is in |
+| Reset and confirmation tokens | SHA-256 hash | The mail that carries it, and logs of the URL it is in |
 | Session token | SHA-256 hash | Request logs and browser storage |
 | `user_tokens.value` | Plain text, as given | Database readers. Encrypt it, or hash it if it is only compared |
 
 ## Protections in place
 
-- Argon2id with 19 MiB, 2 iterations, parallelism 1 and a random 16-byte salt. Memory, iteration and parallelism settings are stored per hash, and a change triggers a rehash at sign-in, except `hash_len` (SEC-18).
+- Argon2id with 19 MiB, 2 iterations, parallelism 1 and a random 16-byte salt. The settings are stored in each hash. A hash below the configured ones is replaced at sign-in, one that takes more work is not. Settings below a minimum are refused.
 - Legacy bcrypt hashes verify and are upgraded at sign-in.
 - All values are bound parameters. Column names from callers are checked against the entity's columns, then quoted.
 - Page size is capped at 1000.
 - HTTP errors do not include store, SQL or hashing detail.
-- A changed password, email address or two-factor setting, and an administrator's lockout, rotate the security stamp. That ends sessions and pending resets for good. `IdentityManager::update` cannot be used to get around this.
-- Reset and session tokens carry 256 random bits. A database reader finds only their hashes, which cannot be used as tokens.
+- A changed password, user name, email address, phone number or two-factor setting, and an administrator's lockout, rotate the security stamp. That ends sessions and pending tokens for good. `IdentityManager::update` cannot be used to get around this.
+- Reset, confirmation and session tokens carry 256 random bits. A database reader finds only their hashes, which cannot be used as tokens.
 - The Axum layer fails closed: a missing layer, an unreadable header or a database error never counts as signed in.
 - A user is saved only if it has not changed since it was loaded, and a sign-in is accepted only if the user has not changed since the password was checked.
 - Failed sign-ins are counted in one SQL statement, so parallel guesses all count.
@@ -63,10 +64,10 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | SEC-4 | Fixed (was high) | `UserAccount` serialized its secrets | Tested |
 | SEC-5 | Fixed (was critical) | A concurrent sign-in undid a password change, or was accepted with the old password | Tested |
 | SEC-6 | Fixed (was medium) | Lockout expiry and format problems | Tested |
-| SEC-7 | Medium | Confirmation and stamp gaps | Tested (stamps), by reading (confirmation) |
-| SEC-8 | Medium | Password policy gaps | Tested (unique characters), by reading (rest) |
+| SEC-7 | Fixed (was medium) | Addresses were confirmed without proof | Tested |
+| SEC-8 | Fixed (was medium) | Password policy gaps | Tested |
 | SEC-9 | Fixed (was medium) | Hashing blocked the async runtime | Tested |
-| SEC-10 | Low | `BcryptPasswordHasher` always asks for a rehash | Tested |
+| SEC-10 | Fixed (was low) | `BcryptPasswordHasher` always asked for a rehash | Tested |
 | SEC-11 | Fixed (was high) | Parallel guesses bypassed lockout | Tested |
 | SEC-12 | Fixed (was medium). [Existing users need one call](upgrading.md#names-and-email-addresses) | Unicode look-alike email found another account | Tested |
 | SEC-13 | Fixed (was medium) | `Deserialize` let a caller set protected fields | Tested |
@@ -74,7 +75,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | SEC-15 | Fixed (was medium) | Email validation accepted line breaks and spaces | Tested |
 | SEC-16 | Fixed (was high) | README quick start had no real authentication | Tested |
 | SEC-17 | Fixed (was low) | Claims and logins were removed without an owner check | Tested |
-| SEC-18 | Low | Weak or ignored hashing settings | Tested |
+| SEC-18 | Fixed (was low) | Weak or ignored hashing settings | Tested |
 
 External logins match exactly on every database, and an identity that is linked cannot be linked again. `Repository::update` and `bulk_upsert` on `UserLogin` can still move it to another user, so use `add_login`.
 
@@ -191,10 +192,26 @@ Median times of 100 attempts each, with the default Argon2 settings, a release b
 **What is left.**
 
 - A counted failure commits a changed row, which the others do not. That showed as about 0.6 ms on SQLite and PostgreSQL and 3 ms on MySQL. A patient attacker can average it out, but after 5 attempts the account is locked and looks like an unknown one. Limits by IP address close this.
-- **Hashes with other settings take a different time**, because checking uses the settings in the hash. In one measurement on a busy machine an unknown user took 50 ms, a bcrypt hash of cost 12 took 649 ms, and Argon2 with 4 MiB and 1 iteration 12 ms. After an import, or a change of settings, one attempt shows that such a user exists. It ends for each user with the next successful sign-in, which upgrades the hash. For accounts that nobody uses, remove the password and let the owner reset it.
+- **Hashes with other settings take a different time**, because checking uses the settings in the hash. In one measurement on a busy machine an unknown user took 50 ms, a bcrypt hash of cost 12 took 649 ms, and Argon2 with 4 MiB and 1 iteration 12 ms. After an import, or a change of settings, one attempt shows that such a user exists. It ends for each user with the next successful sign-in, which upgrades the hash. It does not end for a hash that is stronger than the configured settings: such a hash is kept, because a weaker one would only hide the user better. For accounts that nobody uses, remove the password and let the owner reset it.
 - With `lockout_on_failure: false`, a wrong password takes no statement after the hash, so a right one that is overtaken by a lockout still takes longer.
-- Registration (`DuplicateUserName`, `DuplicateEmail`) still tells whether a name or address is taken. So does anything the host adds, such as a different message or a mail sent before answering.
+- Registration still tells whether a name or address is taken: see [below](#registration). So does anything the host adds, such as a different message or a mail sent before answering.
 - `check_password`, `sign_in`, `create_session` and `change_password` do report a lockout. They are for callers who have already proved who the user is.
+
+#### Registration
+
+`create` returns `DuplicateUserName` or `DuplicateEmail`, and has to: the user must be able to choose another name. It used to look for duplicates before it checked the password. Names could then be probed with a password that is refused, so without creating an account, and a taken name was answered faster than a free one. Now everything about the input is checked first, then the password is hashed, and only then the database is asked. A taken name costs the same hash as a free one. The free one also costs an `INSERT`, which is the smaller part.
+
+User names are public in most applications. If yours must not tell which **email addresses** are registered:
+
+1. Do not return `DuplicateEmail`. Answer "check your mail" either way, in the same time: do the work in the background.
+2. Send a confirmation link to a new address, and a note such as "you already have an account" to a known one.
+3. Take no user name, or make one up, because `DuplicateUserName` tells the same if people use their address as a name.
+
+`set_email` and `set_user_name` report duplicates as well, but only to someone who is signed in. Limit registrations by IP address in any case.
+
+#### A hasher that refuses a password
+
+`BcryptPasswordHasher` refuses new passwords of more than 72 bytes. For an unknown user, sign-in hashes the given password, so without care only unknown users would have got that error. A stand-in is hashed instead. A custom hasher has to refuse such passwords in `check_input`, not only in `hash_password`.
 
 ### SEC-4: `UserAccount` serialized its secrets (fixed)
 
@@ -241,16 +258,50 @@ Median times of 100 attempts each, with the default Argon2 settings, a release b
 - `set_lockout_end` accepted text that `is_locked_out` could not read. It now takes Unix seconds as `i64`.
 - A correct password cleared the count before two-factor was complete. It no longer does; the host calls `reset_access_failed_count` after the second step.
 
-### SEC-7: Confirmation and stamp gaps
+### SEC-7: Addresses were confirmed without proof (fixed)
 
-- `confirm_email` and `confirm_phone_number` set the flag without a token.
-- Changing the phone number or user name does not rotate the security stamp. Changing the email address or two-factor setting now does.
+**Cause.** `confirm_email` and `confirm_phone_number` only set a flag, and the crate had nothing to check a proof with. Three more ways led to the same result: `update` and `create` accepted `email_confirmed: true` from the caller, a changed phone number stayed confirmed, and both methods confirmed users who had no address at all.
 
-### SEC-8: Password policy gaps
+**Fix.** `generate_email_confirmation_token` and `generate_phone_confirmation_token` return 256 random bits, stored as a hash in `security_tokens` like [reset tokens](#sec-2-reset-token-was-the-security-stamp-fixed). `confirm_email` and `confirm_phone_number` now take the token.
 
-- `required_unique_chars` is ignored by `IdentityManager`.
-- `required_length` counts bytes, so non-ASCII passwords can pass with fewer characters.
-- There is no maximum length, so the host must cap request size. bcrypt uses only the first 72 bytes.
+| A token is refused if | Because |
+| --- | --- |
+| It was sent for another address, user or purpose | The purpose and the address are part of the hash. User and purpose are compared as well |
+| The password, user name, address, phone number or two-factor setting changed since | The security stamp is another |
+| An administrator has locked the user | Checked in the same statement as the write |
+| It is older than `email_confirmation_lifetime_secs` (24 hours) or `phone_confirmation_lifetime_secs` (15 minutes) | `expires_at` |
+| It, or another one for the same address, was used | Using one deletes all of them |
+
+**Why it works only once.** One transaction updates the user, on the condition that address and stamp are unchanged, and then deletes the token. If it deleted none, the update is undone. The user row comes first, so parallel requests wait for each other on every database, and the second finds no token.
+
+**Other ways are closed.** `update` and `create` refuse a flag that nobody has proved with `NotAllowed`. A new address or number is always unconfirmed. For an administrator, an import, or an identity provider that has verified the address, there are `confirm_email_without_proof` and `confirm_phone_number_without_proof`: the name is a warning for whoever reviews the code. The stores, and `UserAccountManager`, still write what they are given.
+
+A changed user name or phone number now also rotates the security stamp.
+
+**Behaviour to know.** Asking for another token does not cancel earlier ones, because anyone may be able to ask. Confirming signs nobody out. `set_email` changes the address at once and leaves it unconfirmed; there is no "change it only after confirmation" yet ([R-20](implementation-roadmap.md#r-20-confirmation-tokens-main-part-done)).
+
+**Not covered.** Phone tokens are meant for a link. Do not cut them down to a code of six digits: nothing counts wrong guesses. Someone can register with an address that is not theirs, and the owner may then confirm it by clicking. Let nobody act on an unconfirmed address, and never link accounts by one.
+
+### SEC-8: Password policy gaps (fixed)
+
+**Cause.** The rules existed twice, in `IdentityManager` and in a `PasswordValidator` that nothing used, and they differed. `required_unique_chars` was ignored, length was counted in bytes, and there was no maximum. bcrypt cut passwords off after 72 bytes without a word, and took `a` and `a\0a` for the same password.
+
+**Fix.** One set of rules for registration and for changed, set, added and reset passwords. A test sends each kind of bad password through every one of these ways.
+
+| Option | Was | Now | Why |
+| --- | --- | --- | --- |
+| `required_length` | 8 bytes | 15 characters | NIST SP 800-63B-4 asks for this where the password is the only factor |
+| `max_length` | None | 128 characters | Leaves room for passphrases, and stops megabytes from being hashed |
+| `require_digit`, `_lowercase`, `_uppercase`, `_non_alphanumeric` | On | Off | People meet them in guessable ways (`Password1!`). NIST tells not to demand them. Turn them on if a contract asks for it |
+| `required_unique_chars` | Ignored | 5 | Only against `aaaaaaaaaaaaaaa` |
+
+Characters are Unicode code points, and case works for every script. [How to keep the old rules](upgrading.md#new-rules-for-passwords).
+
+- **Signing in never applies the policy**, so existing passwords keep working.
+- **Common and leaked passwords are not blocked by themselves.** Add a check with `with_password_validator`. It comes on top of the options and cannot replace them. It is synchronous, so read a list into memory. To ask a service, do it in the handler, before the call.
+- **What the hasher cannot take** is refused with a reason: see `PasswordHasher::check_input`.
+- **No history of old passwords.** It makes people count upwards, and would mean storing more hashes.
+- **Passwords are not normalized.** `é` typed as one character or as two gives two passwords. Changing that would lock out users whose hash was made without it. Normalize to NFC in the host, everywhere, if your application is new and this matters to you.
 
 ### SEC-9: Hashing blocked the async runtime (fixed)
 
@@ -266,13 +317,27 @@ With 4 workers on 8 cores, 256 simultaneous sign-ins made a 1 ms timer up to 194
 
 **What is left.**
 
-- `verify_password`, `hash_password` and `check_password` of the trait `TIdentityManager` are synchronous, and stay so to keep the API. They block the calling thread and do not count towards the limit. In async code use `verify_password_async`, `hash_password_async` and `check_password_async` of `IdentityManager`.
+- `verify_password`, `hash_password` and `check_password` of the trait `TIdentityManager` are synchronous, block the calling thread and do not count towards the limit. They stay, so that code using them keeps compiling, but are deprecated: the compiler warns about each call. Use `verify_password_async`, `hash_password_async` and `check_password_async` of `IdentityManager`.
+- `PasswordHasher` and `PasswordValidator` are synchronous on purpose. The managers run the hasher on blocking threads. The validator runs where it is called, so it must not wait for anything.
 - The limit belongs to a manager and its clones. A host that builds a manager for each request has no limit.
-- At most `hashing.max_waiting` requests wait, 256 by default. The next gets `IdentityError::Busy` at once: the same for known and unknown users, and nothing is counted. Sign-in, registration, password change and reset share the queue, so **someone who sends more sign-ins than the machine can hash still keeps others from signing in**, but not from anything else. Limit requests by IP address. A limiter is [planned](rate-limiting-design.md).
+- At most `hashing.max_waiting` requests wait, 256 by default. The next gets `IdentityError::Busy` at once: the same for known and unknown users, before the database is asked, and nothing is counted. Sign-in, registration, password change and reset share the queue, so **someone who sends more sign-ins than the machine can hash still keeps others from signing in**, but not from anything else. Limit requests by IP address. A limiter is [planned](rate-limiting-design.md).
 
-### SEC-10: `BcryptPasswordHasher` always asks for a rehash
+### SEC-10: `BcryptPasswordHasher` always asked for a rehash (fixed)
 
-If it is configured as the main hasher, every successful sign-in writes a new bcrypt hash.
+**Cause.** Every correct password returned `SuccessRehashNeeded`, whatever the hash, so with bcrypt as the main hasher every sign-in computed and wrote a new one.
+
+**Fix.** Both hashers now tell apart:
+
+| Stored hash | `BcryptPasswordHasher` | `Argon2PasswordHasher` |
+| --- | --- | --- |
+| As configured, or takes more work | `Success` | `Success` |
+| Below the configured cost, or memory, or memory times iterations, or length of salt or hash | `SuccessRehashNeeded` | `SuccessRehashNeeded` |
+| Outdated algorithm | An error | bcrypt and Argon2 version 16: `SuccessRehashNeeded` |
+| bcrypt, and the password has more than 72 bytes or a zero byte | `Success` | `Success`: bcrypt has not seen all of it, so a typing error could become the new password |
+
+A rehash used to follow any *difference* in the Argon2 settings, so a lower setting weakened stronger hashes one sign-in at a time.
+
+The new hash is written only if the old one and the security stamp are still there, so it cannot replace a password that was changed meanwhile. What can happen is that saving the user at the same moment brings the old hash of the same password back. The next sign-in replaces it again.
 
 ### SEC-11: Parallel guesses bypassed lockout (fixed)
 
@@ -290,7 +355,7 @@ Letters that only look alike, such as a Cyrillic `а`, are different characters 
 
 ### SEC-13: `Deserialize` let a caller set protected fields (fixed)
 
-A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: true`, and a failure count of -2147483648 that defeats lockout. `UserAccount` is no longer `Deserialize`, so such a handler does not compile. `create` itself still keeps what the host sets in the struct, so that users can be imported.
+A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: true`, and a failure count of -2147483648 that defeats lockout. `UserAccount` is no longer `Deserialize`, so such a handler does not compile. `create` still keeps most of what the host sets in the struct, so that users can be imported, but refuses confirmed addresses (SEC-7).
 
 ### SEC-14: An administrator's lockout could be ignored and erased (fixed)
 
@@ -326,11 +391,25 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 
 **Fix.** Both take the ID of the user, and the `DELETE` compares it. Pass the ID of the signed-in user, not one from the request.
 
-### SEC-18: Weak or ignored hashing settings
+### SEC-18: Weak or ignored hashing settings (fixed)
 
-- `Argon2Options` accepts very weak values such as 8 KiB and 1 iteration.
-- `salt_len` is ignored. Changing `hash_len` does not trigger a rehash.
-- Fixed: a hash whose password fails the current policy was never upgraded.
+**Cause.** `Argon2Options` accepted whatever the library could compute, such as 8 KiB and 1 iteration. `salt_len` did nothing, and `hash_len` was not compared with stored hashes. If the default hasher could not be made, a different one was used without notice.
+
+**Fix.** `Argon2PasswordHasher::new` and `BcryptPasswordHasher::new` return an error that names the setting and its limits. Nothing is corrected silently.
+
+| Setting | Least | Most | Default |
+| --- | --- | --- | --- |
+| `memory_kib` | 7,168 | 1,048,576 (1 GiB) | 19,456 |
+| `iterations` | 1 | 64 | 2 |
+| `memory_kib` times `iterations` | 35,840 | 4,194,304 | 38,912 |
+| `parallelism` | 1 | 16 | 1 |
+| `salt_len` | 16 | 48 | 16 |
+| `hash_len` | 16 | 64 | 32 |
+| bcrypt cost | 10 | 16 | 12 |
+
+The lower limits let through each combination that the OWASP Password Storage Cheat Sheet recommends. The upper ones stop a typing error from taking the server down. They do not say that a value suits your machine: **`memory_kib` times `hashing.max_concurrent` has to fit into memory.** Measure on your server, and choose the highest settings with which a hash stays well under a second.
+
+Stored hashes are checked with the settings they contain, also with weaker ones, and replaced at the next sign-in. A custom `PasswordHasher` is not checked.
 
 ## Checklist for host applications
 
@@ -344,8 +423,10 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 - [ ] Rate-limit sign-in and registration by IP address and overall, and set a request timeout: sign-ins wait for a free place to hash.
 - [ ] Show one message for every refused sign-in. Log `SignInAttempt::failure`, but never return it.
 - [ ] Create one `SignInManager` when the application starts, and clone it. Each new one has a hashing limit of its own.
-- [ ] In async code, call `check_password_async`, not `check_password`, and the same for hashing and verifying.
-- [ ] Do not expose `confirm_*` without your own verified token.
+- [ ] Call `check_password_async`, not the deprecated `check_password`, and the same for hashing and verifying.
+- [ ] Never call `confirm_email_without_proof` or `confirm_phone_number_without_proof` because of a request from the user.
+- [ ] Confirm on a `POST`, not when the link is opened: mail scanners open links. Put the user's ID in the link, not the address.
+- [ ] Block common and leaked passwords with `with_password_validator`.
 - [ ] Answer a reset request alike, and equally fast, for known and unknown addresses, and limit how many mails one address gets.
 - [ ] Put a reset token in the fragment of a link (`#token=…`), or keep the page's URL out of logs and `Referer` headers.
 - [ ] Never print `password_hash`, `security_stamp` or a token, and log database errors with `Display`, not `Debug`.
@@ -356,4 +437,4 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 - [ ] On `ConcurrencyFailure` or a store error, load the user again and repeat the change. Do not save users through `UserAccountManager` or a store: those writes are unconditional.
 - [ ] Send reset and confirmation mail only to the stored address, never the one typed in.
 - [ ] When you remove a claim or login, pass the ID of the signed-in user, not one from the request.
-- [ ] Call `delete_expired_tokens` regularly.
+- [ ] Call `delete_expired_tokens` regularly. On MySQL, ending all sessions of a user (`revoke_sessions`) at the moment when one of them is used or signed out can fail with a deadlock error. Nothing is half done: try again.

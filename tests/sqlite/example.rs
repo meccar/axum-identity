@@ -19,7 +19,10 @@ use crate::common::{db, migrated};
 #[path = "../../examples/axum_auth.rs"]
 mod axum_auth;
 
-static MAIL: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
+/// Whether it is about a reset, the address and the token.
+type SentMail = (bool, String, String);
+
+static MAIL: Mutex<Vec<SentMail>> = Mutex::new(Vec::new());
 
 async fn call(
 	app: &Router,
@@ -55,11 +58,19 @@ async fn login(app: &Router, password: &str) -> (u16, Value) {
 #[allow(clippy::too_many_lines)] // one story, from registration to sign-out
 async fn the_axum_example_works_and_refuses_what_it_should() {
 	let db = db!(migrated());
-	let app = axum_auth::app(db.pool.clone(), |address, token| {
-		let mail = (address.to_owned(), token.expose().to_owned());
+	let app = axum_auth::app(db.pool.clone(), |address, mail| {
+		let (reset, token) = match mail {
+			axum_auth::Mail::ConfirmAddress(_, token) => (false, token),
+			axum_auth::Mail::ResetPassword(token) => (true, token),
+		};
+		let mail = (reset, address.to_owned(), token.expose().to_owned());
 		MAIL.lock().unwrap().push(mail);
 	});
-	let (first, second, third) = ("Correct-horse1", "Correct-horse2", "Correct-horse3");
+	let (first, second, third) = (
+		"correct horse battery",
+		"another horse battery",
+		"the third horse battery",
+	);
 	let registration = json!({
 		"user_name": "alice", "email": "alice@example.com", "password": first,
 		// Not fields a caller may set, so they are ignored.
@@ -76,15 +87,30 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 		409
 	);
 
+	// Only the token that was sent to the address confirms it, and only once.
+	let mail = std::mem::take(&mut *MAIL.lock().unwrap());
+	assert_eq!(mail.len(), 1);
+	assert!(!mail[0].0);
+	assert_eq!(mail[0].1, "alice@example.com");
+	let id = alice["id"].as_str().unwrap();
+	let confirm = |user: &str, token: &str| {
+		let body = json!({"user_id": user, "token": token});
+		let app = app.clone();
+		async move { call(&app, "POST", "/email/confirm", None, body).await }
+	};
+	let refused = (401, "invalid credentials".into());
+	assert_eq!(confirm(id, "wrong").await, refused);
+	assert_eq!(confirm("nobody", &mail[0].2).await, refused);
+	assert_eq!(confirm(id, &mail[0].2).await.0, 204);
+	assert_eq!(confirm(id, &mail[0].2).await, refused);
+
 	assert_eq!(login(&app, "wrong").await, (401, "sign-in failed".into()));
 	let (status, session) = login(&app, first).await;
 	assert_eq!(status, 200);
 	let token = session["token"].as_str().unwrap();
-	let id = alice["id"].as_str().unwrap();
-	assert_eq!(
-		call(&app, "GET", "/me", Some(token), Value::Null).await,
-		(200, alice.clone())
-	);
+	let (status, me) = call(&app, "GET", "/me", Some(token), Value::Null).await;
+	assert_eq!((status, &me["id"]), (200, &alice["id"]));
+	assert_eq!(me["email_confirmed"], true);
 	for wrong in [None, Some("alice"), Some(id)] {
 		assert_eq!(call(&app, "GET", "/me", wrong, Value::Null).await.0, 401);
 	}
@@ -155,7 +181,8 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 	}
 	let mail = MAIL.lock().unwrap().clone();
 	assert_eq!(mail.len(), 1);
-	assert_eq!(mail[0].0, "alice@example.com");
+	assert!(mail[0].0);
+	assert_eq!(mail[0].1, "alice@example.com");
 	let reset = |email: &str, token: &str| {
 		let body = json!({"email": email, "token": token, "password": third});
 		let app = app.clone();
@@ -163,9 +190,9 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 	};
 	let refused = (401, "invalid credentials".into());
 	assert_eq!(reset("alice@example.com", "wrong").await, refused);
-	assert_eq!(reset("nobody@example.com", &mail[0].1).await, refused);
-	assert_eq!(reset("alice@example.com", &mail[0].1).await.0, 204);
-	assert_eq!(reset("alice@example.com", &mail[0].1).await, refused);
+	assert_eq!(reset("nobody@example.com", &mail[0].2).await, refused);
+	assert_eq!(reset("alice@example.com", &mail[0].2).await.0, 204);
+	assert_eq!(reset("alice@example.com", &mail[0].2).await, refused);
 	assert_eq!(
 		call(&app, "GET", "/me", Some(token), Value::Null).await.0,
 		401

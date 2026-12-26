@@ -16,15 +16,28 @@ fn manager(options: IdentityOptions) -> Manager {
 
 #[tokio::test]
 async fn password_policy_reports_every_broken_rule() {
+	// Length counts, not the kinds of characters.
 	let users = manager(IdentityOptions::default());
-	users.validate_password("Strong1!").unwrap();
-	for (password, broken) in [
-		("", 5),
-		("Aa1!bcd", 1),
-		("Strong!!Pass", 1),
-		("STRONG1!PASS", 1),
-		("strong1!pass", 1),
-		("Strong11Pass", 1),
+	users.validate_password("just some words").unwrap();
+	// The rules of version 0.1.
+	let mut options = IdentityOptions::default();
+	options.password.required_length = 8;
+	options.password.required_unique_chars = 1;
+	options.password.require_digit = true;
+	options.password.require_lowercase = true;
+	options.password.require_uppercase = true;
+	options.password.require_non_alphanumeric = true;
+	let old = manager(options);
+	old.validate_password("Strong1!").unwrap();
+	for (users, password, broken) in [
+		(&users, "", 2),
+		(&users, "just some word", 1),
+		(&old, "", 6),
+		(&old, "Aa1!bcd", 1),
+		(&old, "Strong!!Pass", 1),
+		(&old, "STRONG1!PASS", 1),
+		(&old, "strong1!pass", 1),
+		(&old, "Strong11Pass", 1),
 	] {
 		match users.validate_password(password) {
 			Err(IdentityError::PasswordValidation(rules)) => {
@@ -39,10 +52,7 @@ async fn password_policy_reports_every_broken_rule() {
 async fn password_rules_can_be_turned_off() {
 	let mut options = IdentityOptions::default();
 	options.password.required_length = 1;
-	options.password.require_digit = false;
-	options.password.require_lowercase = false;
-	options.password.require_uppercase = false;
-	options.password.require_non_alphanumeric = false;
+	options.password.required_unique_chars = 1;
 	manager(options).validate_password("a").unwrap();
 }
 

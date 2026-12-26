@@ -11,14 +11,14 @@ use axum_identity::core::abstractions::PasswordVerificationResult;
 use axum_identity::core::abstractions::security::PasswordHasher;
 use axum_identity::core::abstractions::user_account_store::UserAccountStore;
 use axum_identity::{
-	Argon2Options, Argon2PasswordHasher, IdentityError, IdentityOptions, SignInManager,
-	SignInResult, TIdentityManager, TSignInManager, UserAccount, UserAccountManager,
+	IdentityError, IdentityOptions, SignInManager, SignInResult, TIdentityManager, TSignInManager,
+	UserAccount, UserAccountManager,
 };
 use tokio::sync::oneshot;
 
 use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated, real_result,
-	sign_in,
+	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, fast_hasher, migrated,
+	outdated_hasher, real_result, sign_in,
 };
 
 struct Gate {
@@ -29,7 +29,7 @@ struct Gate {
 /// Stops once, after verifying the first password, until the test lets it continue.
 #[derive(Clone)]
 struct PausingHasher {
-	inner: Argon2PasswordHasher,
+	inner: FastHasher,
 	gate: Arc<Mutex<Option<Gate>>>,
 	new_hashes: Arc<AtomicUsize>,
 	checks: Arc<AtomicUsize>,
@@ -118,13 +118,6 @@ async fn outdate_hash(sign_in: &SignIn, alice: &mut UserAccount<String>) {
 	alice.password_hash = Some(outdated_hasher().hash_password(PASSWORD).unwrap());
 	alice.security_stamp = Some("imported".into());
 	sign_in.identity_manager().update(alice).await.unwrap();
-}
-
-fn outdated_hasher() -> Argon2PasswordHasher {
-	let mut options = Argon2Options::default();
-	options.memory_kib = 16;
-	options.iterations = 1;
-	Argon2PasswordHasher::new(options).unwrap()
 }
 
 async fn stored(sign_in: &SignIn, user: &UserAccount<String>) -> UserAccount<String> {

@@ -8,14 +8,14 @@ use std::sync::{Arc, Mutex};
 use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::{
-	Argon2Options, Argon2PasswordHasher, IdentityOptions, SignInFailure, SignInManager,
-	SignInResult, TIdentityManager, UserAccount, UserAccountManager,
+	Argon2PasswordHasher, IdentityOptions, SignInFailure, SignInManager, SignInResult,
+	TIdentityManager, UserAccount, UserAccountManager,
 };
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{Sqlite, SqlitePool};
 use tokio::runtime::Handle;
 
-const PASSWORD: &str = "Strong1!Pass";
+const PASSWORD: &str = "Strong1!Password";
 
 static STATEMENTS: AtomicUsize = AtomicUsize::new(0);
 
@@ -70,11 +70,8 @@ async fn every_refusal_takes_the_same_number_of_statements() {
 		.await
 		.unwrap();
 	axum_identity::migrate(&pool).await.unwrap();
-	let mut fast = Argon2Options::default();
-	fast.memory_kib = 8;
-	fast.iterations = 1;
 	let hasher = MeddlingHasher {
-		inner: Argon2PasswordHasher::new(fast).unwrap(),
+		inner: Argon2PasswordHasher::default(),
 		change: Arc::default(),
 	};
 	let mut options = IdentityOptions::default();
@@ -128,8 +125,10 @@ async fn every_refusal_takes_the_same_number_of_statements() {
 			.await
 			.unwrap();
 		let mut alice = UserAccount::<String>::create("alice");
-		alice.phone_number_confirmed = true;
+		alice.phone_number = Some("555-0100".into());
 		users.create(&mut alice, PASSWORD).await.unwrap();
+		let confirmed = users.confirm_phone_number_without_proof(&mut alice).await;
+		confirmed.unwrap();
 		if !state.is_empty() {
 			let sql = format!("UPDATE user_accounts SET {state}");
 			sqlx::raw_sql(sqlx::AssertSqlSafe(sql))

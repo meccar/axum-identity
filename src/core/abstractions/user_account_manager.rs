@@ -24,8 +24,8 @@ pub trait TUserAccountManager<TId: IdentityId>: Send + Sync {
 
 	/// Writes every column, whatever changed since `user` was loaded.
 	///
-	/// An outdated copy brings back an old password, security stamp or lockout. Use
-	/// `IdentityManager::update`, which refuses one.
+	/// An outdated copy brings back an old password, security stamp or lockout, and nothing checks
+	/// whether an address may be marked as confirmed. Use `IdentityManager::update`, which does.
 	fn update(
 		&self,
 		user: &UserAccount<TId>,

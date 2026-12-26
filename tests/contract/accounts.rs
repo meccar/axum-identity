@@ -1,15 +1,17 @@
 //! `IdentityManager` and `SignInManager` behaviour. Results are read back from the database.
 
+use axum_identity::core::abstractions::PasswordHasher;
 use axum_identity::{
-	Argon2PasswordHasher, IdentityError, IdentityManager, IdentityOptions, SignInResult,
-	TIdentityManager, TSignInManager, UserAccount,
+	IdentityError, IdentityManager, IdentityOptions, SignInResult, TIdentityManager,
+	TSignInManager, UserAccount,
 };
 
 use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, migrated, sign_in, sign_in_with,
+	FastHasher, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, Users, db, migrated, outdated_hasher,
+	sign_in, sign_in_with,
 };
 
-type Manager = IdentityManager<String, Users, Argon2PasswordHasher>;
+type Manager = IdentityManager<String, Users, FastHasher>;
 
 async fn register(sign_in: &SignIn, name: &str) -> UserAccount<String> {
 	let mut user = UserAccount::<String>::create(name);
@@ -135,7 +137,7 @@ async fn confirmation_and_two_factor_change_the_verdict() {
 		attempt(&sign_in, "alice", PASSWORD).await,
 		SignInResult::NotAllowed
 	);
-	users.confirm_email(&mut alice).await.unwrap();
+	users.confirm_email_without_proof(&mut alice).await.unwrap();
 	assert_eq!(
 		attempt(&sign_in, "alice", PASSWORD).await,
 		SignInResult::NotAllowed
@@ -144,7 +146,10 @@ async fn confirmation_and_two_factor_change_the_verdict() {
 		.set_phone_number(&mut alice, Some("555-0100"))
 		.await
 		.unwrap();
-	users.confirm_phone_number(&mut alice).await.unwrap();
+	users
+		.confirm_phone_number_without_proof(&mut alice)
+		.await
+		.unwrap();
 	assert_eq!(
 		attempt(&sign_in, "alice", PASSWORD).await,
 		SignInResult::Success
@@ -279,14 +284,7 @@ async fn sign_in_upgrades_an_outdated_hash() {
 	let sign_in = sign_in(&db.pool);
 	let users = sign_in.identity_manager();
 	let mut alice = register(&sign_in, "alice").await;
-	let mut stronger = axum_identity::Argon2Options::default();
-	stronger.memory_kib = 16;
-	stronger.iterations = 1;
-	let old = axum_identity::core::abstractions::PasswordHasher::hash_password(
-		&Argon2PasswordHasher::new(stronger).unwrap(),
-		PASSWORD,
-	)
-	.unwrap();
+	let old = outdated_hasher().hash_password(PASSWORD).unwrap();
 	alice.password_hash = Some(old.clone());
 	alice.security_stamp = Some("imported".into());
 	users.update(&mut alice).await.unwrap();
@@ -302,7 +300,7 @@ async fn sign_in_upgrades_an_outdated_hash() {
 	assert_eq!(accepted.result, SignInResult::Success);
 	assert_eq!(accepted.user, Some(reload(users, &alice).await));
 	let upgraded = reload(users, &alice).await.password_hash.unwrap();
-	assert!(upgraded.contains("m=8,"), "{upgraded}");
+	assert!(upgraded.contains("m=16,"), "{upgraded}");
 	assert_eq!(
 		attempt(&sign_in, "alice", PASSWORD).await,
 		SignInResult::Success
@@ -316,11 +314,7 @@ async fn an_outdated_hash_is_upgraded_even_if_the_policy_is_stricter_now() {
 	let sign_in = sign_in(&db.pool);
 	let users = sign_in.identity_manager();
 	let mut alice = register(&sign_in, "alice").await;
-	let mut old = axum_identity::Argon2Options::default();
-	old.memory_kib = 16;
-	old.iterations = 1;
-	let old = Argon2PasswordHasher::new(old).unwrap();
-	let hash = axum_identity::core::abstractions::PasswordHasher::hash_password(&old, "weak");
+	let hash = outdated_hasher().hash_password("weak");
 	alice.password_hash = Some(hash.unwrap());
 	alice.security_stamp = Some("imported".into());
 	users.update(&mut alice).await.unwrap();
@@ -330,7 +324,7 @@ async fn an_outdated_hash_is_upgraded_even_if_the_policy_is_stricter_now() {
 			SignInResult::Success
 		);
 		let upgraded = reload(users, &alice).await.password_hash.unwrap();
-		assert!(upgraded.contains("m=8,"), "{upgraded}");
+		assert!(upgraded.contains("m=16,"), "{upgraded}");
 	}
 	// The policy still applies to a new password.
 	let error = users.set_password(&mut alice, "weak").await.unwrap_err();
@@ -384,7 +378,10 @@ async fn a_new_phone_number_is_unconfirmed() {
 		.set_phone_number(&mut alice, Some("555-0100"))
 		.await
 		.unwrap();
-	users.confirm_phone_number(&mut alice).await.unwrap();
+	users
+		.confirm_phone_number_without_proof(&mut alice)
+		.await
+		.unwrap();
 	assert!(reload(users, &alice).await.phone_number_confirmed);
 	users
 		.set_phone_number(&mut alice, Some("555-0199"))

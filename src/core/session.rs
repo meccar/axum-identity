@@ -1,5 +1,7 @@
 //! What is known about a session besides its owner.
 
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 /// A way in which a user proved who they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -44,6 +46,8 @@ fn parse_methods(text: &str) -> Vec<AuthMethod> {
 #[non_exhaustive]
 pub struct SessionStart {
 	pub methods: Vec<AuthMethod>,
+	/// See [`Self::persistent`].
+	pub persistent: bool,
 }
 
 impl SessionStart {
@@ -53,7 +57,16 @@ impl SessionStart {
 	pub fn new(methods: impl IntoIterator<Item = AuthMethod>) -> Self {
 		Self {
 			methods: methods.into_iter().collect(),
+			persistent: false,
 		}
+	}
+
+	/// Whether the user asked to stay signed in. The session then lasts for
+	/// `TokenOptions::persistent_session_lifetime_secs`, and has no idle limit.
+	#[must_use]
+	pub fn persistent(mut self, persistent: bool) -> Self {
+		self.persistent = persistent;
+		self
 	}
 }
 
@@ -64,6 +77,8 @@ pub struct SessionInfo {
 	authenticated_at: Option<i64>,
 	methods: Option<Vec<AuthMethod>>,
 	expires_at: i64,
+	started_at: Option<i64>,
+	last_used_at: Option<i64>,
 }
 
 impl SessionInfo {
@@ -80,7 +95,17 @@ impl SessionInfo {
 			authenticated_at,
 			methods: methods.map(parse_methods),
 			expires_at,
+			started_at: None,
+			last_used_at: None,
 		}
+	}
+
+	/// Adds when the session started, and when it was last used if that is known.
+	#[must_use]
+	pub fn with_times(mut self, started_at: i64, last_used_at: Option<i64>) -> Self {
+		self.started_at = Some(started_at);
+		self.last_used_at = last_used_at;
+		self
 	}
 
 	/// Identifies the session, also after its token changed. `None` for a session from a version
@@ -101,6 +126,33 @@ impl SessionInfo {
 	#[must_use]
 	pub fn methods(&self) -> Option<&[AuthMethod]> {
 		self.methods.as_deref()
+	}
+
+	/// Whether the user proved who they are at most `limit` ago. Unknown is not recent.
+	#[must_use]
+	pub fn authenticated_within(&self, limit: Duration) -> bool {
+		let now = SystemTime::now().duration_since(UNIX_EPOCH);
+		let now = now.map_or(i64::MAX, |now| {
+			i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
+		});
+		let limit = i64::try_from(limit.as_secs()).unwrap_or(i64::MAX);
+		self.authenticated_at
+			.is_some_and(|at| now.saturating_sub(at) <= limit)
+	}
+
+	/// When the user signed in, in seconds since the Unix epoch. Known only in
+	/// `SignInManager::list_sessions`.
+	#[must_use]
+	pub fn started_at(&self) -> Option<i64> {
+		self.started_at
+	}
+
+	/// When the session was last used, or up to a tenth of the idle limit before that. Known only in
+	/// `SignInManager::list_sessions`, only for a session with an idle limit, and only once it has been
+	/// used for longer than that tenth.
+	#[must_use]
+	pub fn last_used_at(&self) -> Option<i64> {
+		self.last_used_at
 	}
 
 	/// When the session ends at the latest, in seconds since the Unix epoch. An idle limit can end it

@@ -4,7 +4,7 @@ use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::security_token_store::{
-	NewSecurityToken, PasswordReset, SecurityTokenStore,
+	Contact, ContactConfirmation, NewSecurityToken, PasswordReset, SecurityTokenStore,
 };
 use crate::core::abstractions::sql_entity::SqlEntity;
 use crate::core::abstractions::user_account_store::UserAccountStore;
@@ -12,6 +12,7 @@ use crate::core::entities::UserAccount;
 use crate::core::security_token::TokenPurpose;
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
+use crate::infra::stores::session_store::push_current_user;
 
 /// Matches a token `t` that belongs to user `u` as the user is now. The caller adds the hash,
 /// purpose and time.
@@ -29,9 +30,18 @@ pub(super) fn push_token<'a, DB>(
 	&'a str: Encode<'a, DB> + Type<DB>,
 	i64: Encode<'a, DB> + Type<DB>,
 {
-	q.push(" AND t.token_hash = ")
-		.push_bind(token_hash)
-		.push(" AND t.purpose = ")
+	q.push(" AND t.token_hash = ").push_bind(token_hash);
+	push_live(q, purpose, now);
+}
+
+/// Adds the purpose and time to a statement about tokens `t`.
+pub(super) fn push_live<'a, DB>(q: &mut QueryBuilder<DB>, purpose: TokenPurpose, now: i64)
+where
+	DB: Dialect,
+	&'a str: Encode<'a, DB> + Type<DB>,
+	i64: Encode<'a, DB> + Type<DB>,
+{
+	q.push(" AND t.purpose = ")
 		.push_bind(purpose.as_str())
 		.push(" AND t.expires_at > ")
 		.push_bind(now)
@@ -39,6 +49,9 @@ pub(super) fn push_token<'a, DB>(
 		.push_bind(now)
 		.push(")");
 }
+
+/// How many expired tokens are deleted in one transaction.
+const CLEAN_UP_BATCH: usize = 500;
 
 impl<DB, TId> SecurityTokenStore<TId> for BaseStore<DB, UserAccount<TId>>
 where
@@ -49,6 +62,8 @@ where
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'q> i64: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
+	for<'r> (String,): FromRow<'r, <DB as Database>::Row>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
 	<DB as Database>::QueryResult: RowsAffected,
 {
@@ -119,6 +134,66 @@ where
 		Ok(result.rows_affected() > 0)
 	}
 
+	async fn confirm_contact(
+		&self,
+		confirmation: ContactConfirmation<'_, TId>,
+	) -> Result<bool, sqlx::Error> {
+		let purpose = confirmation.contact.purpose().as_str();
+		let (confirmed, address) = match confirmation.contact {
+			Contact::Email => ("email_confirmed", "email"),
+			Contact::Phone => ("phone_number_confirmed", "phone_number"),
+		};
+		let mut tx = self.pool().begin().await?;
+		// The user first, as everywhere. This also makes parallel calls wait for each other.
+		let mut q = QueryBuilder::<DB>::new(format!(
+			"UPDATE user_accounts AS u SET {confirmed} = TRUE, concurrency_stamp = "
+		));
+		q.push_bind(confirmation.concurrency_stamp);
+		push_current_user(
+			&mut q,
+			confirmation.user_id,
+			confirmation.security_stamp,
+			confirmation.now,
+		);
+		q.push(format!(" AND u.{address} = "))
+			.push_bind(confirmation.address);
+		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			return Ok(false);
+		}
+		// Whoever deletes the token has used it. For anyone else, the transaction is undone.
+		let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE token_hash = ");
+		q.push_bind(confirmation.token_hash)
+			.push(" AND user_id = ")
+			.push_bind(confirmation.user_id.clone())
+			.push(" AND purpose = ")
+			.push_bind(purpose)
+			.push(" AND security_stamp = ")
+			.push_bind(confirmation.security_stamp)
+			.push(" AND expires_at > ")
+			.push_bind(confirmation.now);
+		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			return Ok(false);
+		}
+		// One by one by primary key: a condition on the user would lock the user's sessions too on
+		// `MySQL`, and deadlock with a sign-out. Expired ones are left to the clean-up for the same reason.
+		let mut q =
+			QueryBuilder::<DB>::new("SELECT token_hash FROM security_tokens WHERE user_id = ");
+		q.push_bind(confirmation.user_id.clone())
+			.push(" AND purpose = ")
+			.push_bind(purpose)
+			.push(" AND expires_at > ")
+			.push_bind(confirmation.now)
+			.push(" ORDER BY token_hash");
+		let others: Vec<(String,)> = q.build_query_as().fetch_all(&mut *tx).await?;
+		for (token_hash,) in &others {
+			let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE token_hash = ");
+			q.push_bind(token_hash.as_str());
+			q.build().execute(&mut *tx).await?;
+		}
+		tx.commit().await?;
+		Ok(true)
+	}
+
 	async fn revoke_token(
 		&self,
 		token_hash: &str,
@@ -146,13 +221,32 @@ where
 
 	async fn delete_expired_tokens(&self, now: i64) -> Result<u64, sqlx::Error> {
 		let mut deleted = 0;
-		// Two statements, because MySQL would read and lock the whole table for an `OR`. A session
-		// without an idle limit has NULL, which no comparison matches.
+		// Read first, then delete by primary key. A `DELETE` with a range also locks the next live
+		// token on `MySQL`, and deadlocks with whoever is just using or revoking it. A session without
+		// an idle limit has NULL, which no comparison matches.
 		for column in ["expires_at", "idle_expires_at"] {
-			let mut q =
-				QueryBuilder::<DB>::new(format!("DELETE FROM security_tokens WHERE {column} <= "));
-			q.push_bind(now);
-			deleted += q.build().execute(self.pool()).await?.rows_affected();
+			loop {
+				let mut q = QueryBuilder::<DB>::new(format!(
+					"SELECT token_hash FROM security_tokens WHERE {column} <= "
+				));
+				q.push_bind(now).push(format!(" LIMIT {CLEAN_UP_BATCH}"));
+				let mut expired: Vec<(String,)> = q.build_query_as().fetch_all(self.pool()).await?;
+				// In one order, so that two clean-ups cannot wait for each other.
+				expired.sort_unstable();
+				let mut tx = self.pool().begin().await?;
+				for (token_hash,) in &expired {
+					let mut q =
+						QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE token_hash = ");
+					q.push_bind(token_hash.as_str());
+					// Again, because a session may have been extended since.
+					q.push(format!(" AND {column} <= ")).push_bind(now);
+					deleted += q.build().execute(&mut *tx).await?.rows_affected();
+				}
+				tx.commit().await?;
+				if expired.len() < CLEAN_UP_BATCH {
+					break;
+				}
+			}
 		}
 		Ok(deleted)
 	}

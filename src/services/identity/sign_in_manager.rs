@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use subtle::ConstantTimeEq;
 use ulid::Ulid;
 
@@ -5,9 +7,11 @@ use crate::core::abstractions::authorization_store::AuthorizationStore;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::repository::Repository;
+use crate::core::abstractions::security::PasswordValidator;
 use crate::core::abstractions::session_authenticator::SessionAuthenticator;
 use crate::core::abstractions::session_store::{
-	IdleExtension, NewSession, SessionPasswordChange, SessionRenewal, SessionStore, StoredSession,
+	IdleExtension, NewSession, SessionEmailChange, SessionPasswordChange, SessionRenewal,
+	SessionStore, StoredSession,
 };
 use crate::core::abstractions::sign_in_manager::{SignInResult, TSignInManager};
 use crate::core::abstractions::user_account_store::{SignInCompletion, UserAccountStore};
@@ -119,6 +123,13 @@ where
 		}
 	}
 
+	/// See [`IdentityManager::with_password_validator`].
+	#[must_use]
+	pub fn with_password_validator(mut self, validator: impl PasswordValidator + 'static) -> Self {
+		self.manager = self.manager.with_password_validator(validator);
+		self
+	}
+
 	pub fn identity_manager(&self) -> &IdentityManager<TId, TStore, H> {
 		&self.manager
 	}
@@ -142,8 +153,7 @@ where
 	/// # Errors
 	/// Returns [`IdentityError::ConcurrencyFailure`] if the user kept changing during the
 	/// attempt, or an error if the store or the password hasher fails. [`IdentityError::Busy`] means
-	/// that too many passwords are waiting: nothing was checked or counted, and it says nothing about
-	/// the user.
+	/// that too many passwords are waiting: nothing was counted, and it says nothing about the user.
 	pub async fn authenticate(
 		&self,
 		user_name: &str,
@@ -153,12 +163,19 @@ where
 		// Kept for the next round, so that no attempt checks the same hash twice.
 		let mut checked: Option<(String, PasswordVerificationResult)> = None;
 		let mut damaged = false;
+		// Before looking for the user, so that a full queue answers everyone after the same work.
+		let mut place = Some(self.manager.enter_queue()?);
+		let mut enter = || match place.take() {
+			Some(place) => Ok(place),
+			// Only if the hash changed during the first round.
+			None => self.manager.enter_queue(),
+		};
 		for round in 0..MAX_TRIES {
 			// In a later round, the refused `complete` has taken the place of a counted failure.
 			let imitate_failure = lockout_on_failure && round == 0;
 			let Some(mut user) = self.manager.find_by_name(user_name).await? else {
 				if checked.is_none() {
-					self.manager.pretend_to_verify(password).await?;
+					self.manager.pretend_to_verify(enter()?, password).await?;
 				}
 				return self
 					.refuse_uncounted(SignInFailure::UnknownUser, imitate_failure)
@@ -167,13 +184,16 @@ where
 			let verification = match (&user.password_hash, checked.take()) {
 				(Some(hash), Some((old, result))) if *hash == old => result,
 				(Some(hash), _) => {
-					let result = self.manager.verify_or_pretend(password, hash).await?;
+					let result = self
+						.manager
+						.verify_or_pretend(enter()?, password, hash)
+						.await?;
 					damaged = result.is_none();
 					result.unwrap_or(PasswordVerificationResult::Failed)
 				}
 				(None, before) => {
 					if before.is_none() {
-						self.manager.pretend_to_verify(password).await?;
+						self.manager.pretend_to_verify(enter()?, password).await?;
 					}
 					PasswordVerificationResult::Failed
 				}
@@ -388,6 +408,12 @@ where
 		let now = IdentityManager::<TId, TStore, H>::seconds_since_epoch();
 		let after = |seconds| now.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX));
 		let methods = start.and_then(|start| format_methods(&start.methods));
+		let persistent = start.is_some_and(|start| start.persistent);
+		let lifetime = if persistent {
+			options.persistent_session_lifetime_secs
+		} else {
+			options.session_lifetime_secs
+		};
 		let token = SecretToken::generate();
 		let issued = match user.security_stamp.as_deref() {
 			Some(security_stamp) => {
@@ -397,11 +423,11 @@ where
 					security_stamp,
 					session_id: &Ulid::generate().to_string(),
 					created_at: now,
-					expires_at: after(options.session_lifetime_secs),
+					expires_at: after(lifetime),
 					// Without a method, nothing is known about the proof, so nor is its time.
 					authenticated_at: methods.is_some().then_some(now),
 					auth_methods: methods.as_deref(),
-					idle_expires_at: (options.session_idle_secs > 0)
+					idle_expires_at: (options.session_idle_secs > 0 && !persistent)
 						.then(|| after(options.session_idle_secs)),
 				};
 				let issued = self.store().issue_session(session).await;
@@ -601,6 +627,128 @@ where
 		} else {
 			Err(IdentityError::InvalidToken)
 		}
+	}
+
+	/// Returns the owner of a session, if they have proved who they are at most
+	/// `TokenOptions::fresh_proof_secs` ago, with a second factor if they have one. A session can be
+	/// stolen, so ask for this before something sensitive that has no method of its own here.
+	///
+	/// Pass the returned user on, for example to [`TIdentityManager::set_user_name`], which refuses it
+	/// if the user has changed since.
+	///
+	/// [`Self::confirm_password`] gives a fresh proof. Not to a user with two-factor on, though: this
+	/// crate cannot check a second factor yet, so they have to sign in again.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidToken`] if the session is not valid,
+	/// [`IdentityError::ProofRequired`] if the proof is too old, unknown or not enough, or a store
+	/// error.
+	pub async fn find_recently_authenticated_user(
+		&self,
+		session: &str,
+	) -> Result<UserAccount<TId>, IdentityError<StoreError<TId, TStore>>> {
+		let session = self
+			.use_session(&hash_token(TokenPurpose::Session, session))
+			.await?;
+		let session = session.ok_or(IdentityError::InvalidToken)?;
+		let info = SessionInfo::new(
+			None,
+			session.authenticated_at,
+			session.auth_methods.as_deref(),
+			session.expires_at,
+		);
+		let limit = Duration::from_secs(self.manager.options().token.fresh_proof_secs);
+		let second_factor = || {
+			info.methods()
+				.is_some_and(|methods| methods.contains(&AuthMethod::SecondFactor))
+		};
+		if info.authenticated_within(limit) && (!session.user.two_factor_enabled || second_factor())
+		{
+			Ok(session.user)
+		} else {
+			Err(IdentityError::ProofRequired)
+		}
+	}
+
+	/// Changes the email address of the user who owns a session, and returns a new token for this
+	/// session. Every other session and pending token of the user stops working, and the address is
+	/// unconfirmed.
+	///
+	/// Whoever has the address can reset the password, so this needs a fresh proof of identity: see
+	/// [`Self::find_recently_authenticated_user`]. The session keeps everything else that it says.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or the user changed
+	/// meanwhile; [`IdentityError::ProofRequired`]; [`IdentityError::InvalidEmail`];
+	/// [`IdentityError::DuplicateEmail`]; or a store error.
+	pub async fn change_email(
+		&self,
+		session: &str,
+		email: &str,
+	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
+		let mut user = self.find_recently_authenticated_user(session).await?;
+		self.manager.validate_email(email)?;
+		let normalized_email = self.manager.normalize_email(email);
+		if self.manager.options().user.require_unique_email
+			&& let Some(other) = self.manager.find_by_email(email).await?
+			&& other.id != user.id
+		{
+			return Err(IdentityError::DuplicateEmail);
+		}
+		let token = SecretToken::generate();
+		let change = SessionEmailChange {
+			user_id: &user.id,
+			// A live session has the stamp of its user, so there is one.
+			old_security_stamp: user.security_stamp.as_deref().unwrap_or_default(),
+			old_token_hash: &hash_token(TokenPurpose::Session, session),
+			now: IdentityManager::<TId, TStore, H>::seconds_since_epoch(),
+			new_token_hash: &hash_token(TokenPurpose::Session, token.expose()),
+			email,
+			normalized_email: &normalized_email,
+			security_stamp: &Ulid::generate().to_string(),
+			concurrency_stamp: &Ulid::generate().to_string(),
+		};
+		match self.store().change_email_in_session(change).await {
+			Ok(true) => Ok(token),
+			Ok(false) => Err(IdentityError::InvalidToken),
+			Err(error) => {
+				// Someone may have taken the address since the check above.
+				user.normalized_email = Some(normalized_email);
+				Err(self.manager.duplicate_or(&user, error).await)
+			}
+		}
+	}
+
+	/// Returns the user's valid sessions, newest first, at most 1000. None of it can be used to sign
+	/// in. Compare [`SessionInfo::id`] with that of [`Principal::session`] to mark the current one.
+	///
+	/// Pass the ID of the signed-in user.
+	///
+	/// # Errors
+	/// Returns an error if the store fails.
+	pub async fn list_sessions(
+		&self,
+		user_id: &TId,
+	) -> Result<Vec<SessionInfo>, IdentityError<StoreError<TId, TStore>>> {
+		let now = IdentityManager::<TId, TStore, H>::seconds_since_epoch();
+		let sessions = self.store().list_sessions(user_id, now).await;
+		sessions.map_err(IdentityError::Store)
+	}
+
+	/// Ends the session with this ID, from [`Self::list_sessions`]. Returns `false` if the user has no
+	/// such session, also if it is someone else's.
+	///
+	/// Pass the ID of the signed-in user, not one from the request.
+	///
+	/// # Errors
+	/// Returns an error if the store fails. The session is then still valid.
+	pub async fn revoke_session_by_id(
+		&self,
+		user_id: &TId,
+		session_id: &str,
+	) -> Result<bool, IdentityError<StoreError<TId, TStore>>> {
+		let revoked = self.store().revoke_session_by_id(user_id, session_id).await;
+		revoked.map_err(IdentityError::Store)
 	}
 
 	/// Returns the owner of a session, or `None` if the session is not valid. Counts as a use of the

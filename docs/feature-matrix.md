@@ -14,26 +14,26 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | --- | --- | --- | --- |
 | Create, find, delete user | ✅ | Yes | Creating a user requires a password |
 | Update user | ⚠️ | Yes | IMP-2 |
-| Change user name | ⚠️ | Yes | Does not rotate the security stamp; accepts no name at all |
+| Change user name | ⚠️ | Yes | Accepts no name at all |
 | User name validation | ⚠️ | Yes | Allowed-character list; no length limit |
 | Email validation | ⚠️ | Yes | Checks length, a single inner `@`, and no spaces or control characters |
 | Unique email | ⚠️ | Default setting | `require_unique_email = false` only skips the first check: the unique index still applies |
-| Password policy | ⚠️ | Yes | `required_unique_chars` ignored (SEC-8) |
+| Password policy | ✅ | Yes | The same everywhere. No list of common passwords and no history |
 | Argon2id hashing | ✅ | Yes | 19 MiB, 2 iterations, parallelism 1. On blocking threads, with a limit |
 | bcrypt verify and upgrade | ✅ | Yes | Upgraded at the next successful sign-in |
 | Add, change, remove password | ✅ | Yes, also in parallel | `add_password` returns `ConcurrencyFailure` if one exists |
 | Reset password | ✅ | Yes, also in parallel | Hashed, single-use, expiring token |
 | Optimistic concurrency | ⚠️ | Yes | Users through `IdentityManager` only; not roles, and not `UserAccountManager` or a store |
 | Personal data export | ❌ | - | |
-| Custom validators and normalizer | ⚠️ | No | Traits exist, but no manager uses them |
+| Custom validators and normalizer | ⚠️ | Yes (passwords) | `with_password_validator` adds one. The normalizer trait is not used |
 | Custom user fields | ❌ | - | |
 
 ## Confirmation and tokens
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Email and phone confirmed flags | ⚠️ | Yes | `confirm_*` take no token (SEC-7) |
-| Token generation and validation | ⚠️ | Yes | Password reset and sessions only; none for email or phone |
+| Email and phone confirmation | ✅ | Yes, also in parallel | By a token that works once, for one address. No short codes |
+| Token generation and validation | ⚠️ | Yes | Password reset, confirmation and sessions; no custom purposes |
 | Change email or phone by token | ❌ | - | |
 | Stored user tokens | ✅ | Yes, also in parallel | Values are stored as given, without expiry |
 
@@ -44,7 +44,7 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Password sign-in | ✅ | Yes, also in parallel | Unknown users, wrong passwords and locked accounts look alike |
 | Lockout after failures | ✅ | Yes, also in parallel | On for new users. [Existing users](upgrading.md#steps) need one statement |
 | Lockout by an administrator | ✅ | Yes | `set_lockout_end`; independent of the failure count |
-| Require confirmed email or phone | ⚠️ | Yes | A user with no email can be confirmed (IMP-4) |
+| Require confirmed email or phone | ✅ | Yes | |
 | Two-factor flag | ⚠️ | Yes | No session is issued until the host, which has to check the second factor itself, calls `create_session_after_two_factor` |
 | TOTP, recovery codes, remembered device | ❌ | - | |
 | Passkeys | ❌ | - | |
@@ -98,7 +98,7 @@ Methods that exist but do not do what they promise. Security and database defect
 | IMP-1 | Medium | Updating a role that no longer exists returns `Ok`. Fixed for users | Tested |
 | IMP-2 | Low | `IdentityManager::update` reports a duplicate name or email as a store error, not as a duplicate. Validation, confirmation and removal are fixed | Tested |
 | IMP-3 | High | A failed write leaves the caller's `UserAccount` changed. If `set_password` fails because of the database, the next save of that object stores the password. Fixed for `ConcurrencyFailure`, where the next save fails too | Tested |
-| IMP-4 | Medium | `confirm_email` and `confirm_phone_number` succeed when there is no email or phone | Tested |
+| IMP-4 | Fixed | `confirm_email` and `confirm_phone_number` succeeded when there was no email or phone | Tested |
 | IMP-5 | Medium | An unsupported stored hash is reported as a wrong password, not an error. So is any bcrypt hash when the `bcrypt` feature is off | Tested; feature-off case by reading |
 | IMP-7 | Low | `set_two_factor_enabled` works although the crate has no second step. The host has to provide one, or the user cannot sign in | Tested |
 

@@ -5,16 +5,31 @@ pub enum PasswordVerificationResult {
 	Failed,
 	/// The plaintext password matches the stored hash.
 	Success,
-	/// The plaintext password matches, but the stored hash should be upgraded.
+	/// The plaintext password matches, but the stored hash has an outdated algorithm or settings
+	/// below the configured ones. Not for a hash that takes more work: replacing it would weaken it.
 	SuccessRehashNeeded,
 }
 
 /// Hashes and verifies passwords without exposing password or hash values.
+///
+/// Both methods compute on the calling thread, which takes tens of milliseconds. Do not call them in
+/// async code: the `_async` methods of [`IdentityManager`](crate::IdentityManager) run them
+/// elsewhere, a limited number at a time.
 pub trait PasswordHasher: Send + Sync {
+	/// Says why this hasher cannot take the whole password into account. A new password is then
+	/// refused with this reason, instead of being cut off. By default, every password will do.
+	///
+	/// # Errors
+	/// Returns the reason, for the user to read.
+	fn check_input(&self, _password: &str) -> Result<(), String> {
+		Ok(())
+	}
+
 	/// Hashes a plaintext password.
 	///
 	/// # Errors
-	/// Returns an error if the password cannot be hashed.
+	/// Returns an error if the password cannot be hashed. It must accept every password that
+	/// [`Self::check_input`] accepts.
 	fn hash_password(&self, password: &str) -> Result<String, String>;
 
 	/// Verifies a plaintext password against a stored password hash.

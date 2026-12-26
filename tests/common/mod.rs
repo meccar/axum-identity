@@ -1,9 +1,10 @@
 //! Fixtures shared by every backend. Each test binary supplies `crate::backend`.
 
+use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::{
-	Argon2Options, Argon2PasswordHasher, IdentityOptions, SignInAttempt, SignInFailure,
-	SignInManager, SignInResult, UserAccount, UserAccountManager,
+	Argon2PasswordHasher, IdentityOptions, SignInAttempt, SignInFailure, SignInManager,
+	SignInResult, UserAccount, UserAccountManager,
 };
 use sqlx::pool::PoolOptions;
 use sqlx::{Connection, Database, Pool};
@@ -12,10 +13,10 @@ use crate::backend::Db;
 
 pub(crate) type ConnectOptions = <<Db as Database>::Connection as Connection>::Options;
 pub(crate) type Users = SqlUserAccountStore<Db, String>;
-pub(crate) type SignIn = SignInManager<String, Users, Argon2PasswordHasher>;
+pub(crate) type SignIn = SignInManager<String, Users, FastHasher>;
 
-pub(crate) const PASSWORD: &str = "Strong1!Pass";
-pub(crate) const OTHER_PASSWORD: &str = "Other2?Pass";
+pub(crate) const PASSWORD: &str = "Strong1!Password";
+pub(crate) const OTHER_PASSWORD: &str = "Other2?Password";
 
 /// A database that belongs to one test and is removed when dropped, even after a panic.
 pub(crate) struct TestDb {
@@ -82,12 +83,49 @@ pub(crate) async fn migrated() -> Option<TestDb> {
 	Some(db)
 }
 
-/// Argon2 settings that keep the tests fast. Never use them for real passwords.
-pub(crate) fn fast_hasher() -> Argon2PasswordHasher {
-	let mut options = Argon2Options::default();
-	options.memory_kib = 8;
-	options.iterations = 1;
-	Argon2PasswordHasher::new(options).expect("valid Argon2 options")
+/// Argon2id with settings that keep the tests fast, and that `Argon2PasswordHasher` refuses. Never
+/// use such a hasher for real passwords.
+#[derive(Debug, Clone)]
+pub(crate) struct FastHasher {
+	memory_kib: u32,
+}
+
+impl PasswordHasher for FastHasher {
+	fn hash_password(&self, password: &str) -> Result<String, String> {
+		use argon2::password_hash::{SaltString, rand_core::OsRng};
+		let params = argon2::Params::new(self.memory_kib, 1, 1, None).expect("valid settings");
+		let argon2 =
+			argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+		let salt = SaltString::generate(&mut OsRng);
+		argon2::PasswordHasher::hash_password(&argon2, password.as_bytes(), &salt)
+			.map(|hash| hash.to_string())
+			.map_err(|error| error.to_string())
+	}
+
+	fn verify_password(
+		&self,
+		password: &str,
+		password_hash: &str,
+	) -> Result<PasswordVerificationResult, String> {
+		// The settings of the hash decide how long this takes, not those of the hasher.
+		let result = Argon2PasswordHasher::default().verify_password(password, password_hash)?;
+		if password_hash.contains(&format!("$m={},t=1,p=1$", self.memory_kib))
+			&& result == PasswordVerificationResult::SuccessRehashNeeded
+		{
+			return Ok(PasswordVerificationResult::Success);
+		}
+		Ok(result)
+	}
+}
+
+pub(crate) fn fast_hasher() -> FastHasher {
+	FastHasher { memory_kib: 16 }
+}
+
+/// Its hashes are weaker than those of [`fast_hasher`], which therefore replaces them.
+#[allow(dead_code)]
+pub(crate) fn outdated_hasher() -> FastHasher {
+	FastHasher { memory_kib: 8 }
 }
 
 pub(crate) fn sign_in_with(pool: &Pool<Db>, options: IdentityOptions) -> SignIn {

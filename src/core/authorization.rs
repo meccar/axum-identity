@@ -2,9 +2,10 @@
 
 use std::fmt;
 use std::sync::Arc;
+use std::time::Duration;
 
 use crate::core::entities::{UserAccount, UserClaim, normalize_role_name};
-use crate::core::session::SessionInfo;
+use crate::core::session::{AuthMethod, SessionInfo};
 
 /// The signed-in user, with the roles and claims stored for them when the session was checked.
 ///
@@ -135,6 +136,26 @@ impl<TId: 'static> Policy<TId> {
 		Self::new(move |user| user.has_claim(&claim_type, &value))
 	}
 
+	/// Allows users who passed a second factor when they last proved who they are. A session that does
+	/// not say how the user signed in is refused.
+	#[must_use]
+	pub fn second_factor() -> Self {
+		Self::new(|user| {
+			let methods = user.session().and_then(SessionInfo::methods);
+			methods.is_some_and(|methods| methods.contains(&AuthMethod::SecondFactor))
+		})
+	}
+
+	/// Allows users who proved who they are at most `limit` ago. A session that does not say when is
+	/// refused.
+	#[must_use]
+	pub fn authenticated_within(limit: Duration) -> Self {
+		Self::new(move |user| {
+			user.session()
+				.is_some_and(|session| session.authenticated_within(limit))
+		})
+	}
+
 	/// Allows users whom both policies allow.
 	#[must_use]
 	pub fn and(self, other: Self) -> Self {
@@ -201,6 +222,26 @@ mod tests {
 		for (claim_type, value) in [("dept", "IT"), ("Dept", "it"), ("it", "dept"), ("x", "")] {
 			assert!(!Policy::claim(claim_type, value).allows(&user));
 		}
+	}
+
+	#[test]
+	fn unknown_or_old_proof_is_refused() {
+		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+		let now = i64::try_from(now.unwrap().as_secs()).unwrap();
+		let signed_in = |at, methods| {
+			let session = SessionInfo::new(None, at, methods, i64::MAX);
+			user(&[], &[]).with_session(session)
+		};
+		let recent = Policy::authenticated_within(Duration::from_secs(300));
+		assert!(recent.allows(&signed_in(Some(now - 290), None)));
+		assert!(!recent.allows(&signed_in(Some(now - 310), Some("pwd mfa"))));
+		assert!(!recent.allows(&signed_in(None, Some("pwd mfa"))));
+		assert!(!recent.allows(&user(&[], &[])));
+		let second = Policy::second_factor();
+		assert!(second.allows(&signed_in(None, Some("pwd mfa"))));
+		assert!(!second.allows(&signed_in(Some(now), Some("pwd"))));
+		assert!(!second.allows(&signed_in(Some(now), None)));
+		assert!(!second.allows(&user(&[], &[])));
 	}
 
 	#[test]

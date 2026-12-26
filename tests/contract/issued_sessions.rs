@@ -188,11 +188,8 @@ async fn security_changes_end_every_session() {
 		.unwrap();
 	let token = session(&sign_in, &alice).await;
 
-	// Changes that say nothing about a compromise, or that a stranger can cause, do not.
-	users
-		.set_phone_number(&mut alice, Some("555-0100"))
-		.await
-		.unwrap();
+	// Changes that do not concern who may sign in, or that a stranger can cause, do not.
+	users.set_lockout_enabled(&mut alice, true).await.unwrap();
 	for _ in 0..5 {
 		users.access_failed(&mut alice).await.unwrap();
 	}
@@ -356,13 +353,24 @@ async fn saving_new_credentials_with_update_ends_sessions_and_resets() {
 		.set_email(&mut alice, Some("old@example.com"))
 		.await
 		.unwrap();
-	users.confirm_email(&mut alice).await.unwrap();
+	users.confirm_email_without_proof(&mut alice).await.unwrap();
 
 	let token = session(&sign_in, &alice).await;
-	alice.phone_number = Some("555-0100".into());
 	users.update(&mut alice).await.unwrap();
 	assert_eq!(owner(&sign_in, &token).await, Some(alice.id.clone()));
 	assert!(alice.email_confirmed);
+	let changes: [fn(&mut UserAccount<String>); 4] = [
+		|user| user.phone_number = Some("555-0100".into()),
+		|user| user.phone_number = None,
+		|user| user.user_name = Some("alice2".into()),
+		|user| user.user_name = Some("alice".into()),
+	];
+	for change in changes {
+		let token = session(&sign_in, &alice).await;
+		change(&mut alice);
+		users.update(&mut alice).await.unwrap();
+		assert_eq!(owner(&sign_in, &token).await, None);
+	}
 
 	let reset = users.generate_password_reset_token(&alice).await.unwrap();
 	let before = alice.clone();
@@ -389,7 +397,7 @@ async fn saving_new_credentials_with_update_ends_sessions_and_resets() {
 
 	// The hash is not for the caller to set.
 	let before = alice.clone();
-	alice.password_hash = Some(users.hash_password(OTHER_PASSWORD).unwrap());
+	alice.password_hash = Some(users.hash_password_async(OTHER_PASSWORD).await.unwrap());
 	let error = users.update(&mut alice).await.unwrap_err();
 	assert!(
 		matches!(error, IdentityError::ConcurrencyFailure),
@@ -455,7 +463,7 @@ async fn a_hash_upgrade_in_between_does_not_end_sessions() {
 	for change in 0..2 {
 		let mut copy = alice.clone();
 		let error = match change {
-			0 => users.set_phone_number(&mut copy, Some("555-0100")).await,
+			0 => users.set_lockout_enabled(&mut copy, true).await,
 			_ => users.set_email(&mut copy, Some("a@example.com")).await,
 		};
 		assert!(
@@ -465,9 +473,6 @@ async fn a_hash_upgrade_in_between_does_not_end_sessions() {
 	}
 	alice = users.find_by_id(&alice.id).await.unwrap().unwrap();
 	assert_eq!(alice.password_hash.as_deref(), Some("newer"));
-	users
-		.set_phone_number(&mut alice, Some("555-0100"))
-		.await
-		.unwrap();
+	users.set_lockout_enabled(&mut alice, true).await.unwrap();
 	assert_eq!(owner(&sign_in, &token).await, Some(alice.id));
 }

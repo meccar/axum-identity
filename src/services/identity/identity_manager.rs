@@ -1,3 +1,6 @@
+use std::fmt;
+use std::sync::Arc;
+
 use ulid::Ulid;
 
 use crate::IdentityError;
@@ -5,9 +8,11 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::internal::PageRequest;
 use crate::core::abstractions::repository::Repository;
-use crate::core::abstractions::security::{PasswordHasher, PasswordVerificationResult};
+use crate::core::abstractions::security::{
+	DefaultPasswordValidator, PasswordHasher, PasswordValidator, PasswordVerificationResult,
+};
 use crate::core::abstractions::security_token_store::{
-	NewSecurityToken, PasswordReset, SecurityTokenStore,
+	Contact, ContactConfirmation, NewSecurityToken, PasswordReset, SecurityTokenStore,
 };
 use crate::core::abstractions::user_account_store::{
 	AdministratorLockout, FailedAccess, UserAccountStore,
@@ -15,7 +20,7 @@ use crate::core::abstractions::user_account_store::{
 use crate::core::config::IdentityOptions;
 use crate::core::entities::UserAccount;
 use crate::core::normalization::normalize;
-use crate::core::security_token::{SecretToken, TokenPurpose, hash_token};
+use crate::core::security_token::{SecretToken, TokenPurpose, hash_token, hash_token_about};
 use crate::infra::security::Argon2PasswordHasher;
 
 use super::UserAccountManager;
@@ -37,6 +42,16 @@ pub struct IdentityManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 	manager: UserAccountManager<TId, TStore>,
 	hashing: HashingPool<H>,
 	options: IdentityOptions,
+	validator: Option<Validator>,
+}
+
+#[derive(Clone)]
+struct Validator(Arc<dyn PasswordValidator>);
+
+impl fmt::Debug for Validator {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("PasswordValidator")
+	}
 }
 
 impl<TId: IdentityId, TStore, H> IdentityManager<TId, TStore, H>
@@ -101,7 +116,38 @@ where
 				options.hashing.max_waiting,
 			),
 			options,
+			validator: None,
 		}
+	}
+
+	/// Adds a check of new passwords, for example against a list of common ones. It applies
+	/// wherever `IdentityOptions::password` does, and in addition to it: registration, a changed, set
+	/// or added password, and a reset. It never applies to signing in.
+	///
+	/// ```
+	/// use axum_identity::core::abstractions::security::PasswordValidator;
+	/// use axum_identity::PasswordOptions;
+	/// use std::collections::HashSet;
+	///
+	/// /// Lower case, from a file that the application reads when it starts.
+	/// struct CommonPasswords(HashSet<String>);
+	///
+	/// impl PasswordValidator for CommonPasswords {
+	///     fn validate(&self, password: &str, _: &PasswordOptions) -> Vec<String> {
+	///         if self.0.contains(&password.to_lowercase()) {
+	///             vec!["this password is too common".to_owned()]
+	///         } else {
+	///             Vec::new()
+	///         }
+	///     }
+	/// }
+	/// ```
+	///
+	/// To ask a remote service, do so in your handler, before you call the manager.
+	#[must_use]
+	pub fn with_password_validator(mut self, validator: impl PasswordValidator + 'static) -> Self {
+		self.validator = Some(Validator(Arc::new(validator)));
+		self
 	}
 
 	/// Returns a reference to the underlying user account manager.
@@ -136,7 +182,7 @@ where
 
 	/// Explains why `user` could not be saved: another user may have taken the name or email address
 	/// since it was checked, and only the unique index in the database noticed.
-	async fn duplicate_or(
+	pub(super) async fn duplicate_or(
 		&self,
 		user: &UserAccount<TId>,
 		error: TStore::Error,
@@ -154,6 +200,139 @@ where
 			return IdentityError::DuplicateEmail;
 		}
 		Self::store_error(error)
+	}
+
+	/// The email address or phone number that is to be confirmed.
+	fn address(
+		user: &UserAccount<TId>,
+		contact: Contact,
+	) -> Result<&str, IdentityError<TStore::Error>> {
+		let (address, missing) = match contact {
+			Contact::Email => (&user.email, IdentityError::InvalidEmail),
+			Contact::Phone => (&user.phone_number, IdentityError::InvalidPhoneNumber),
+		};
+		let address = address.as_deref().filter(|text| !text.trim().is_empty());
+		address.ok_or(missing)
+	}
+
+	/// Marks the user's email address as confirmed **without any proof**.
+	///
+	/// Only for an address that is known to be the user's in another way: an administrator's decision,
+	/// an import, or an identity provider that has verified it. Never call it because of a request from
+	/// the user: that is what [`Self::confirm_email`] is for.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidEmail`] if the user has no email address, or the errors of
+	/// [`TIdentityManager::update`].
+	pub async fn confirm_email_without_proof(
+		&self,
+		user: &mut UserAccount<TId>,
+	) -> Result<(), IdentityError<TStore::Error>> {
+		self.confirm_without_proof(user, Contact::Email).await
+	}
+
+	/// Marks the user's phone number as confirmed **without any proof**. See
+	/// [`Self::confirm_email_without_proof`].
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidPhoneNumber`] if the user has no phone number, or the errors of
+	/// [`TIdentityManager::update`].
+	pub async fn confirm_phone_number_without_proof(
+		&self,
+		user: &mut UserAccount<TId>,
+	) -> Result<(), IdentityError<TStore::Error>> {
+		self.confirm_without_proof(user, Contact::Phone).await
+	}
+
+	async fn confirm_without_proof(
+		&self,
+		user: &mut UserAccount<TId>,
+		contact: Contact,
+	) -> Result<(), IdentityError<TStore::Error>> {
+		Self::address(user, contact)?;
+		self.save(user, Some(contact)).await
+	}
+
+	/// Saves the user as [`TIdentityManager::update`] describes, and confirms `confirm`.
+	async fn save(
+		&self,
+		user: &mut UserAccount<TId>,
+		confirm: Option<Contact>,
+	) -> Result<(), IdentityError<TStore::Error>> {
+		let Some(stored) = self.find_by_id(&user.id).await? else {
+			return Err(IdentityError::UserNotFound);
+		};
+		if stored.concurrency_stamp != user.concurrency_stamp {
+			return Err(IdentityError::ConcurrencyFailure);
+		}
+		// A sign-in can upgrade the hash without renewing the concurrency stamp. Saving would bring
+		// the old hash back. The methods that set a password also set a new security stamp.
+		if stored.password_hash != user.password_hash
+			&& stored.security_stamp == user.security_stamp
+		{
+			return Err(IdentityError::ConcurrencyFailure);
+		}
+		// A new address is unconfirmed below, whatever the caller says about it.
+		let new_email = user.email != stored.email;
+		let new_phone = user.phone_number != stored.phone_number;
+		if (user.email_confirmed && !stored.email_confirmed && !new_email)
+			|| (user.phone_number_confirmed && !stored.phone_number_confirmed && !new_phone)
+		{
+			return Err(IdentityError::NotAllowed);
+		}
+		if new_email {
+			if let Some(email) = &user.email {
+				self.validate_email(email)?;
+			}
+			user.normalized_email = None;
+			user.email_confirmed = false;
+		}
+		if new_phone {
+			user.phone_number_confirmed = false;
+		}
+		let new_name = user.user_name != stored.user_name;
+		if new_name {
+			if let Some(name) = &user.user_name {
+				self.validate_user_name(name)?;
+			}
+			user.normalized_user_name = None;
+		}
+		let new_two_factor = user.two_factor_enabled != stored.two_factor_enabled;
+		if (new_name || new_email || new_phone || new_two_factor)
+			&& user.security_stamp == stored.security_stamp
+		{
+			user.security_stamp = Some(Ulid::generate().to_string());
+		}
+		let read_stamp = user.concurrency_stamp.replace(Ulid::generate().to_string());
+		if let Some(name) = &user.user_name {
+			user.normalized_user_name = Some(self.normalize_user_name(name));
+		}
+		if let Some(email) = &user.email {
+			user.normalized_email = Some(self.normalize_email(email));
+		}
+		// Not before: an error above must not leave the caller with a confirmed copy.
+		let flags = (user.email_confirmed, user.phone_number_confirmed);
+		match confirm {
+			Some(Contact::Email) => user.email_confirmed = true,
+			Some(Contact::Phone) => user.phone_number_confirmed = true,
+			None => {}
+		}
+		let store = self.manager.store();
+		let result = store.update_if_unchanged(user, read_stamp.as_deref()).await;
+		if matches!(result, Ok(true)) {
+			return Ok(());
+		}
+		// Not written, so the caller's copy must not look current.
+		user.concurrency_stamp = read_stamp;
+		(user.email_confirmed, user.phone_number_confirmed) = flags;
+		if let Err(error) = result {
+			return Err(self.duplicate_or(user, error).await);
+		}
+		if self.find_by_id(&user.id).await?.is_some() {
+			Err(IdentityError::ConcurrencyFailure)
+		} else {
+			Err(IdentityError::UserNotFound)
+		}
 	}
 
 	/// Whether an administrator's lockout is in force.
@@ -174,7 +353,7 @@ where
 		Ok(result != PasswordVerificationResult::Failed)
 	}
 
-	/// Like [`TIdentityManager::hash_password`], without blocking the async runtime, and within the
+	/// Like `TIdentityManager::hash_password`, without blocking the async runtime, and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// # Errors
@@ -201,12 +380,27 @@ where
 			.map_err(Self::hashing_error)
 	}
 
+	/// Computes a hash for nothing. A password that the hasher refuses must not be answered sooner or
+	/// with an error, because checking it against a stored hash works, and takes the usual time.
+	fn imitate(hasher: &H, password: &str) -> Result<(), String> {
+		let password = match hasher.check_input(password) {
+			Ok(()) => password,
+			Err(_) => "any password that will do",
+		};
+		hasher.hash_password(password).map(drop)
+	}
+
 	/// Takes as long as checking a password, for a user who does not exist or has none.
 	pub(super) async fn pretend_to_verify(
 		&self,
+		place: Place,
 		password: &str,
 	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
-		self.hash_unchecked(password).await.map(drop)
+		let password = password.to_owned();
+		self.hashing
+			.run_at(place, move |hasher| Self::imitate(hasher, &password))
+			.await
+			.map_err(Self::hashing_error)
 	}
 
 	/// Checks a password against a stored hash. If the hash cannot be read, this takes as long as for
@@ -216,6 +410,7 @@ where
 	/// Both steps take one place in the queue, so a full one refuses every user alike.
 	pub(super) async fn verify_or_pretend(
 		&self,
+		place: Place,
 		password: &str,
 		password_hash: &str,
 	) -> Result<
@@ -224,24 +419,24 @@ where
 	> {
 		let (password, password_hash) = (password.to_owned(), password_hash.to_owned());
 		self.hashing
-			.run(
-				move |hasher| match hasher.verify_password(&password, &password_hash) {
+			.run_at(place, move |hasher| {
+				match hasher.verify_password(&password, &password_hash) {
 					Ok(result) => Ok(Some(result)),
-					Err(_) => hasher.hash_password(&password).map(|_| None),
-				},
-			)
+					Err(_) => Self::imitate(hasher, &password).map(|()| None),
+				}
+			})
 			.await
 			.map_err(Self::hashing_error)
 	}
 
-	/// Takes a place in the queue for [`Self::verify_at`].
+	/// Takes a place in the queue, for the methods that need one.
 	pub(super) fn enter_queue(
 		&self,
 	) -> Result<Place, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
 		self.hashing.enter().map_err(Self::hashing_error)
 	}
 
-	/// Like [`TIdentityManager::verify_password`], without blocking the async runtime, and within the
+	/// Like `TIdentityManager::verify_password`, without blocking the async runtime, and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// # Errors
@@ -278,7 +473,7 @@ where
 			.map_err(Self::hashing_error)
 	}
 
-	/// Like [`TIdentityManager::check_password`], without blocking the async runtime, and within the
+	/// Like `TIdentityManager::check_password`, without blocking the async runtime, and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
 	/// To sign someone in, use [`SignInManager::authenticate`](crate::SignInManager::authenticate)
@@ -404,21 +599,27 @@ where
 	TStore: SecurityTokenStore<TId>,
 	H: PasswordHasher + Clone + 'static,
 {
-	/// Stores a new token for the user and returns it in plain text. Sessions have more to store: see
+	/// Stores a new token for the user and returns it in plain text. It may be valid only for one email
+	/// address or phone number. Sessions have more to store: see
 	/// `SignInManager::create_session_with`.
 	pub(super) async fn issue_token(
 		&self,
 		user: &UserAccount<TId>,
 		purpose: TokenPurpose,
+		about: Option<&str>,
 		lifetime_secs: u64,
 	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
 		let token = SecretToken::generate();
+		let token_hash = match about {
+			Some(address) => hash_token_about(purpose, address, token.expose()),
+			None => hash_token(purpose, token.expose()),
+		};
 		let now = Self::seconds_since_epoch();
 		let lifetime = i64::try_from(lifetime_secs).unwrap_or(i64::MAX);
 		let issued = match user.security_stamp.as_deref() {
 			Some(security_stamp) => {
 				let token = NewSecurityToken {
-					token_hash: &hash_token(purpose, token.expose()),
+					token_hash: &token_hash,
 					user_id: &user.id,
 					purpose,
 					security_stamp,
@@ -459,9 +660,9 @@ where
 	/// a reset request in the same way whether or not the user exists, and limit how often one can
 	/// be made: this method does neither.
 	///
-	/// The token stops working when the password, email address, two-factor setting or security
-	/// stamp changes, and when an administrator locks the user. Asking
-	/// for another token does not invalidate earlier ones, because anyone can ask.
+	/// The token stops working when the password, user name, email address, phone number, two-factor
+	/// setting or security stamp changes, and when an administrator locks the user. Asking for another
+	/// token does not invalidate earlier ones, because anyone can ask.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::SecurityStampMismatch`] if `user` is out of date or has no security
@@ -471,7 +672,7 @@ where
 		user: &UserAccount<TId>,
 	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
 		let lifetime = self.options.token.password_reset_lifetime_secs;
-		self.issue_token(user, TokenPurpose::PasswordReset, lifetime)
+		self.issue_token(user, TokenPurpose::PasswordReset, None, lifetime)
 			.await
 	}
 
@@ -542,7 +743,146 @@ where
 		Ok(())
 	}
 
-	/// Deletes expired reset tokens and sessions, and returns how many there were.
+	/// Creates a token that confirms the user's email address with [`Self::confirm_email`], once,
+	/// within `TokenOptions::email_confirmation_lifetime_secs`.
+	///
+	/// Send it to `user.email` and nowhere else: whoever holds it can confirm. It is worthless for any
+	/// other address, user or purpose. It also stops working when the password, user name, email
+	/// address, phone number, two-factor setting or security stamp changes, and when an administrator
+	/// locks the user. Asking for another token does not invalidate earlier ones, because anyone may be
+	/// able to ask. Limit how often: this method does not.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidEmail`] if the user has no email address,
+	/// [`IdentityError::SecurityStampMismatch`] if `user` is out of date or has no security stamp,
+	/// [`IdentityError::UserNotFound`] if the user is gone, or a store error.
+	pub async fn generate_email_confirmation_token(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.generate_confirmation_token(user, Contact::Email).await
+	}
+
+	/// Like [`Self::generate_email_confirmation_token`], for the phone number. The token lasts
+	/// `TokenOptions::phone_confirmation_lifetime_secs`, and is confirmed with
+	/// [`Self::confirm_phone_number`].
+	///
+	/// It is meant for a link in a text message. Do not shorten it to a code to be typed: nothing
+	/// here limits guesses.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidPhoneNumber`] if the user has no phone number, or the other
+	/// errors of [`Self::generate_email_confirmation_token`].
+	pub async fn generate_phone_confirmation_token(
+		&self,
+		user: &UserAccount<TId>,
+	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.generate_confirmation_token(user, Contact::Phone).await
+	}
+
+	async fn generate_confirmation_token(
+		&self,
+		user: &UserAccount<TId>,
+		contact: Contact,
+	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let address = Self::address(user, contact)?;
+		let lifetime = match contact {
+			Contact::Email => self.options.token.email_confirmation_lifetime_secs,
+			Contact::Phone => self.options.token.phone_confirmation_lifetime_secs,
+		};
+		self.issue_token(user, contact.purpose(), Some(address), lifetime)
+			.await
+	}
+
+	/// Confirms the user's email address with a token from
+	/// [`Self::generate_email_confirmation_token`].
+	///
+	/// Works once per token, also when requests arrive together, and makes the user's other tokens for
+	/// it useless. It ends no sessions. `user` is replaced by the stored user, so changes that are not
+	/// saved are lost.
+	///
+	/// Only the token decides, so the user can be looked up with an ID from the request. An address from
+	/// the request works too, but then the response time may tell whether it is registered.
+	///
+	/// # Errors
+	/// Returns [`IdentityError::InvalidToken`] if the token is wrong, expired, used, or belongs to
+	/// another user, address or purpose, if the user is gone or changed since, or if an administrator
+	/// has locked the user. Nothing is changed then. May also return a store error.
+	pub async fn confirm_email(
+		&self,
+		user: &mut UserAccount<TId>,
+		token: &str,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.confirm_contact(user, Contact::Email, token).await
+	}
+
+	/// Like [`Self::confirm_email`], for the phone number and a token from
+	/// [`Self::generate_phone_confirmation_token`].
+	///
+	/// # Errors
+	/// See [`Self::confirm_email`].
+	pub async fn confirm_phone_number(
+		&self,
+		user: &mut UserAccount<TId>,
+		token: &str,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.confirm_contact(user, Contact::Phone, token).await
+	}
+
+	async fn confirm_contact(
+		&self,
+		user: &mut UserAccount<TId>,
+		contact: Contact,
+		token: &str,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let stored = self.find_by_id(&user.id).await?;
+		let mut stored = stored.ok_or(IdentityError::InvalidToken)?;
+		let address = Self::address(&stored, contact).map_err(|_| IdentityError::InvalidToken)?;
+		let security_stamp = stored.security_stamp.as_deref();
+		let security_stamp = security_stamp.ok_or(IdentityError::InvalidToken)?;
+		let token_hash = hash_token_about(contact.purpose(), address, token);
+		let now = Self::seconds_since_epoch();
+		let store = self.manager.store();
+		// Only so that a wrong token locks nothing. The transaction below decides.
+		let owner = store
+			.find_token_owner(&token_hash, contact.purpose(), now)
+			.await
+			.map_err(Self::store_error)?;
+		if owner.is_none_or(|owner| owner.id != stored.id) {
+			return Err(IdentityError::InvalidToken);
+		}
+		let concurrency_stamp = Ulid::generate().to_string();
+		let confirmation = ContactConfirmation {
+			contact,
+			address,
+			token_hash: &token_hash,
+			user_id: &stored.id,
+			security_stamp,
+			now,
+			concurrency_stamp: &concurrency_stamp,
+		};
+		let confirmed = store.confirm_contact(confirmation).await;
+		if !confirmed.map_err(Self::store_error)? {
+			return Err(IdentityError::InvalidToken);
+		}
+		// If the user changed again since, a copy with this stamp is not current, and cannot be saved.
+		*user = match self.find_by_id(&stored.id).await {
+			Ok(Some(current)) if current.concurrency_stamp.as_ref() == Some(&concurrency_stamp) => {
+				current
+			}
+			_ => {
+				match contact {
+					Contact::Email => stored.email_confirmed = true,
+					Contact::Phone => stored.phone_number_confirmed = true,
+				}
+				stored.concurrency_stamp = Some(concurrency_stamp);
+				stored
+			}
+		};
+		Ok(())
+	}
+
+	/// Deletes expired tokens and sessions, and returns how many there were.
 	///
 	/// They are refused either way. Call this from time to time to keep the table small.
 	///
@@ -579,25 +919,11 @@ where
 
 	fn validate_password(&self, password: &str) -> Result<(), IdentityError<Self::StoreError>> {
 		let options = &self.options.password;
-		let mut failures = Vec::new();
-		if password.len() < options.required_length {
-			failures.push(format!(
-				"password must contain at least {} characters",
-				options.required_length
-			));
+		let mut failures = DefaultPasswordValidator.validate(password, options);
+		if let Some(Validator(validator)) = &self.validator {
+			failures.extend(validator.validate(password, options));
 		}
-		if options.require_digit && !password.chars().any(char::is_numeric) {
-			failures.push("password must contain a digit".to_owned());
-		}
-		if options.require_lowercase && !password.chars().any(|c| c.is_ascii_lowercase()) {
-			failures.push("password must contain a lowercase character".to_owned());
-		}
-		if options.require_uppercase && !password.chars().any(|c| c.is_ascii_uppercase()) {
-			failures.push("password must contain an uppercase character".to_owned());
-		}
-		if options.require_non_alphanumeric && !password.chars().any(|c| !c.is_alphanumeric()) {
-			failures.push("password must contain a non-alphanumeric character".to_owned());
-		}
+		failures.extend(self.hasher().check_input(password).err());
 		if failures.is_empty() {
 			Ok(())
 		} else {
@@ -651,36 +977,32 @@ where
 		user: &mut UserAccount<TId>,
 		password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
+		if user.email_confirmed || user.phone_number_confirmed {
+			return Err(IdentityError::NotAllowed);
+		}
 		let user_name = user.user_name.clone().unwrap_or_default();
 		self.validate_user_name(&user_name)?;
+		if let Some(email) = &user.email {
+			self.validate_email(email)?;
+		}
+		// Before looking who exists: see the documentation of the trait.
+		let password_hash = self.hash_password_async(password).await?;
 		let normalized_name = self.normalize_user_name(&user_name);
-		if self
-			.manager
-			.store()
-			.find_by_name(&normalized_name)
-			.await
-			.map_err(Self::store_error)?
-			.is_some()
-		{
+		let store = self.manager.store();
+		let found = store.find_by_name(&normalized_name).await;
+		if found.map_err(Self::store_error)?.is_some() {
 			return Err(IdentityError::DuplicateUserName);
 		}
 		if let Some(email) = &user.email {
-			self.validate_email(email)?;
 			let normalized_email = self.normalize_email(email);
-			if self.options.user.require_unique_email
-				&& self
-					.manager
-					.store()
-					.find_by_email(&normalized_email)
-					.await
-					.map_err(Self::store_error)?
-					.is_some()
-			{
-				return Err(IdentityError::DuplicateEmail);
+			if self.options.user.require_unique_email {
+				let found = store.find_by_email(&normalized_email).await;
+				if found.map_err(Self::store_error)?.is_some() {
+					return Err(IdentityError::DuplicateEmail);
+				}
 			}
 			user.normalized_email = Some(normalized_email);
 		}
-		let password_hash = self.hash_password_async(password).await?;
 		user.normalized_user_name = Some(normalized_name);
 		user.password_hash = Some(password_hash);
 		user.security_stamp = Some(Ulid::generate().to_string());
@@ -705,7 +1027,8 @@ where
 		let Some(hash) = &user.password_hash else {
 			return Ok(false);
 		};
-		Ok(self.verify_password(password, hash)? != PasswordVerificationResult::Failed)
+		let result = self.hasher().verify_password(password, hash);
+		Ok(result.map_err(IdentityError::PasswordHash)? != PasswordVerificationResult::Failed)
 	}
 
 	fn has_password(&self, user: &UserAccount<TId>) -> bool {
@@ -832,59 +1155,7 @@ where
 		&self,
 		user: &mut UserAccount<TId>,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		let Some(stored) = self.find_by_id(&user.id).await? else {
-			return Err(IdentityError::UserNotFound);
-		};
-		if stored.concurrency_stamp != user.concurrency_stamp {
-			return Err(IdentityError::ConcurrencyFailure);
-		}
-		// A sign-in can upgrade the hash without renewing the concurrency stamp. Saving would bring
-		// the old hash back. The methods that set a password also set a new security stamp.
-		if stored.password_hash != user.password_hash
-			&& stored.security_stamp == user.security_stamp
-		{
-			return Err(IdentityError::ConcurrencyFailure);
-		}
-		let new_email = user.email != stored.email;
-		if new_email {
-			if let Some(email) = &user.email {
-				self.validate_email(email)?;
-			}
-			user.normalized_email = None;
-			user.email_confirmed = false;
-		}
-		if user.user_name != stored.user_name {
-			if let Some(name) = &user.user_name {
-				self.validate_user_name(name)?;
-			}
-			user.normalized_user_name = None;
-		}
-		let new_two_factor = user.two_factor_enabled != stored.two_factor_enabled;
-		if (new_email || new_two_factor) && user.security_stamp == stored.security_stamp {
-			user.security_stamp = Some(Ulid::generate().to_string());
-		}
-		let read_stamp = user.concurrency_stamp.replace(Ulid::generate().to_string());
-		if let Some(name) = &user.user_name {
-			user.normalized_user_name = Some(self.normalize_user_name(name));
-		}
-		if let Some(email) = &user.email {
-			user.normalized_email = Some(self.normalize_email(email));
-		}
-		let store = self.manager.store();
-		let result = store.update_if_unchanged(user, read_stamp.as_deref()).await;
-		if matches!(result, Ok(true)) {
-			return Ok(());
-		}
-		// Not written, so the caller's copy must not look current.
-		user.concurrency_stamp = read_stamp;
-		if let Err(error) = result {
-			return Err(self.duplicate_or(user, error).await);
-		}
-		if self.find_by_id(&user.id).await?.is_some() {
-			Err(IdentityError::ConcurrencyFailure)
-		} else {
-			Err(IdentityError::UserNotFound)
-		}
+		self.save(user, None).await
 	}
 
 	async fn delete(
@@ -932,14 +1203,6 @@ where
 		self.update(user).await
 	}
 
-	async fn confirm_email(
-		&self,
-		user: &mut UserAccount<TId>,
-	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.email_confirmed = true;
-		self.update(user).await
-	}
-
 	async fn set_phone_number(
 		&self,
 		user: &mut UserAccount<TId>,
@@ -947,14 +1210,6 @@ where
 	) -> Result<(), IdentityError<Self::StoreError>> {
 		user.phone_number = phone_number.map(ToOwned::to_owned);
 		user.phone_number_confirmed = false;
-		self.update(user).await
-	}
-
-	async fn confirm_phone_number(
-		&self,
-		user: &mut UserAccount<TId>,
-	) -> Result<(), IdentityError<Self::StoreError>> {
-		user.phone_number_confirmed = true;
 		self.update(user).await
 	}
 

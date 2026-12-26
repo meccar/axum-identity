@@ -6,7 +6,7 @@ Membership and authentication for [Axum](https://github.com/tokio-rs/axum), insp
 
 ## Overview
 
-`axum-identity` provides identity entities, SQLx stores, user/role/claim/login/token managers, password policy, lockout, password reset, sessions and route protection for Rust Axum applications.
+`axum-identity` provides identity entities, SQLx stores, user/role/claim/login/token managers, password policy, lockout, password reset, email and phone confirmation, sessions and route protection for Rust Axum applications.
 
 Goals:
 
@@ -228,7 +228,7 @@ Role names match whatever their case: `admin` and `Admin` are one role. Claims m
 | --- | --- |
 | After `token.session_lifetime_secs` (8 hours), however active the user is, and after `token.session_idle_secs` without use, if you set it | `revoke_session(token)`: sign out here |
 | A new, reset or removed password | `revoke_sessions(&user_id)`: sign out everywhere |
-| A changed email address or two-factor setting | `update_security_stamp(&mut user)`: also ends pending password resets |
+| A changed user name, email address, phone number or two-factor setting | `update_security_stamp(&mut user)`: also ends pending resets and confirmations |
 | An administrator's lockout, also after it is lifted | |
 | Deleting the user | |
 | The fifth wrong password in `confirm_password` or `change_password` | |
@@ -248,7 +248,7 @@ Both return a new token, and the old one stops working. **The crate does not yet
 
 ### Password reset
 
-`IdentityManager::generate_password_reset_token(&user)` returns a random token that works once, for that user, within `token.password_reset_lifetime_secs` (1 hour). Changing the password, email address or two-factor setting makes it useless, and so does an administrator's lockout. Only its hash is stored.
+`IdentityManager::generate_password_reset_token(&user)` returns a random token that works once, for that user, within `token.password_reset_lifetime_secs` (1 hour). Changing the password, user name, email address, phone number or two-factor setting makes it useless, and so does an administrator's lockout. Only its hash is stored.
 
 ```rust
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
@@ -285,6 +285,35 @@ Limit how often one address can be sent mail. Asking again does not cancel earli
 
 Expired tokens and sessions are refused, but their rows stay until you call `IdentityManager::delete_expired_tokens()`, for example once a day.
 
+### Confirming an email address or phone number
+
+```rust
+use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::{IdentityError, IdentityManager, TIdentityManager, UserAccount};
+
+type Users = IdentityManager<String, SqlUserAccountStore<sqlx::Sqlite, String>>;
+
+async fn request(users: &Users, user: &UserAccount<String>) -> Result<(), IdentityError<sqlx::Error>> {
+    let token = users.generate_email_confirmation_token(user).await?;
+    // To the stored address. The link needs the user's ID and the token.
+    send_link(user.email.as_deref(), &user.id, token.expose());
+    Ok(())
+}
+
+/// For the page behind the link. Not on `GET`: mail scanners follow links.
+async fn confirm(users: &Users, id: &str, token: &str) -> Result<(), IdentityError<sqlx::Error>> {
+    let user = users.find_by_id(&id.to_owned()).await?;
+    let mut user = user.ok_or(IdentityError::InvalidToken)?;
+    users.confirm_email(&mut user, token).await
+}
+
+fn send_link(_address: Option<&str>, _id: &str, _token: &str) {}
+```
+
+A token works once, for one user and one address, for 24 hours. `generate_phone_confirmation_token` and `confirm_phone_number` do the same for a link in a text message, for 15 minutes. They are not made for short codes. To demand a confirmed address at sign-in, set `sign_in.require_confirmed_email`.
+
+If you know in another way that the address belongs to the user, for example after an import, call `confirm_email_without_proof`.
+
 ## Configuration reference
 
 ### `IdentityOptions`
@@ -305,12 +334,17 @@ Aggregate options with `#[serde(default)]`.
 
 | Option                     | Default |
 | -------------------------- | ------: |
-| `required_length`          |     `8` |
-| `require_digit`            |  `true` |
-| `require_lowercase`        |  `true` |
-| `require_uppercase`        |  `true` |
-| `require_non_alphanumeric` |  `true` |
-| `required_unique_chars` (not enforced yet) | `1` |
+| `required_length`          |    `15` |
+| `max_length`               |   `128` |
+| `required_unique_chars`    |     `5` |
+| `require_digit`            | `false` |
+| `require_lowercase`        | `false` |
+| `require_uppercase`        | `false` |
+| `require_non_alphanumeric` | `false` |
+
+For new passwords only, wherever one is set. Signing in never applies them. Lengths count characters. [Why these values](docs/security-model.md#sec-8-password-policy-gaps-fixed).
+
+Common passwords are not blocked by themselves. Add a check with `SignInManager::with_password_validator` or `IdentityManager::with_password_validator`, which takes a `PasswordValidator` and applies in addition to the options.
 
 ### `LockoutOptions`
 
@@ -349,6 +383,8 @@ How many passwords a manager and its clones hash at the same time, on Tokio's bl
 | Option                         | Default |
 | ------------------------------ | ------: |
 | `password_reset_lifetime_secs` |  `3600` |
+| `email_confirmation_lifetime_secs` | `86400` |
+| `phone_confirmation_lifetime_secs` | `900` |
 | `session_lifetime_secs`        | `28800` |
 | `session_idle_secs`            | `0` (no limit) |
 
@@ -391,32 +427,36 @@ The following ASP.NET-style options are **Planned**:
 | `check_password_async` | `async fn check_password_async(&UserAccount<TId>, password) -> Result<bool, IdentityError<E>>` | Checks password and lockout state. Not for sign-in: use `authenticate` |
 | `generate_password_reset_token` | `async fn generate_password_reset_token(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Issues a single-use, expiring reset token |
 | `reset_password` | `async fn reset_password(&mut UserAccount<TId>, token, new) -> Result<(), IdentityError<E>>` | Uses up the token and changes the password in one statement |
+| `with_password_validator` | `fn with_password_validator(self, impl PasswordValidator) -> Self` | Adds a check for new passwords |
+| `generate_email_confirmation_token` / `generate_phone_confirmation_token` | `async fn generate_*_confirmation_token(&UserAccount<TId>) -> Result<SecretToken, IdentityError<E>>` | Issues a single-use, expiring token for the current address |
+| `confirm_email` / `confirm_phone_number` | `async fn confirm_*(&mut UserAccount<TId>, token) -> Result<(), IdentityError<E>>` | Uses up the token and confirms |
+| `confirm_email_without_proof` / `confirm_phone_number_without_proof` | `async fn confirm_*_without_proof(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>` | For administrators and imports only |
 | `delete_expired_tokens` | `async fn delete_expired_tokens() -> Result<u64, IdentityError<E>>` | Deletes rows of expired tokens and sessions |
 | `renormalize_users` | `async fn renormalize_users() -> Result<RenormalizedUsers<TId>, IdentityError<E>>` | Run [once after an upgrade](docs/upgrading.md#names-and-email-addresses) |
 
 The `_async` variants do the same as the methods of `TIdentityManager` below, without blocking the async runtime, and within `HashingOptions::max_concurrent`.
 
-The methods for reset tokens need a store that implements `SecurityTokenStore`, as the SQL stores do.
+The methods that take or return a token need a store that implements `SecurityTokenStore`, as the SQL stores do.
 
 ### `TIdentityManager<TId>`
 
 | Method                                          | Signature                                                                                         | Description                                                |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `verify_password`                               | `fn verify_password(password, hash) -> Result<bool, IdentityError<E>>`                            | Verifies a password hash                                   |
+| `verify_password`                               | `fn verify_password(password, hash) -> Result<PasswordVerificationResult, IdentityError<E>>` | Deprecated: blocks the thread. Use `verify_password_async` |
 | `validate_password`                             | `fn validate_password(password) -> Result<(), IdentityError<E>>`                                  | Applies password policy                                    |
 | `validate_user_name`                            | `fn validate_user_name(name) -> Result<(), IdentityError<E>>`                                     | Applies username policy                                    |
 | `validate_email`                                | `fn validate_email(email) -> Result<(), IdentityError<E>>`                                        | Performs basic email validation                            |
 | `normalize_user_name` / `normalize_email`       | `fn normalize...(&self, value: &str) -> String`                                                   | Trims and uppercases. Letters outside ASCII never become ASCII |
-| `hash_password`                                 | `fn hash_password(password) -> Result<String, IdentityError<E>>`                                  | Validates and hashes a password                            |
+| `hash_password` | `fn hash_password(password) -> Result<String, IdentityError<E>>` | Deprecated: blocks the thread. Use `hash_password_async` |
 | `create`                                        | `async fn create(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`                | Creates and validates a user                               |
-| `check_password`                                | `fn check_password(&UserAccount<TId>, password) -> Result<bool, IdentityError<E>>`                | Checks password and lockout state                          |
+| `check_password` | `fn check_password(&UserAccount<TId>, password) -> Result<bool, IdentityError<E>>` | Deprecated: blocks the thread. Use `check_password_async` |
 | `change_password`                               | `async fn change_password(&mut UserAccount<TId>, current, new) -> Result<(), IdentityError<E>>`   | Changes an existing password. Counts no failures: in a session, use `SignInManager::change_password` |
 | `set_password`                                  | `async fn set_password(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`          | Replaces or adds a password                                |
 | `remove_password`                               | `async fn remove_password(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`                 | Removes the password and updates security state            |
 | `find_by_name` / `find_by_email` / `find_by_id` | `async fn find_*() -> Result<Option<UserAccount<TId>>, IdentityError<E>>`                         | Finds users by normalized name, email or ID                |
 | `update` / `delete` | `async fn update/delete(...) -> Result<...>` | Updates or deletes a user. `update` returns `ConcurrencyFailure` if the user changed since it was loaded |
-| `set_email` / `confirm_email`                   | `async fn set/confirm_email(...) -> Result<(), IdentityError<E>>`                                 | Changes or confirms email. A new address ends all sessions |
-| `set_phone_number` / `confirm_phone_number`     | `async fn set/confirm_phone_number(...) -> Result<(), IdentityError<E>>`                          | Changes or confirms phone number                           |
+| `set_email` | `async fn set_email(...) -> Result<(), IdentityError<E>>` | Changes the email address, which is then unconfirmed. Ends all sessions |
+| `set_phone_number` | `async fn set_phone_number(...) -> Result<(), IdentityError<E>>` | The same for the phone number |
 | `set_two_factor_enabled`                        | `async fn set_two_factor_enabled(&mut UserAccount<TId>, enabled) -> Result<(), IdentityError<E>>` | Stores the two-factor enabled flag                         |
 | `update_security_stamp`                         | `async fn update_security_stamp(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`           | Generates a new security stamp                             |
 | `access_failed` | `async fn access_failed(&mut UserAccount<TId>) -> Result<bool, IdentityError<E>>` | Counts a failed sign-in and reports whether the user is locked out |
@@ -427,7 +467,7 @@ The methods for reset tokens need a store that implements `SecurityTokenStore`, 
 
 Available methods: `has_password`, `add_password`, and `set_user_name`.
 
-Planned methods: secure confirmation/change tokens, dedicated access-failed count getter, and full external 2FA methods.
+Planned methods: changing an address by token, dedicated access-failed count getter, and full external 2FA methods.
 
 ### `SignInManager<TId, TStore, H>`
 
@@ -540,7 +580,7 @@ Planned: role-name convenience methods, `is_in_role`, and batch add/remove.
 | `UserLoginStore<TId>`   | `add_login`, `remove_login`, `get_logins`, `find_by_login`                                                          |
 | `UserRoleStore<TId>`    | `add_to_role`, `remove_from_role`, `get_roles_for_user`, `get_users_in_role`                                        |
 | `UserTokenStore<TId>`   | `set_token`, `get_token`, `remove_token`, `remove_tokens`                                                           |
-| `SecurityTokenStore<TId>` | `issue_token`, `find_token_owner`, `reset_password`, `revoke_token`, `revoke_tokens`, `delete_expired_tokens`     |
+| `SecurityTokenStore<TId>` | `issue_token`, `find_token_owner`, `reset_password`, `confirm_contact`, `revoke_token`, `revoke_tokens`, `delete_expired_tokens`     |
 | `SessionStore<TId>` | `issue_session`, `find_session`, `extend_session`, `count_session_attempt`, `clear_session_attempts`, `end_exhausted_session`, `renew_session`, `change_password_in_session` |
 | `AuthorizationStore<TId>` | `find_role_names`, `find_claims`                                                                                  |
 
@@ -552,6 +592,10 @@ ASP.NET-style separate password, email, phone, lockout, 2FA, security-stamp and 
 use axum_identity::core::abstractions::PasswordVerificationResult;
 
 pub trait PasswordHasher: Send + Sync {
+    /// Says why this hasher cannot take the whole password into account.
+    fn check_input(&self, _password: &str) -> Result<(), String> {
+        Ok(())
+    }
     fn hash_password(&self, password: &str) -> Result<String, String>;
     fn verify_password(
         &self,
@@ -706,14 +750,14 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 
 - Passwords are hashed using `Argon2PasswordHasher` by default.
 - Existing bcrypt hashes verify successfully and receive `SuccessRehashNeeded`; successful sign-in automatically replaces the hash with Argon2id.
-- Configure Argon2id memory, iterations, parallelism and hash length through `Argon2Options`. `salt_len` is ignored.
-- Hashing runs on blocking threads, a limited number at a time: see [`HashingOptions`](#hashingoptions). `verify_password`, `hash_password` and `check_password` block the calling thread, so use their `_async` variants in async code.
+- Configure Argon2id through `Argon2Options`, and bcrypt with `BcryptPasswordHasher::new(cost)`. Settings outside [safe limits](docs/security-model.md#sec-18-weak-or-ignored-hashing-settings-fixed) are refused. A stored hash is replaced at sign-in if it is weaker than the configured settings.
+- Hashing runs on blocking threads, a limited number at a time: see [`HashingOptions`](#hashingoptions). `verify_password`, `hash_password` and `check_password` block the calling thread and are deprecated: use their `_async` variants.
 - Never log plaintext passwords or password hashes.
 - Lockout is on for users created with `IdentityManager::create`: 5 failures lock the account for 5 minutes. Anyone who knows a user name can cause this, so also limit sign-ins by IP address. See [the security model](docs/security-model.md) for the trade-off.
 - `Authorization: Bearer` tokens are as good as a password until they expire: use TLS, and keep them out of logs and URLs.
 - This crate does not limit requests. Limit sign-in, registration and password reset yourself.
 - What the crate does by itself, and what it leaves to you, is listed in [the security model](docs/security-model.md#scope).
-- `SignInOptions` can require a confirmed email address or phone number. `confirm_email` and `confirm_phone_number` do not ask for proof, so check it yourself first.
+- `SignInOptions` can require a confirmed email address or phone number. Confirming one needs [a token](#confirming-an-email-address-or-phone-number).
 
 ## Roadmap
 
@@ -730,7 +774,8 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 - [x] Axum extractors, protected routes, and role, claim and policy guards
 - [ ] Complete role-name membership convenience methods — essential for v0.1
 - [ ] Complete claim replace/batch/users-for-claim APIs — essential for v0.1
-- [ ] Complete email and phone confirmation/change flows — essential for v0.1
+- [x] Email and phone confirmation by token
+- [ ] Changing an address only after confirmation, and short phone codes — essential for v0.1
 - [x] Idle limit for sessions, and asking for the password again
 - [ ] Cookie sessions with CSRF protection — essential for v0.1
 - [ ] External login provider callback flows — post-v0.1

@@ -3,6 +3,9 @@
 
 mod accounts;
 mod bulk;
+mod confirmation;
+#[cfg(feature = "web")]
+mod cookies;
 mod hardening;
 #[cfg(feature = "web")]
 mod http;
@@ -12,10 +15,12 @@ mod lockout;
 mod memberships;
 mod migrations;
 mod normalization;
+mod passwords;
 mod races;
 mod reset;
 mod roles;
 mod secrets;
 mod session_details;
+mod session_list;
 mod sessions;
 mod users;

@@ -13,13 +13,15 @@ use axum_identity::core::abstractions::{
 	PasswordVerificationResult, internal::PageRequest, repository::Repository,
 };
 use axum_identity::{
-	Argon2Options, Argon2PasswordHasher, IdentityError, IdentityOptions, SignInAttempt,
-	SignInFailure, SignInManager, SignInResult, TIdentityManager, TSignInManager, UserAccount,
-	UserAccountManager,
+	IdentityError, IdentityOptions, SignInAttempt, SignInFailure, SignInManager, SignInResult,
+	TIdentityManager, TSignInManager, UserAccount, UserAccountManager,
 };
 use tokio::task::JoinSet;
 
-use crate::common::{OTHER_PASSWORD, PASSWORD, TestDb, Users, db, fast_hasher, migrated, sign_in};
+use crate::common::{
+	FastHasher, OTHER_PASSWORD, PASSWORD, TestDb, Users, db, fast_hasher, migrated,
+	outdated_hasher, sign_in,
+};
 
 type SignInWith<H> = SignInManager<String, Users, H>;
 
@@ -42,7 +44,7 @@ async fn register(db: &TestDb, name: &str) -> UserAccount<String> {
 
 /// Counts the expensive calls.
 #[derive(Clone)]
-struct CountingHasher(Argon2PasswordHasher, Arc<AtomicUsize>);
+struct CountingHasher(FastHasher, Arc<AtomicUsize>);
 
 impl PasswordHasher for CountingHasher {
 	fn hash_password(&self, password: &str) -> Result<String, String> {
@@ -70,7 +72,7 @@ async fn users_in_every_state(db: &TestDb) {
 			"confirmed" => {
 				user.email = Some("confirmed@example.com".into());
 				users.update(&mut user).await.unwrap();
-				users.confirm_email(&mut user).await.unwrap();
+				users.confirm_email_without_proof(&mut user).await.unwrap();
 			}
 			"guessed" => {
 				for _ in 0..5 {
@@ -134,10 +136,7 @@ async fn every_refusal_looks_the_same_and_costs_one_hash() {
 	assert_eq!(attempt.failure, None);
 }
 
-async fn guess(
-	sign_in: &SignInWith<Argon2PasswordHasher>,
-	password: &str,
-) -> SignInAttempt<String> {
+async fn guess(sign_in: &SignInWith<FastHasher>, password: &str) -> SignInAttempt<String> {
 	sign_in.authenticate("alice", password, true).await.unwrap()
 }
 
@@ -242,7 +241,7 @@ async fn a_broken_hasher_fails_alike_for_known_and_unknown_users() {
 /// Every call waits until the test lets it go on, so a call on an async thread is stuck.
 #[derive(Clone)]
 struct WaitingHasher {
-	inner: Argon2PasswordHasher,
+	inner: FastHasher,
 	/// How many calls are waiting, and how many may go on.
 	state: Arc<(Mutex<(usize, usize)>, Condvar)>,
 	/// How long a call waits before it reports a blocked runtime.
@@ -383,12 +382,9 @@ async fn no_operation_hashes_on_the_async_thread_or_holds_a_connection() {
 #[tokio::test]
 async fn upgrading_a_hash_at_sign_in_does_not_block_either() {
 	let db = db!(migrated());
-	let mut old = Argon2Options::default();
-	old.memory_kib = 16;
-	old.iterations = 1;
-	let old = Argon2PasswordHasher::new(old).unwrap();
+	let old = outdated_hasher();
 	let mut alice = UserAccount::<String>::create("alice");
-	let before = manager(&db, old, IdentityOptions::default());
+	let before = manager(&db, old.clone(), IdentityOptions::default());
 	let users = before.identity_manager();
 	users.create(&mut alice, PASSWORD).await.unwrap();
 
@@ -400,7 +396,7 @@ async fn upgrading_a_hash_at_sign_in_does_not_block_either() {
 	assert_eq!(result.unwrap(), SignInResult::Success);
 	let stored = users.find_by_id(&alice.id).await.unwrap().unwrap();
 	assert_ne!(stored.password_hash, alice.password_hash);
-	let result = users.verify_password(PASSWORD, stored.password_hash.as_deref().unwrap());
+	let result = old.verify_password(PASSWORD, stored.password_hash.as_deref().unwrap());
 	assert_eq!(
 		result.unwrap(),
 		PasswordVerificationResult::SuccessRehashNeeded
@@ -424,6 +420,32 @@ async fn async_checks_apply_the_policy_and_the_lockout() {
 	alice.lockout_end = None;
 	alice.password_hash = None;
 	assert!(!users.check_password_async(&alice, PASSWORD).await.unwrap());
+}
+
+/// They stay for callers without an async runtime, and have to agree with the others.
+#[allow(deprecated)]
+#[tokio::test]
+async fn the_blocking_methods_give_the_same_answers() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let users = sign_in.identity_manager();
+	let mut alice = register(&db, "alice").await;
+	let error = users.hash_password("weak").unwrap_err();
+	assert!(matches!(error, IdentityError::PasswordValidation(_)));
+	let hash = users.hash_password(PASSWORD).unwrap();
+	for (password, expected) in [
+		(PASSWORD, PasswordVerificationResult::Success),
+		("wrong", PasswordVerificationResult::Failed),
+	] {
+		assert_eq!(users.verify_password(password, &hash).unwrap(), expected);
+		let right = expected == PasswordVerificationResult::Success;
+		assert_eq!(users.check_password(&alice, password).unwrap(), right);
+	}
+	alice.lockout_end = Some(i64::MAX);
+	let error = users.check_password(&alice, PASSWORD);
+	assert!(matches!(error, Err(IdentityError::LockedOut)), "{error:?}");
+	(alice.lockout_end, alice.password_hash) = (None, None);
+	assert!(!users.check_password(&alice, PASSWORD).unwrap());
 }
 
 /// Clones share one limit, and it also counts requests that were given up while hashing.
@@ -529,6 +551,25 @@ async fn a_full_queue_refuses_known_and_unknown_users_alike() {
 	hasher.release(2);
 	let attempt = sign_in.authenticate("confirmed", PASSWORD, true).await;
 	assert_eq!(attempt.unwrap().result, SignInResult::Success);
+	// Not even the database is asked while the queue is full, so the time tells nothing either.
+	let blocked = WaitingHasher::new();
+	let database = db.second_pool().await;
+	let users = UserAccountManager::new(Users::new(database.clone()));
+	let mut options = IdentityOptions::default();
+	(options.hashing.max_concurrent, options.hashing.max_waiting) = (1, 0);
+	let full = SignInManager::new(users, blocked.clone(), options);
+	let other = full.clone();
+	let running =
+		tokio::spawn(async move { other.password_sign_in("nobody", "wrong", true).await });
+	blocked.started(1).await;
+	database.close().await;
+	let error = full.authenticate("confirmed", PASSWORD, true).await;
+	assert!(matches!(error, Err(IdentityError::Busy)), "{error:?}");
+	blocked.release(1);
+	running.await.unwrap().unwrap_err();
+	blocked.release(1);
+	let error = full.authenticate("confirmed", PASSWORD, true).await;
+	assert!(matches!(error, Err(IdentityError::Store(_))), "{error:?}");
 	// The refused ones were not counted in the session either.
 	let renewed = sign_in.confirm_password(session.expose(), PASSWORD).await;
 	assert!(renewed.is_ok(), "{renewed:?}");
@@ -651,4 +692,51 @@ async fn a_full_queue_is_a_503_and_other_routes_answer() {
 	assert_eq!(response.status(), StatusCode::OK);
 	hasher.release(1);
 	assert_eq!(first.await.unwrap().unwrap().status(), StatusCode::OK);
+}
+
+/// A client that hangs up must not make room for more work than the limit allows.
+#[tokio::test]
+async fn an_abandoned_request_keeps_its_place_until_its_hash_is_done() {
+	let db = db!(migrated());
+	register(&db, "alice").await;
+	let hasher = WaitingHasher::new();
+	let mut options = IdentityOptions::default();
+	(options.hashing.max_concurrent, options.hashing.max_waiting) = (1, 1);
+	let sign_in = manager(&db, hasher.clone(), options);
+	let start = || {
+		let sign_in = sign_in.clone();
+		tokio::spawn(async move { sign_in.password_sign_in("alice", PASSWORD, true).await })
+	};
+	let running = start();
+	hasher.started(1).await;
+	running.abort();
+	assert!(running.await.unwrap_err().is_cancelled());
+	// It still computes, so there is room for one more to wait, but not for two.
+	let waiting = start();
+	let mut full = false;
+	for _ in 0..500 {
+		tokio::time::sleep(Duration::from_millis(1)).await;
+		if waiting.is_finished() {
+			break;
+		}
+		// The first moments of `waiting` may not have passed yet.
+		let users = sign_in.identity_manager();
+		let one_more = users.verify_password_async(PASSWORD, "$argon2id$");
+		let one_more = tokio::time::timeout(Duration::from_millis(1), one_more).await;
+		if matches!(one_more, Ok(Err(IdentityError::Busy))) {
+			full = true;
+			break;
+		}
+	}
+	assert!(full, "the abandoned request has given up its place");
+	assert_eq!(hasher.waiting(), 1, "only one hash may run");
+	// One that only waits gives up its place at once.
+	waiting.abort();
+	assert!(waiting.await.unwrap_err().is_cancelled());
+	hasher.release(2);
+	let result = start().await.unwrap();
+	assert_eq!(result.unwrap(), SignInResult::Success);
+	let users = sign_in.identity_manager();
+	let alice = users.find_by_name("alice").await.unwrap().unwrap();
+	assert_eq!(alice.access_failed_count, 0);
 }

@@ -78,6 +78,8 @@ If only one part can be done, do M1 and M2: they make the existing features usab
 
 ### F-4 Proof and passwords
 
+**Mostly done.** Left: changing an address only after confirmation, short phone codes, `create_without_password`, and "First proof". The methods are called `confirm_email(user, token)` and `confirm_email_without_proof`.
+
 | Topic | Plan |
 | --- | --- |
 | Now | `confirm_*` needs no proof. The policy ignores `required_unique_chars`, counts bytes and has no maximum. `create` needs a password, and keeps a caller's `email_confirmed` |
