@@ -18,6 +18,7 @@ pub trait IdentityId:
 	+ Serialize
 	+ DeserializeOwned
 {
+	/// Returns an ID that has never been used. A refused sign-in also uses one that belongs to nobody.
 	fn generate() -> Self;
 }
 

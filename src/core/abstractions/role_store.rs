@@ -3,6 +3,8 @@ use crate::core::abstractions::repository::Repository;
 use crate::core::entities::Role;
 
 pub trait RoleStore<TId: IdentityId>: Repository<Role<TId>> {
+	/// Finds the role whose `normalized_name` is `name`. Expects a name that went through
+	/// [`normalize_role_name`](crate::normalize_role_name).
 	fn find_by_name(
 		&self,
 		name: &str,

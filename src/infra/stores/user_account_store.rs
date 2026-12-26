@@ -6,7 +6,7 @@ use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::sql_entity::SqlEntity;
 use crate::core::abstractions::user_account_store::{
-	FailedAccess, SignInCompletion, UserAccountStore,
+	AdministratorLockout, FailedAccess, SignInCompletion, UserAccountStore,
 };
 use crate::infra::helpers::sql_entity::ColumnBinder;
 use crate::infra::stores::BaseStore;
@@ -23,6 +23,8 @@ where
 	for<'q> i32: Encode<'q, DB> + Type<DB>,
 {
 	const TABLE: &'static str = "user_accounts";
+	const UNIQUE_KEYS: &'static [&'static [&'static str]] =
+		&[&["normalized_user_name"], &["normalized_email"]];
 	const COLUMNS: &'static [&'static str] = &[
 		"id",
 		"user_name",
@@ -164,12 +166,17 @@ where
 	async fn set_lockout_end(
 		&self,
 		user_id: &TId,
-		lockout_end: Option<i64>,
+		lockout: Option<AdministratorLockout<'_>>,
 	) -> Result<bool, Self::Error> {
 		let mut q = update_users::<DB>();
 		q.push("lockout_end = ");
-		match lockout_end {
-			Some(end) => q.push_bind(end),
+		match lockout {
+			Some(lockout) => q
+				.push_bind(lockout.end)
+				.push(", security_stamp = ")
+				.push_bind(lockout.security_stamp)
+				.push(", concurrency_stamp = ")
+				.push_bind(lockout.concurrency_stamp),
 			None => q.push("NULL, ").push(CLEAR_FAILURES),
 		};
 		q.push(" WHERE id = ").push_bind(user_id.clone());

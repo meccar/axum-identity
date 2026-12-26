@@ -13,75 +13,79 @@ Tests marked Yes run on SQLite, PostgreSQL and MySQL. For differences between ba
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | Create, find, delete user | ✅ | Yes | Creating a user requires a password |
-| Update user | ⚠️ | Yes | Skips validation (IMP-2) |
-| Change user name | ⚠️ | Yes | Does not rotate the security stamp; accepts no name at all |
-| User name validation | ⚠️ | On create | Allowed-character list; bypassed by `update`; no length limit |
-| Email validation | ⚠️ | On create | Checks length and a single inner `@` only; accepts line breaks (SEC-15) |
-| Unique email | ⚠️ | Default setting | `require_unique_email = false` has no effect: the unique index still applies |
-| Password policy | ⚠️ | Yes | `required_unique_chars` ignored (SEC-8) |
-| Argon2id hashing | ✅ | Yes | 19 MiB, 2 iterations, parallelism 1 |
-| bcrypt verify and upgrade | ⚠️ | Yes | Never upgraded if the password fails the current policy (SEC-18) |
+| Update user | ⚠️ | Yes | IMP-2 |
+| Change user name | ⚠️ | Yes | Accepts no name at all |
+| User name validation | ⚠️ | Yes | Allowed-character list; no length limit |
+| Email validation | ⚠️ | Yes | Checks length, a single inner `@`, and no spaces or control characters |
+| Unique email | ⚠️ | Default setting | `require_unique_email = false` only skips the first check: the unique index still applies |
+| Password policy | ✅ | Yes | The same everywhere. No list of common passwords and no history |
+| Argon2id hashing | ✅ | Yes | 19 MiB, 2 iterations, parallelism 1. On blocking threads, with a limit |
+| bcrypt verify and upgrade | ✅ | Yes | Upgraded at the next successful sign-in |
 | Add, change, remove password | ✅ | Yes, also in parallel | `add_password` returns `ConcurrencyFailure` if one exists |
-| Reset password | ⚠️ | Wrong, reused and parallel tokens | Token is the security stamp (SEC-2) |
+| Reset password | ✅ | Yes, also in parallel | Hashed, single-use, expiring token |
 | Optimistic concurrency | ⚠️ | Yes | Users through `IdentityManager` only; not roles, and not `UserAccountManager` or a store |
 | Personal data export | ❌ | - | |
-| Custom validators and normalizer | ⚠️ | No | Traits exist, but no manager uses them |
+| Custom validators and normalizer | ⚠️ | Yes (passwords) | `with_password_validator` adds one. The normalizer trait is not used |
 | Custom user fields | ❌ | - | |
 
 ## Confirmation and tokens
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Email and phone confirmed flags | ⚠️ | Yes | `confirm_*` take no token (SEC-7) |
-| Token generation and validation | ❌ | - | No token provider |
+| Email and phone confirmation | ✅ | Yes, also in parallel | By a token that works once, for one address. No short codes |
+| Token generation and validation | ⚠️ | Yes | Password reset, confirmation and sessions; no custom purposes |
 | Change email or phone by token | ❌ | - | |
-| Stored user tokens | ⚠️ | Yes, except replacement | `set_token` cannot replace a value (DB-4) |
+| Stored user tokens | ✅ | Yes, also in parallel | Values are stored as given, without expiry |
 
 ## Sign-in
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Password sign-in | ⚠️ | Yes, also in parallel, except timing | Reveals whether a user exists by timing (SEC-3) |
+| Password sign-in | ✅ | Yes, also in parallel | Unknown users, wrong passwords and locked accounts look alike |
 | Lockout after failures | ✅ | Yes, also in parallel | On for new users. [Existing users](upgrading.md#steps) need one statement |
 | Lockout by an administrator | ✅ | Yes | `set_lockout_end`; independent of the failure count |
-| Require confirmed email or phone | ⚠️ | Yes | A user with no email can be confirmed (IMP-4) |
-| Two-factor flag | ⚠️ | Yes | Returns `RequiresTwoFactor`, but no second step exists, so enabling it blocks the user (IMP-7) |
+| Require confirmed email or phone | ✅ | Yes | |
+| Two-factor flag | ⚠️ | Yes | No session is issued until the host, which has to check the second factor itself, calls `create_session_after_two_factor` |
 | TOTP, recovery codes, remembered device | ❌ | - | |
 | Passkeys | ❌ | - | |
-| External login records | ⚠️ | Yes, except case | Storage only; no owner check on removal (SEC-17); loose matching on MySQL (DB-10) |
+| External login records | ⚠️ | Yes, also in parallel | Storage only |
 | External login sign-in (OAuth/OIDC) | ❌ | - | |
-| Cookie, session or bearer authentication | ❌ | - | |
-| Security stamp validation | ✅ | Yes | `validate_security_stamp`; the host calls it |
-| Sign-out, refresh | ❌ | - | |
+| Sessions as bearer tokens | ✅ | Yes | Absolute limit, and an idle limit that is off by default. The time and method of the sign-in are recorded |
+| Asking for the password again | ⚠️ | Yes, also in parallel | `confirm_password`, limited to five wrong ones. Nothing requires a fresh proof yet |
+| Cookie authentication | ❌ | - | |
+| Security stamp validation | ✅ | Yes | On every use of a session. `validate_security_stamp` for hosts with their own |
+| Sign-out, here or everywhere | ✅ | Yes | |
+| Refresh, list of active sessions | ❌ | - | |
 
 ## Roles and claims
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Role create, update, delete, find by ID | ⚠️ | Yes | No normalization or validation, so duplicates are allowed (DB-5) |
-| Find role by name | ⚠️ | Exact name | Exact match on `name`; normalization missing (DB-5) |
+| Role create, update, delete, find by ID | ⚠️ | Yes | Names are unique whatever their case. No validation; a duplicate is a store error |
+| Find role by name | ✅ | Yes | Whatever its case |
 | User-role assignment | ✅ | Yes | By role ID |
 | `is_in_role`, assignment by name, batches | ❌ | - | |
-| User claims add, list, remove | ✅ | Yes | Removal is by claim ID, not type and value (SEC-17) |
+| User claims add, list, remove | ✅ | Yes | Removal is by user and claim ID, not type and value |
 | Replace claim, users for claim | ❌ | - | |
 | Role claims | ❌ | - | No entity or table |
-| Claims principal | ❌ | - | Nothing combines a user with roles and claims |
+| Claims principal | ✅ | Yes | `Principal`: ID, name, email, roles, claims. Role names match whatever their case, claims exactly |
 
 ## Axum integration
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
 | `IdentityError` as HTTP response | ✅ | Every variant | Generic messages |
-| Extractors, middleware, policies | ❌ | - | |
-| Ready-made endpoints | ❌ | - | |
+| Session middleware, `AuthenticatedUser`, `BearerToken` | ✅ | Yes | |
+| Role, claim and custom policies | ✅ | Yes | `Policy` and `authorize` |
+| Ready-made endpoints | ❌ | - | `examples/axum_auth.rs` shows them |
 | Service registration by builder | ❌ | - | `IdentityBuilder` only migrates and exports SQL |
 
 ## Data access
 
 | Feature | Status | Tested | Notes |
 | --- | --- | --- | --- |
-| Bulk create, upsert, update, delete | ⚠️ | Yes | Not for composite-key entities (DB-3) |
-| Paging | ⚠️ | Yes | Fails for composite keys outside SQLite (DB-3) |
+| Bulk create, upsert, update, delete | ⚠️ | Yes | Limits differ between databases (DB-16) |
+| Paging | ✅ | Yes | |
 | Embedded migrations | ✅ | Yes | A failure on MySQL needs manual repair (DB-12) |
 | Automatic migration option | ❌ | - | `auto_migrate` is never read |
 
@@ -92,24 +96,14 @@ Methods that exist but do not do what they promise. Security and database defect
 | ID | Severity | Defect | Evidence |
 | --- | --- | --- | --- |
 | IMP-1 | Medium | Updating a role that no longer exists returns `Ok`. Fixed for users | Tested |
-| IMP-2 | High | `IdentityManager::update` accepts invalid names, keeps `email_confirmed` when the email changes, and leaves the old `normalized_email` when the email is removed, so that address stays taken | Tested |
+| IMP-2 | Low | `IdentityManager::update` reports a duplicate name or email as a store error, not as a duplicate. Validation, confirmation and removal are fixed | Tested |
 | IMP-3 | High | A failed write leaves the caller's `UserAccount` changed. If `set_password` fails because of the database, the next save of that object stores the password. Fixed for `ConcurrencyFailure`, where the next save fails too | Tested |
-| IMP-4 | Medium | `confirm_email` and `confirm_phone_number` succeed when there is no email or phone | Tested |
+| IMP-4 | Fixed | `confirm_email` and `confirm_phone_number` succeeded when there was no email or phone | Tested |
 | IMP-5 | Medium | An unsupported stored hash is reported as a wrong password, not an error. So is any bcrypt hash when the `bcrypt` feature is off | Tested; feature-off case by reading |
-| IMP-7 | Medium | `set_two_factor_enabled` blocks the user from signing in, because no second step exists | By reading |
+| IMP-7 | Low | `set_two_factor_enabled` works although the crate has no second step. The host has to provide one, or the user cannot sign in | Tested |
 
 ## README corrections needed
 
 | README says | Code does |
 | --- | --- |
-| Quick start example | Does not compile: `SqlUserAccountStore` is not exported from the crate root, `IntoResponse` is not imported, and `.map_err(Into::into)` has no matching conversion |
-| Extension examples import `UserAccountStore`, `IdentityId`, `PasswordHasher` from the root | Not exported there |
-| Quick start protects a route with `Bearer <username>` | Anyone who knows a user name gets in (SEC-16) |
-| `PasswordHasher::verify_password` returns `Result<bool, String>` | Returns `Result<PasswordVerificationResult, String>` |
-| Lockout is off only when `lockout.enabled` is false | Also off for each user until `lockout_enabled` is set, which is false by default |
-| `RoleManager::find_by_name` finds a normalized name | Matches `name` as given |
-| `PasswordOptions` table | Omits `required_unique_chars` |
-| `Argon2Options` listed as planned; "Argon2id migration behavior is Planned" | Both exist |
-| Salt length is configurable | `salt_len` is ignored |
-| Roadmap: password existence and add-password APIs open | `has_password` and `add_password` exist |
 | Links to two licence files | Neither exists |

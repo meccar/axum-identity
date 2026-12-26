@@ -2,7 +2,8 @@
 
 use axum_identity::core::abstractions::repository::Repository;
 use axum_identity::{
-	IdentityError, IdentityOptions, SignInResult, TIdentityManager, TSignInManager, UserAccount,
+	IdentityError, IdentityOptions, SignInFailure, SignInResult, TIdentityManager, TSignInManager,
+	UserAccount,
 };
 
 use crate::common::{OTHER_PASSWORD, PASSWORD, SignIn, Users, db, migrated, sign_in, sign_in_with};
@@ -45,8 +46,12 @@ async fn only_an_accepted_sign_in_returns_the_user() {
 		.unwrap();
 	let locked = sign_in.authenticate("alice", PASSWORD, true).await.unwrap();
 	assert_eq!(
-		(locked.result, locked.user),
-		(SignInResult::LockedOut, None)
+		(locked.result, locked.failure, locked.user),
+		(
+			SignInResult::InvalidCredentials,
+			Some(SignInFailure::LockedOut),
+			None
+		)
 	);
 }
 
@@ -152,4 +157,21 @@ async fn a_user_without_stamps_can_sign_in_but_has_no_valid_session() {
 	let stamp = user.security_stamp.unwrap();
 	let session = sign_in.validate_security_stamp(&alice.id, &stamp).await;
 	assert!(session.unwrap().is_some());
+}
+
+/// `set_lockout_end` renews the stamp as well, but a host may lock a user with SQL.
+#[tokio::test]
+async fn a_lockout_that_keeps_the_stamp_still_makes_it_invalid() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let alice = register(&sign_in).await;
+	let stamp = alice.security_stamp.as_deref().unwrap();
+	let current = sign_in.validate_security_stamp(&alice.id, stamp).await;
+	assert!(current.unwrap().is_some());
+	sqlx::raw_sql("UPDATE user_accounts SET lockout_end = 9999999999")
+		.execute(&db.pool)
+		.await
+		.unwrap();
+	let locked = sign_in.validate_security_stamp(&alice.id, stamp).await;
+	assert!(locked.unwrap().is_none());
 }

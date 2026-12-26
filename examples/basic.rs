@@ -17,21 +17,39 @@ type Db = sqlx::Sqlite;
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
 	use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 	use axum_identity::{
-		IdentityBuilder, UserAccount, UserAccountManager,
-		core::abstractions::user_account_manager::TUserAccountManager,
+		Argon2PasswordHasher, IdentityOptions, SignInManager, SignInResult, TIdentityManager,
+		UserAccount, UserAccountManager,
 	};
 
 	let url = std::env::var("DATABASE_URL")?;
 	let pool = sqlx::Pool::<Db>::connect(&url).await?;
-	let builder = IdentityBuilder::new(pool.clone());
-	builder.migrate().await?;
+	axum_identity::migrate(&pool).await?;
 
-	let store = SqlUserAccountStore::<Db, String>::new(pool);
-	let manager = UserAccountManager::<String, _>::new(store);
-	let user = UserAccount::<String>::create("alice");
-	manager.create(&user).await?;
+	let users = UserAccountManager::new(SqlUserAccountStore::<Db, String>::new(pool));
+	let hasher = Argon2PasswordHasher::default();
+	let sign_in = SignInManager::new(users, hasher, IdentityOptions::default());
 
-	let found = manager.find_by_id(&user.id).await?.unwrap();
-	println!("registered and found: {}", found.id);
+	// A new name each time, because user names are unique.
+	let mut user = UserAccount::<String>::create("");
+	let name = format!("user-{}", user.id);
+	user.user_name = Some(name.clone());
+	let password = "Correct-horse1";
+	sign_in
+		.identity_manager()
+		.create(&mut user, password)
+		.await?;
+
+	let attempt = sign_in.authenticate(&name, password, true).await?;
+	assert_eq!(attempt.result, SignInResult::Success);
+	let verified = attempt.user.ok_or("no user")?;
+	let session = sign_in.create_session(&verified).await?;
+
+	let owner = sign_in.find_session_user(session.expose()).await?;
+	assert_eq!(owner.map(|user| user.id), Some(user.id));
+	println!("registered {name} and signed in");
+
+	sign_in.revoke_session(session.expose()).await?;
+	assert!(sign_in.find_session_user(session.expose()).await?.is_none());
+	println!("signed out");
 	Ok(())
 }

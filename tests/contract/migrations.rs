@@ -2,7 +2,10 @@ use std::path::Path;
 use std::time::Duration;
 
 use axum_identity::core::abstractions::repository::Repository;
-use axum_identity::{MigrationError, export_migrations, migrate};
+use axum_identity::infra::stores::role_store::SqlRoleStore;
+use axum_identity::{
+	MigrationError, RoleManager, SessionAuthenticator, export_migrations, migrate,
+};
 use sqlx::Pool;
 use sqlx::migrate::Migrator;
 
@@ -20,11 +23,12 @@ async fn run(pool: &Pool<Db>, sql: &'static str) {
 	sqlx::raw_sql(sql).execute(pool).await.unwrap();
 }
 
-/// `migrate` with a deadline, so that a lock left behind fails the test instead of hanging it.
+/// `migrate` with a deadline, so that a lock left behind fails the test instead of hanging it. A
+/// wait for such a lock never ends, so the deadline can be long enough for a busy server.
 async fn migrate_soon(pool: &Pool<Db>) -> Result<(), MigrationError> {
-	tokio::time::timeout(Duration::from_secs(5), migrate(pool))
+	tokio::time::timeout(Duration::from_secs(60), migrate(pool))
 		.await
-		.expect("migrate() answers within 5 seconds")
+		.expect("migrate() answers within 60 seconds")
 }
 
 #[tokio::test]
@@ -168,10 +172,14 @@ async fn exported_files_build_the_same_schema() {
 
 /// Creates a database with only the first migration, as an existing deployment has it.
 async fn first_version(pool: &Pool<Db>) {
+	up_to(FIRST_VERSION, pool).await;
+}
+
+async fn up_to(version: i64, pool: &Pool<Db>) {
 	let all = Migrator::new(source_directory().as_path()).await.unwrap();
 	let first = all
 		.iter()
-		.filter(|m| m.version == FIRST_VERSION)
+		.filter(|m| m.version <= version)
 		.cloned()
 		.collect();
 	let mut first = Migrator::with_migrations(first);
@@ -229,6 +237,166 @@ async fn existing_lockouts_survive_the_upgrade() {
 			(Some("kept"), 3)
 		);
 	}
+}
+
+/// `roles.normalized_name` was never filled in before (DB-5).
+#[tokio::test]
+async fn existing_roles_get_their_normalized_names() {
+	let db = db!(backend::empty());
+	first_version(&db.pool).await;
+	run(
+		&db.pool,
+		"INSERT INTO user_accounts (id, user_name, email_confirmed, phone_number_confirmed, \
+		 two_factor_enabled, lockout_enabled, access_failed_count) \
+		 VALUES ('u', 'kept', TRUE, FALSE, TRUE, TRUE, 3)",
+	)
+	.await;
+	run(
+		&db.pool,
+		"INSERT INTO roles (id, name, normalized_name) VALUES \
+		 ('1', ' Admin\t', NULL), ('2', 'Editor', 'editor'), ('3', 'R\u{e9}dacteur', 'OWNER'), \
+		 ('4', NULL, NULL), ('5', NULL, NULL), \
+		 ('6', 'viewer', 'FINANCE'), ('7', 'root', NULL), ('8', 'finance', 'VIEWER')",
+	)
+	.await;
+	run(
+		&db.pool,
+		"INSERT INTO user_roles (user_id, role_id) VALUES ('u', '1'), ('u', '3')",
+	)
+	.await;
+	run(
+		&db.pool,
+		"INSERT INTO user_logins (login_provider, provider_key, provider_display_name, user_id) \
+		 VALUES ('Idp', 'aBc', 'shown', 'u')",
+	)
+	.await;
+	migrate(&db.pool).await.unwrap();
+	let roles = RoleManager::<String, _>::new(SqlRoleStore::<Db, String>::new(db.pool.clone()));
+	for (name, id) in [
+		("admin", "1"),
+		("EDITOR", "2"),
+		("viewer", "6"),
+		("root", "7"),
+		("finance", "8"),
+	] {
+		let role = roles.find_by_name(name).await.unwrap().unwrap();
+		assert_eq!(role.id, id);
+	}
+	// SQL cannot normalize this one everywhere, so saving it once is up to the application.
+	let mut accented = roles.find_by_id(&"3".into()).await.unwrap().unwrap();
+	assert_eq!(accented.normalized_name, None);
+	roles.update(&accented).await.unwrap();
+	accented.normalized_name = Some("R\u{c9}DACTEUR".into());
+	assert_eq!(
+		roles.find_by_name("r\u{e9}dacteur").await.unwrap(),
+		Some(accented)
+	);
+	assert_eq!(
+		scalar(&db.pool, "SELECT COUNT(*) FROM user_logins").await,
+		1
+	);
+	// The foreign keys still work.
+	assert!(roles.delete(&"1".into()).await.unwrap());
+	assert_eq!(scalar(&db.pool, "SELECT COUNT(*) FROM user_roles").await, 1);
+	Users::new(db.pool.clone())
+		.delete(&"u".into())
+		.await
+		.unwrap();
+	assert_eq!(
+		scalar(&db.pool, "SELECT COUNT(*) FROM user_logins").await,
+		0
+	);
+}
+
+/// The last version whose sessions had no details.
+const BEFORE_SESSION_DETAILS: i64 = 20_261_225_000_399;
+
+#[tokio::test]
+async fn sessions_and_reset_tokens_survive_the_upgrade_to_session_details() {
+	let db = db!(backend::empty());
+	up_to(BEFORE_SESSION_DETAILS, &db.pool).await;
+	let mut alice = crate::common::full_user("alice");
+	alice.two_factor_enabled = false;
+	Users::new(db.pool.clone()).create(&alice).await.unwrap();
+	// The stored hashes of a session token `abc` and a reset token `abc`.
+	for (hash, purpose) in [
+		(
+			"cb61287a59987eb0d3b6357e5b48944abbdee296f4bf364b6fa78a6b5ee22e77",
+			"session",
+		),
+		(
+			"0464818a4e12bc1069a700844f5a36e49b9a3cee8b67c2231b9b2abf225485ab",
+			"password-reset",
+		),
+	] {
+		let sql = format!(
+			"INSERT INTO security_tokens (token_hash, user_id, purpose, security_stamp, \
+			 created_at, expires_at) VALUES ('{hash}', '{}', '{purpose}', 'security', 1, 9999999999)",
+			alice.id
+		);
+		sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	}
+	migrate(&db.pool).await.unwrap();
+	let mut options = axum_identity::IdentityOptions::default();
+	options.token.session_idle_secs = 60;
+	let sign_in = crate::common::sign_in_with(&db.pool, options);
+	let user = sign_in.authenticate_session("abc").await.unwrap().unwrap();
+	assert_eq!(user.id(), &alice.id);
+	let session = user.session().unwrap();
+	assert_eq!(
+		(session.id(), session.authenticated_at(), session.methods()),
+		(None, None, None)
+	);
+	assert_eq!(session.expires_at(), 9_999_999_999);
+	// A new session next to it, and the reset token.
+	let new = sign_in.create_session(&alice).await.unwrap();
+	assert!(
+		sign_in
+			.find_session_user(new.expose())
+			.await
+			.unwrap()
+			.is_some()
+	);
+	let users = sign_in.identity_manager();
+	users
+		.reset_password(&mut alice, "abc", crate::common::PASSWORD)
+		.await
+		.unwrap();
+	assert!(sign_in.find_session_user("abc").await.unwrap().is_none());
+}
+
+/// Which of two such roles is meant is the operator's decision, so the upgrade has to stop.
+#[tokio::test]
+async fn roles_that_differ_only_in_case_stop_the_upgrade() {
+	let db = db!(backend::empty());
+	first_version(&db.pool).await;
+	run(
+		&db.pool,
+		"INSERT INTO roles (id, name) VALUES ('1', 'Admin'), ('2', 'ADMIN')",
+	)
+	.await;
+	let error = migrate_soon(&db.pool).await.unwrap_err();
+	assert!(error.to_string().contains("normalized_name"), "{error}");
+	let untouched = "SELECT COUNT(*) FROM roles WHERE normalized_name IS NULL";
+	assert_eq!(scalar(&db.pool, untouched).await, 2);
+	// The documented repair.
+	run(
+		&db.pool,
+		"UPDATE roles SET name = 'Old admin' WHERE id = '2'",
+	)
+	.await;
+	if <Db as sqlx::Database>::NAME == "MySQL" {
+		run(
+			&db.pool,
+			"DELETE FROM _sqlx_identity_migrations WHERE success = FALSE",
+		)
+		.await;
+	}
+	migrate_soon(&db.pool).await.unwrap();
+	assert_eq!(scalar(&db.pool, untouched).await, 0);
 }
 
 fn source_directory() -> std::path::PathBuf {

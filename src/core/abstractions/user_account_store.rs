@@ -57,11 +57,14 @@ pub trait UserAccountStore<TId: IdentityId>: Repository<UserAccount<TId>> {
 	/// Sets the administrator's lockout, whatever else changed. `None` lifts it, and clears the
 	/// failure count and the automatic lockout in the same statement.
 	///
+	/// `Some` also has to write both stamps in that statement. Otherwise a stolen session would work again once the lockout ends, or a copy of
+	/// the user read before could be saved and bring the old security stamp back.
+	///
 	/// Returns `false` if the user does not exist.
 	fn set_lockout_end(
 		&self,
 		user_id: &TId,
-		lockout_end: Option<i64>,
+		lockout: Option<AdministratorLockout<'_>>,
 	) -> impl std::future::Future<
 		Output = Result<bool, <Self as Repository<UserAccount<TId>>>::Error>,
 	> + Send;
@@ -93,6 +96,27 @@ pub trait UserAccountStore<TId: IdentityId>: Repository<UserAccount<TId>> {
 	) -> impl std::future::Future<
 		Output = Result<bool, <Self as Repository<UserAccount<TId>>>::Error>,
 	> + Send;
+}
+
+/// A lockout for [`UserAccountStore::set_lockout_end`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AdministratorLockout<'a> {
+	/// Unix seconds.
+	pub end: i64,
+	/// The new security stamp.
+	pub security_stamp: &'a str,
+	/// The new concurrency stamp.
+	pub concurrency_stamp: &'a str,
+}
+
+/// Leaves out the stamps.
+impl std::fmt::Debug for AdministratorLockout<'_> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("AdministratorLockout")
+			.field("end", &self.end)
+			.finish_non_exhaustive()
+	}
 }
 
 /// A failed sign-in, for [`UserAccountStore::record_failed_access`]. Times are Unix seconds.

@@ -41,8 +41,8 @@ where
 		self.store.get_claims(user_id).await
 	}
 
-	async fn remove_claim(&self, claim_id: &TId) -> Result<bool, Self::Error> {
-		self.store.remove_claim(claim_id).await
+	async fn remove_claim(&self, user_id: &TId, claim_id: &TId) -> Result<bool, Self::Error> {
+		self.store.remove_claim(user_id, claim_id).await
 	}
 
 	async fn remove_claims(&self, user_id: &TId) -> Result<usize, Self::Error> {

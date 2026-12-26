@@ -3,8 +3,9 @@ use std::error::Error;
 use crate::core::abstractions::internal::{Page, PageRequest};
 
 pub trait Entity {
+	/// Everything that identifies one row: the ID, or all the parts of a composite key.
 	type Id;
-	fn id(&self) -> &Self::Id;
+	fn id(&self) -> Self::Id;
 }
 
 pub trait Repository<E: Entity>: Send + Sync {
@@ -14,6 +15,14 @@ pub trait Repository<E: Entity>: Send + Sync {
 		&self,
 		id: &E::Id,
 	) -> impl std::future::Future<Output = Result<Option<E>, Self::Error>> + Send;
+	/// Whether the row exists.
+	fn exists(&self, id: &E::Id) -> impl Future<Output = Result<bool, Self::Error>> + Send
+	where
+		E: Send,
+		E::Id: Sync,
+	{
+		async { Ok(self.find_by_id(id).await?.is_some()) }
+	}
 	fn create(
 		&self,
 		entity: &E,
@@ -33,6 +42,16 @@ pub trait Repository<E: Entity>: Send + Sync {
 
 	/// bulk actions
 	fn bulk_create(&self, entities: &[E]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
+	/// Inserts each entity, or overwrites the row that has the same values in `conflict_columns`.
+	/// Returns how many entities were given, whether new, changed or unchanged.
+	///
+	/// `conflict_columns` must be the primary key or another unique key of the entity. The key of an existing row
+	/// is kept. Fails, and changes nothing, if an entity collides with a row through any *other*
+	/// unique key. One
+	/// case differs: if the new row carries the primary key of a third row, `MySQL` fails, and the
+	/// others ignore that key, because the row found keeps its own. A batch must not contain the same `conflict_columns` twice.
+	///
+	/// This replaces whole rows on purpose. Never register users with it.
 	fn bulk_upsert(
 		&self,
 		entities: &[E],

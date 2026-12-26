@@ -20,6 +20,7 @@ where
 	for<'q> i32: Encode<'q, DB> + Type<DB>,
 {
 	const TABLE: &'static str = "roles";
+	const UNIQUE_KEYS: &'static [&'static [&'static str]] = &[&["normalized_name"]];
 	const COLUMNS: &'static [&'static str] =
 		&["id", "name", "normalized_name", "concurrency_stamp"];
 
@@ -46,6 +47,6 @@ where
 	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn find_by_name(&self, name: &str) -> Result<Option<Role<TId>>, Self::Error> {
-		self.find_one_by("name", name).await
+		self.find_one_by("normalized_name", name).await
 	}
 }

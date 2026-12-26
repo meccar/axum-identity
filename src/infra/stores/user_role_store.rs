@@ -3,10 +3,10 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
 use crate::core::abstractions::user_role_store::UserRoleStore;
-use crate::core::entities::UserRole;
-use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::core::entities::{UserRole, UserRoleKey};
+use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
 
@@ -16,11 +16,22 @@ where
 	TId: DbId<DB>,
 {
 	const TABLE: &'static str = "user_roles";
+	const KEY_COLUMNS: &'static [&'static str] = &["user_id", "role_id"];
 	const COLUMNS: &'static [&'static str] = &["user_id", "role_id"];
 
 	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
 		b.bind("user_id", self.user_id.clone())
 			.bind("role_id", self.role_id.clone());
+	}
+}
+
+impl<DB, TId> SqlKey<DB> for UserRoleKey<TId>
+where
+	DB: Dialect,
+	TId: DbId<DB>,
+{
+	fn bind_key(&self, b: &mut KeyBinder<'_, DB>) {
+		b.bind(self.user_id.clone()).bind(self.role_id.clone());
 	}
 }
 
@@ -30,7 +41,7 @@ impl<DB, TId> UserRoleStore<TId> for BaseStore<DB, UserRole<TId>>
 where
 	DB: Dialect,
 	TId: DbId<DB>,
-	UserRole<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	UserRole<TId>: Entity<Id = UserRoleKey<TId>> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
 	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,

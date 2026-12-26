@@ -12,8 +12,11 @@ pub trait TUserLoginManager<TId: IdentityId>: Send + Sync {
 		login: &UserLogin<TId>,
 	) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 
+	/// Removes one external login of this user. Returns `false` if the user has no such login, also
+	/// if it belongs to someone else.
 	fn remove_login(
 		&self,
+		user_id: &TId,
 		login_provider: &str,
 		provider_key: &str,
 	) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send;

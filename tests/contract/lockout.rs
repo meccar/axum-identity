@@ -8,7 +8,9 @@ use axum_identity::{
 	IdentityError, IdentityOptions, SignInResult, TIdentityManager, TSignInManager, UserAccount,
 };
 
-use crate::common::{PASSWORD, SignIn, TestDb, Users, db, migrated, sign_in, sign_in_with};
+use crate::common::{
+	PASSWORD, SignIn, TestDb, Users, db, migrated, real_result, sign_in, sign_in_with,
+};
 
 fn now() -> i64 {
 	let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -27,10 +29,8 @@ async fn register(sign_in: &SignIn) -> UserAccount<String> {
 }
 
 async fn attempt(sign_in: &SignIn, password: &str) -> SignInResult {
-	sign_in
-		.password_sign_in("alice", password, true)
-		.await
-		.unwrap()
+	let attempt = sign_in.authenticate("alice", password, true).await;
+	real_result(&attempt.unwrap())
 }
 
 #[tokio::test]

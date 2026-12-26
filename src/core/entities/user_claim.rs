@@ -27,9 +27,9 @@ impl<TId: IdentityId> UserClaim<TId> {
 	}
 }
 
-impl<TId> Entity for UserClaim<TId> {
+impl<TId: Clone> Entity for UserClaim<TId> {
 	type Id = TId;
-	fn id(&self) -> &TId {
-		&self.id
+	fn id(&self) -> TId {
+		self.id.clone()
 	}
 }

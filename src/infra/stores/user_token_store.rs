@@ -1,12 +1,12 @@
 use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 
 use crate::core::abstractions::public::Dialect;
-use crate::core::abstractions::repository::Entity;
+use crate::core::abstractions::repository::{Entity, Repository};
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
 use crate::core::abstractions::user_token_store::UserTokenStore;
-use crate::core::entities::UserToken;
-use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::core::entities::{UserToken, UserTokenKey};
+use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
 
@@ -18,6 +18,7 @@ where
 	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
 {
 	const TABLE: &'static str = "user_tokens";
+	const KEY_COLUMNS: &'static [&'static str] = &["user_id", "login_provider", "name"];
 	const COLUMNS: &'static [&'static str] = &["user_id", "login_provider", "name", "value"];
 
 	fn bind_columns(&self, b: &mut ColumnBinder<'_, DB>) {
@@ -28,13 +29,37 @@ where
 	}
 }
 
+impl<DB, TId> SqlKey<DB> for UserTokenKey<TId>
+where
+	DB: Dialect,
+	TId: DbId<DB>,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
+{
+	fn bind_key(&self, b: &mut KeyBinder<'_, DB>) {
+		b.bind(self.user_id.clone())
+			.bind(self.login_provider.clone())
+			.bind(self.name.clone());
+	}
+}
+
+const MAX_TRIES: u32 = 10;
+
+/// `MySQL` reports a deadlock as 40001, and `PostgreSQL` as 40P01.
+fn is_deadlock(error: &sqlx::Error) -> bool {
+	error
+		.as_database_error()
+		.and_then(sqlx::error::DatabaseError::code)
+		.is_some_and(|code| code == "40001" || code == "40P01")
+}
+
 pub type SqlUserTokenStore<DB, TId> = BaseStore<DB, UserToken<TId>>;
 
 impl<DB, TId> UserTokenStore<TId> for BaseStore<DB, UserToken<TId>>
 where
 	DB: Dialect,
 	TId: DbId<DB>,
-	UserToken<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	UserToken<TId>: Entity<Id = UserTokenKey<TId>> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
 	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
@@ -43,10 +68,19 @@ where
 	for<'r> (i64,): FromRow<'r, DB::Row>,
 {
 	async fn set_token(&self, token: &UserToken<TId>) -> Result<(), Self::Error> {
-		<Self as crate::core::abstractions::repository::Repository<UserToken<TId>>>::create(
-			self, token,
-		)
-		.await
+		// One statement, so that simultaneous calls cannot fail or mix. The key includes the user,
+		// so no token of another user can be reached.
+		let token = std::slice::from_ref(token);
+		let mut tries = 1;
+		loop {
+			let result = self.bulk_upsert(token, UserToken::<TId>::KEY_COLUMNS).await;
+			match result {
+				// MySQL can pick this statement to end a deadlock with a simultaneous removal. It
+				// changed nothing then, and can simply run again.
+				Err(error) if tries < MAX_TRIES && is_deadlock(&error) => tries += 1,
+				result => return result.map(drop),
+			}
+		}
 	}
 
 	async fn get_token(

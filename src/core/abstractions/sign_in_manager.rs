@@ -4,10 +4,26 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::entities::UserAccount;
 use crate::core::errors::IdentityError;
 
+/// The outcome of a sign-in. Later versions can add some, so a `match` needs a `_` arm, which should
+/// refuse the sign-in:
+///
+/// ```compile_fail,E0004
+/// use axum_identity::SignInResult::{self, *};
+/// fn accepted(result: SignInResult) -> bool {
+///     match result {
+///         Success => true,
+///         NotAllowed | LockedOut | RequiresTwoFactor | InvalidCredentials => false,
+///     }
+/// }
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SignInResult {
 	Success,
+	/// A confirmation that the options require is missing.
 	NotAllowed,
+	/// Returned by [`TSignInManager::sign_in`] only. A password sign-in reports a lockout as
+	/// [`Self::InvalidCredentials`], because the caller has not proved to be the user.
 	LockedOut,
 	RequiresTwoFactor,
 	InvalidCredentials,
@@ -18,6 +34,9 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 
 	/// Checks a user name and password.
 	///
+	/// An unknown user, a wrong password and a locked account all give
+	/// [`SignInResult::InvalidCredentials`].
+	///
 	/// This returns only the result. To start a session, use
 	/// [`SignInManager::authenticate`](crate::SignInManager::authenticate), which also returns the
 	/// user that was checked. Loading the user after this call is not safe: if the password has just
@@ -25,7 +44,8 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 	///
 	/// # Errors
 	/// Returns [`IdentityError::ConcurrencyFailure`] if the user kept changing during the attempt,
-	/// or an error if the store or the password hasher fails.
+	/// [`IdentityError::Busy`] if too many passwords are waiting, or an error if the store or the
+	/// password hasher fails.
 	fn password_sign_in(
 		&self,
 		user_name: &str,

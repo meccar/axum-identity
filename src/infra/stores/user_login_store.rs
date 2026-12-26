@@ -3,10 +3,10 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, Type};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::Entity;
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
 use crate::core::abstractions::user_login_store::UserLoginStore;
-use crate::core::entities::UserLogin;
-use crate::infra::helpers::sql_entity::ColumnBinder;
+use crate::core::entities::{UserLogin, UserLoginKey};
+use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
 
@@ -18,6 +18,7 @@ where
 	for<'q> Option<String>: Encode<'q, DB> + Type<DB>,
 {
 	const TABLE: &'static str = "user_logins";
+	const KEY_COLUMNS: &'static [&'static str] = &["login_provider", "provider_key"];
 	const COLUMNS: &'static [&'static str] = &[
 		"login_provider",
 		"provider_key",
@@ -33,13 +34,25 @@ where
 	}
 }
 
+impl<DB> SqlKey<DB> for UserLoginKey
+where
+	DB: Dialect,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
+{
+	fn bind_key(&self, b: &mut KeyBinder<'_, DB>) {
+		b.bind(self.login_provider.clone())
+			.bind(self.provider_key.clone());
+	}
+}
+
 pub type SqlUserLoginStore<DB, TId> = BaseStore<DB, UserLogin<TId>>;
 
 impl<DB, TId> UserLoginStore<TId> for BaseStore<DB, UserLogin<TId>>
 where
 	DB: Dialect,
 	TId: DbId<DB>,
-	UserLogin<TId>: Entity<Id = TId> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	UserLogin<TId>: Entity<Id = UserLoginKey> + SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
+	for<'q> String: Encode<'q, DB> + Type<DB>,
 	for<'q> &'q str: Encode<'q, DB> + Type<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
 	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
@@ -56,6 +69,7 @@ where
 
 	async fn remove_login(
 		&self,
+		user_id: &TId,
 		login_provider: &str,
 		provider_key: &str,
 	) -> Result<bool, Self::Error> {
@@ -63,7 +77,9 @@ where
 			sqlx::QueryBuilder::<DB>::new("DELETE FROM user_logins WHERE login_provider = ");
 		q.push_bind(login_provider)
 			.push(" AND provider_key = ")
-			.push_bind(provider_key);
+			.push_bind(provider_key)
+			.push(" AND user_id = ")
+			.push_bind(user_id.clone());
 		let result = q.build().execute(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}

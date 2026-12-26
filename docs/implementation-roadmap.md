@@ -1,6 +1,8 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-07 are done. Next is R-08, which includes the last open critical finding, SEC-2.
+**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-09, R-10, R-13, R-14, R-18 and R-20. No critical finding is open, and the only high ones left are IMP-3, API design and missing features. **Next:** the rest of R-09.
+
+The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules". The work requests titled "R-10" cover SEC-3 and SEC-9, and then SEC-7, SEC-8, SEC-10 and SEC-18, but not IMP-5.
 
 Based on an audit of commit `6e110b8` covering features, implementation, database, security, testing and API design.
 
@@ -8,7 +10,7 @@ Finding IDs point to the detail: SEC-* in [security-model.md](security-model.md)
 
 ## Summary
 
-The crate has a sound structure, but it is not safe to use for sign-in yet, and it does not sign anyone in: there are no sessions. Work falls into five milestones.
+The crate signs users in, keeps sessions and protects Axum routes. It is not ready for production: medium findings are open, essential features are missing, and the API will still change. Work falls into five milestones.
 
 | Milestone | Goal | Items |
 | --- | --- | --- |
@@ -42,7 +44,8 @@ These change the design, so they are the maintainer's to make. Each has a recomm
 | D3 | Support `Uuid` IDs? | Remove until tested on every backend; add back later without breaking anyone | R-15 |
 | D4 | Keep the `T*` manager traits? | Remove them and use inherent methods. This changes a project convention | R-16 |
 | D5 | How managers reach several stores | Decide between one combined store and a service that composes them. Role names and the principal need user, role and claim stores together | R-16 |
-| D6 | Bearer tokens in 0.1? | Defer. Cookie sessions make the crate usable on their own | R-26 |
+| D7 | Exact IDs on MySQL (DB-17)? | Decide before the first release. For new databases the first migration could create them exact. For existing ones, hosts with foreign keys to these tables would have to drop those first | R-15 |
+| D6 | Refresh tokens in 0.1? | Defer. Sessions already work as bearer tokens, and can be revoked | R-26 |
 
 ## Order and dependencies
 
@@ -59,23 +62,21 @@ flowchart LR
     R02 --> R10[R-10 Sign-in hardening]
     R04 --> R12[R-12 Schema]
     R06 --> R16[R-16 Manager shape]
-    R09 --> R20[R-20 Token provider]
+    R09 --> R20[R-20 Confirmation tokens]
     R12 --> R21[R-21 Role names]
     R16 --> R21
-    R21 --> R23[R-23 Principal]
-    R23 --> R24[R-24 Sessions]
+    R08[R-08 Tokens, sessions, guards] --> R20
+    R08 --> R24[R-24 Cookie sessions]
     R20 --> R27[R-27 Release]
-    R24 --> R25[R-25 Guards]
-    R25 --> R27
+    R21 --> R27
+    R24 --> R27
 ```
 
 Three orderings matter most:
 
 1. **R-06 before R-07.** Turning lockout on by default (SEC-1) while SEC-5 is open would let anyone undo a password change by sending wrong passwords.
 2. **R-04 before any new migration.** R-05 and R-12 add migrations, and a failed one can block other instances or need manual repair on MySQL.
-3. **Role normalization before the MySQL collation change**, both in R-12. Role lookup on MySQL works today only because matching is loose.
-
-R-08 depends on nothing and closes several easy attacks, so it can go first.
+3. **Role normalization before the MySQL collation change**, both in R-12. Done in that order: role lookup on MySQL used to work only because matching was loose.
 
 ## Milestone 0: Safety net
 
@@ -148,76 +149,88 @@ Sign-in updates only its own columns. The failure count is changed in one SQL st
 - [x] An explicit lockout applies whatever the user's flag says, and resetting the count does not remove it.
 - [x] With two-factor on, a correct password alone does not reset the count.
 
-### R-08: Close the easy leaks
+### R-08: Security boundaries and credential lifecycle
 
-**Severity:** Critical · **Complexity:** S · **Depends on:** nothing · **Closes:** SEC-4, SEC-13, SEC-15, SEC-16, part of SEC-2; IMP-7
+**Severity:** Critical · **Complexity:** L · **Depends on:** nothing · **Closes:** SEC-2, SEC-4, SEC-13, SEC-15, SEC-16
 
-- [ ] `reset_password` no longer accepts the security stamp. It is unavailable until R-20.
-- [ ] `Debug` and any serialized form of `UserAccount` and `UserToken` contain no hash, stamp or token value.
-- [ ] A request body cannot set the ID, confirmation flags, stamps or failure count.
-- [ ] Email addresses with whitespace or control characters are rejected.
-- [ ] The README has no route that accepts a user name as proof of identity.
-- [ ] Two-factor cannot be enabled while no second step exists.
+Planned as a small item that would switch password reset off until R-20. Extended to replace it, and to add sessions and Axum guards, because SEC-16 has no honest fix without them.
 
-### R-09: Manager rules applied consistently
+- [x] `reset_password` does not accept the security stamp. Tokens are random, hashed at rest, expire, and work once, also in parallel, on every backend.
+- [x] A token fails for another user or purpose, and after a password, email, two-factor or stamp change, or an administrator's lockout, even once lifted.
+- [x] `Debug` output and logs contain no hash, stamp or token value, and `UserAccount` and `UserToken` cannot be serialized.
+- [x] A request body cannot set the ID, confirmation flags, stamps or failure count.
+- [x] Email addresses with whitespace or control characters are rejected.
+- [x] No example accepts a user name or ID as proof of identity, and all README Rust code compiles in CI.
+- [x] Sessions end on expiry, sign-out, a password change and an administrator's lockout.
+- [x] Protected routes answer 401 signed out, 403 without the role or claim, and 500 if the database fails.
+- [x] A user with two-factor on gets no session from a password alone. This replaces "two-factor cannot be enabled", which would have broken hosts that check the second factor themselves (IMP-7).
+
+### R-09: Manager rules applied consistently (main part done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-06, D2 · **Closes:** IMP-2, IMP-3, IMP-4, SEC-8, SEC-12, part of SEC-7
 
-- [ ] `update` applies the same validation, uniqueness and confirmation rules as the setters. Removing an email frees the address.
+- [x] `update` applies the same validation and confirmation rules as the setters. Removing an email frees the address.
 - [ ] After any failed method, the caller's `UserAccount` equals its earlier value (tested with a store that rejects writes).
-- [ ] Changing the name, email, phone or two-factor setting rotates the security stamp.
-- [ ] Confirming a missing email or phone returns an error.
-- [ ] The managers use `PasswordValidator` and `LookupNormalizer`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
-- [ ] Password length counts characters, and names and passwords have maximum lengths.
-- [ ] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
+- [x] Changing the name or phone rotates the security stamp, as email and two-factor do.
+- [x] Confirming a missing email or phone returns an error.
+- [x] The managers use `PasswordValidator`, and a custom one takes effect. Every `PasswordOptions` field changes behaviour.
+- [ ] The same for `LookupNormalizer`.
+- [x] Password length counts characters and has a maximum.
+- [ ] User names have a maximum length.
+- [x] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
 
-### R-10: Sign-in hardening
+### R-10: Sign-in hardening (main part done)
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10, SEC-18, IMP-5
+**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10 and SEC-18 (done), IMP-5
 
-Moves hashing off the async threads, which makes `check_password` async and breaks callers.
+Hashing runs on blocking threads with a limit. `check_password` and the other synchronous methods stay, but are deprecated in favour of the `_async` ones. Making the trait methods async is left to R-16.
 
-- [ ] Every sign-in path runs exactly one password verification, including unknown users and users with no password (checked with a counting hasher).
-- [ ] `NotAllowed` is returned only after a correct password.
-- [ ] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers.
-- [ ] A weak legacy hash is upgraded even if its password fails the current policy.
-- [ ] Unsupported or damaged hashes return an error. Argon2 settings below a safe minimum are rejected.
+- [x] Every refused sign-in runs exactly one password hash, including unknown users and users with no password (checked with a counting hasher).
+- [x] `NotAllowed` is returned only after a correct password, and never during a lockout.
+- [x] A lockout is not visible in the result.
+- [x] No manager method hashes on an async thread or holds a connection meanwhile, and dropped requests count towards the limit.
+- [x] During 256 simultaneous sign-ins, a 1 ms timer is delayed by no more than 50 ms on 4 workers. Measured: 14 to 21 ms, before the change 134 to 194 ms. On an overloaded machine it was up to 60 ms, before 436 ms.
+- [x] A weak legacy hash is upgraded even if its password fails the current policy.
+- [x] A damaged hash is an error in `verify_password`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
+- [x] Argon2 and bcrypt settings outside safe limits are rejected (SEC-18).
+- [x] A hash is replaced only if a new one is stronger, with either hasher (SEC-10).
+- [ ] A hash in a format the hasher does not support is an error in `verify_password` too (IMP-5).
 
-### R-11: Ownership checks on removal
+### R-11: Ownership checks on removal (done)
 
 **Severity:** Low · **Complexity:** S · **Depends on:** R-01 · **Closes:** SEC-17
 
-- [ ] Removing a claim or login requires the user ID, and does nothing when it belongs to someone else.
+- [x] Removing a claim or login requires the user ID, and does nothing when it belongs to someone else.
 
 ## Milestone 2: Consistent storage
 
-### R-12: Schema corrections
+### R-12: Schema corrections (done)
 
 **Severity:** High · **Complexity:** M · **Depends on:** R-04 · **Closes:** DB-5, DB-9, DB-10, DB-13
 
-In this order: role normalization, full unique indexes, `role_id` index, MySQL collation.
+IDs on MySQL stay as they are: see D7.
 
-- [ ] "Admin" and "ADMIN" cannot both exist, and either finds the role, on every backend.
-- [ ] Login keys `aBc` and `ABC` can belong to different users, and `JOSE` does not find `JOSÉ`.
-- [ ] Upsert on `normalized_name` works on every backend.
-- [ ] Databases with existing data upgrade, with a clear error if duplicates block it.
+- [x] "Admin" and "ADMIN" cannot both exist, and either finds the role, on every backend.
+- [x] Login keys `aBc` and `ABC` can belong to different users, and `JOSE` does not find `JOSÉ`.
+- [x] Upsert on `normalized_name` works on every backend.
+- [x] Databases with existing data upgrade, with a clear error if duplicates block it.
 
 ### R-13: Composite keys and a smaller `Repository`
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-01 · **Closes:** DB-3, DB-4, API-7
+**Severity:** High · **Complexity:** M · **Depends on:** R-01 · **Closes:** DB-3 and DB-4 (done), API-7
 
-Move the by-ID methods to a trait that only single-key entities implement, and bulk operations and paging out of the required set.
+Composite keys are done. What is left is API-7: bulk operations and paging are still required methods.
 
-- [ ] Calling a by-ID method on a user-role, login or token store does not compile.
-- [ ] Paging those stores works on every backend.
-- [ ] A second `set_token` for the same key replaces the value.
+- [x] The by-ID methods of the user-role, login and token stores work, and need the whole composite key: a user ID alone does not compile. This replaces "do not exist", because deleting or checking one row by its key is useful.
+- [x] Paging those stores works on every backend.
+- [x] A second `set_token` for the same key replaces the value.
 - [ ] A custom user store needs no more than six methods, plus those R-06 adds.
 
 ### R-14: Safe upserts and limits
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-12, R-13 · **Closes:** DB-6, DB-16
+**Severity:** High · **Complexity:** M · **Depends on:** R-12, R-13 · **Closes:** DB-6 (done), DB-16
 
-- [ ] An upsert never changes a row other than the one matched by the named columns, on every backend.
+- [x] An upsert never changes a row other than the one matched by the named columns, on every backend.
 - [ ] Values that are too long are rejected by the managers with the same error everywhere.
 - [ ] Repeated keys in one batch give the same result on every backend.
 - [ ] A bulk insert of 16,000 rows of 1 KB succeeds on MySQL with a 4 MB packet limit.
@@ -251,9 +264,9 @@ These break callers, so they belong before the first published release.
 
 ### R-18: Errors callers can act on
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-16 · **Closes:** API-1, API-5, DB-8
+**Severity:** High · **Complexity:** M · **Depends on:** R-16 · **Closes:** API-1, API-5, DB-8 (done)
 
-- [ ] Of two simultaneous registrations with one name, exactly one succeeds and the other gets `DuplicateUserName` (409).
+- [x] Of two simultaneous registrations with one name, exactly one succeeds and the other gets `DuplicateUserName` (409).
 - [ ] A weak password returns 400 with a stable code for each failed rule.
 - [ ] Error enums are `#[non_exhaustive]`, and store errors keep their source.
 - [ ] Adding a password when one exists has its own error.
@@ -269,13 +282,16 @@ These break callers, so they belong before the first published release.
 
 ## Milestone 4: Usable 0.1
 
-### R-20: Token provider with reset and confirmation
+### R-20: Confirmation tokens (main part done)
 
-**Severity:** Critical (missing) · **Complexity:** L · **Depends on:** R-08, R-09 · **Closes:** SEC-2, rest of SEC-7
+**Severity:** High (missing) · **Complexity:** M · **Depends on:** R-09 · **Closes:** rest of SEC-7
 
-- [ ] Tokens expire and fail for another user, purpose or email address, after use, and after a security stamp change.
-- [ ] The database never holds a usable token, and comparison is constant-time.
-- [ ] Email confirmation, email change and password reset all require a token.
+Uses the tokens of R-08, with new purposes.
+
+- [x] Password reset requires a token.
+- [x] Email and phone confirmation require a token, which fails for any other address.
+- [ ] Changing an address takes effect only after the new one is confirmed.
+- [ ] Short phone codes, with a limit for wrong ones.
 
 ### R-21: Roles by name
 
@@ -291,28 +307,31 @@ These break callers, so they belong before the first published release.
 - [ ] Claims can be added in batches, replaced and removed by type and value, and users can be found by claim.
 - [ ] A failed batch changes nothing.
 
-### R-23: Claims principal
+### R-23: Claims principal (done in R-08)
 
 **Severity:** High (missing) · **Complexity:** S · **Depends on:** R-21, R-22
 
-- [ ] The principal holds the ID, name, email, roles and claims, and never the password hash.
+- [x] The principal holds the ID, name, email, roles and claims, and never the password hash.
 
 ### R-24: Cookie sessions
 
 **Severity:** Critical (missing) · **Complexity:** L · **Depends on:** R-07, R-10, R-17, R-23
 
-- [ ] Sign-in sets an `HttpOnly`, `Secure`, `SameSite` cookie; sign-out makes it unusable; a changed or expired cookie gives 401.
-- [ ] Changing the password ends other sessions within the configured interval and keeps the current one.
-- [ ] `is_persistent` takes effect. `RequiresTwoFactor` never creates a full session.
-- [ ] An extractor gives handlers the current user.
+- [ ] Sign-in sets an `HttpOnly`, `Secure`, `SameSite` cookie, and state-changing requests are protected against CSRF.
+- [x] Sign-out makes a session unusable, and a changed or expired token gives 401.
+- [x] Changing the password ends all sessions at once.
+- [x] A session can end after a time without use.
+- [ ] `is_persistent` takes effect.
+- [x] `RequiresTwoFactor` never creates a session.
+- [x] An extractor gives handlers the current user.
 
-### R-25: Role and claim guards
+### R-25: Role and claim guards (done in R-08)
 
 **Severity:** High (missing) · **Complexity:** S · **Depends on:** R-24
 
-- [ ] A guarded route returns 401 when signed out, 403 without the role or claim, and 200 with it.
+- [x] A guarded route returns 401 when signed out, 403 without the role or claim, and 200 with it.
 
-### R-26: Bearer tokens (deferred if D6 is accepted)
+### R-26: Refresh tokens (deferred if D6 is accepted)
 
 **Severity:** Medium (missing) · **Complexity:** M · **Depends on:** R-20, R-23
 
@@ -322,7 +341,7 @@ These break callers, so they belong before the first published release.
 
 **Severity:** High · **Complexity:** M · **Depends on:** all 0.1 items · **Closes:** API-11
 
-- [ ] All README Rust code compiles in CI, and rustdoc builds without warnings.
+- [x] All README Rust code compiles in CI, and rustdoc builds without warnings.
 - [ ] Both licence files exist. The package contains no databases, editor or tool output.
 - [ ] The `release-readiness` skill returns GO.
 
@@ -330,7 +349,7 @@ These break callers, so they belong before the first published release.
 
 | Item | Complexity | Depends on | Main acceptance test |
 | --- | --- | --- | --- |
-| TOTP, recovery codes, remembered device | L | R-13, R-24 | RFC 6238 examples pass; no code works twice; wrong codes count toward lockout |
+| TOTP, recovery codes, remembered device, and a token for the state between password and code | L | R-13, R-24 | RFC 6238 examples pass; no code works twice; wrong codes count toward lockout |
 | External login (OAuth/OIDC) | L | R-12, R-24, creating users without a password | Bad state is rejected; accounts are never linked by email alone |
 | Role claims | M | R-23 | A role's claims appear in the principal on every backend |
 | Phone number change by code | M | R-20 | A code works once, for one number |
@@ -343,7 +362,7 @@ These break callers, so they belong before the first published release.
 | Milestone | Done when |
 | --- | --- |
 | 0 | CI runs real tests on all three databases, and a missing database fails the run |
-| 1 | No open Critical or High SEC-*, DB-1, DB-2, DB-11 or DB-12, except SEC-2, whose unsafe path is removed. All 22 deliberate bugs from the audit are caught |
+| 1 | No open Critical or High SEC-*, DB-1, DB-2, DB-11 or DB-12. All 22 deliberate bugs from the audit are caught |
 | 2 | The compatibility matrix has no ❌ for a supported feature |
 | 3 | The register and sign-in app compiles with root imports only, and no further breaking change is planned |
 | 4 | R-27 is complete |

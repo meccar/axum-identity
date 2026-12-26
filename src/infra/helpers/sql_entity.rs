@@ -1,6 +1,7 @@
 use sqlx::{Encode, QueryBuilder, Type};
 
 use crate::core::abstractions::public::Dialect;
+use crate::core::abstractions::sql_entity::SqlKey;
 
 pub(crate) fn quote_list<DB: Dialect>(idents: &[&str]) -> String {
 	idents
@@ -81,5 +82,100 @@ impl<DB: Dialect> std::fmt::Debug for ColumnBinder<'_, DB> {
 			.field("mode", &self.mode)
 			.field("first", &self.first)
 			.finish()
+	}
+}
+
+/// Writes `column = value AND ...` for a primary key.
+pub struct KeyBinder<'qb, DB: Dialect> {
+	qb: &'qb mut QueryBuilder<DB>,
+	columns: &'static [&'static str],
+	bound: usize,
+}
+
+impl<'qb, 'args, DB: Dialect> KeyBinder<'qb, DB> {
+	fn new(qb: &'qb mut QueryBuilder<DB>, columns: &'static [&'static str]) -> Self {
+		Self {
+			qb,
+			columns,
+			bound: 0,
+		}
+	}
+
+	/// Binds the value of the next key column.
+	pub fn bind<T>(&mut self, value: T) -> &mut Self
+	where
+		T: 'args + Encode<'args, DB> + Type<DB>,
+	{
+		if let Some(column) = self.columns.get(self.bound) {
+			if self.bound > 0 {
+				self.qb.push(" AND ");
+			}
+			self.qb.push(DB::quote(column)).push(" = ").push_bind(value);
+		}
+		self.bound += 1;
+		self
+	}
+}
+
+impl<DB: Dialect> std::fmt::Debug for KeyBinder<'_, DB> {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("KeyBinder")
+			.field("columns", &self.columns)
+			.field("bound", &self.bound)
+			.finish_non_exhaustive()
+	}
+}
+
+/// Adds the condition that selects exactly the row with this key.
+///
+/// Fails unless the key has one value per column: a shorter condition would match other rows too.
+pub(crate) fn push_key<DB: Dialect>(
+	qb: &mut QueryBuilder<DB>,
+	columns: &'static [&'static str],
+	key: &impl SqlKey<DB>,
+) -> Result<(), sqlx::Error> {
+	let mut binder = KeyBinder::new(qb, columns);
+	key.bind_key(&mut binder);
+	if binder.bound == columns.len() && !columns.is_empty() {
+		Ok(())
+	} else {
+		Err(sqlx::Error::Protocol(format!(
+			"the key has {} values for the columns {columns:?}",
+			binder.bound
+		)))
+	}
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+	use super::*;
+
+	/// A key that forgets one of its columns or has one too many.
+	#[derive(Clone)]
+	struct Parts(usize);
+
+	impl SqlKey<sqlx::Sqlite> for Parts {
+		fn bind_key(&self, b: &mut KeyBinder<'_, sqlx::Sqlite>) {
+			for _ in 0..self.0 {
+				b.bind("value");
+			}
+		}
+	}
+
+	#[test]
+	fn a_key_must_have_a_value_for_every_column() {
+		let push = |columns, parts| {
+			let mut q = QueryBuilder::<sqlx::Sqlite>::new("");
+			push_key(&mut q, columns, &Parts(parts)).map(|()| q.sql().as_str().to_owned())
+		};
+		assert_eq!(push(&["a", "b"], 2).unwrap(), "`a` = ? AND `b` = ?");
+		for (columns, parts) in [
+			(&["a", "b"][..], 1),
+			(&["a", "b"], 3),
+			(&["a"], 0),
+			(&[], 0),
+		] {
+			assert!(push(columns, parts).is_err(), "{columns:?} {parts}");
+		}
 	}
 }

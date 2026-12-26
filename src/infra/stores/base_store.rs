@@ -1,3 +1,4 @@
+use sqlx::error::{DatabaseError, ErrorKind};
 use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, QueryBuilder, Type};
 use std::marker::PhantomData;
 
@@ -5,9 +6,8 @@ use crate::core::abstractions::internal::{Page, PageRequest};
 use crate::core::abstractions::public::Dialect;
 use crate::core::abstractions::repository::{Entity, Repository};
 use crate::core::abstractions::rows_affected::RowsAffected;
-use crate::core::abstractions::sql_entity::SqlEntity;
-use crate::infra::helpers::sql_entity::{ColumnBinder, quote_list};
-use crate::infra::stores::db_id::DbId;
+use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
+use crate::infra::helpers::sql_entity::{ColumnBinder, push_key, quote_list};
 
 /// Maximum bound parameters per statement, so large batches are split into chunks.
 fn max_bind_params<DB: Database>() -> usize {
@@ -16,6 +16,10 @@ fn max_bind_params<DB: Database>() -> usize {
 		_ => 65_535,        // PostgreSQL and MySQL
 	}
 }
+
+/// Rows named by key in one statement. `SQLite` allows an expression to be 1000 levels deep, and
+/// each `OR` adds one.
+const MAX_KEYS_PER_STATEMENT: usize = 500;
 
 /// SQL appended after `INSERT ... VALUES (...)` to turn it into an upsert.
 /// `conflict` identifies the existing row, `update` lists the columns to overwrite.
@@ -37,33 +41,122 @@ fn upsert_clause<DB: Dialect>(conflict: &[&str], update: &[&str]) -> Result<Stri
 				.join(", ");
 			Ok(format!(" ON CONFLICT ({target}) DO UPDATE SET {sets}"))
 		}
-		// MySQL has no conflict target: it reacts to ANY unique-key violation.
+		// MySQL has no conflict target: it reacts to ANY unique key and would overwrite whatever row
+		// it finds. The first assignment changes nothing, but fails if that row does not have the
+		// conflict columns of the new one. `VALUES()` is deprecated, but MariaDB has nothing else.
 		"MySQL" => {
-			let assignments = if let Some(first) = update.first().or(conflict.first()) {
-				if update.is_empty() {
-					let q = DB::quote(first); // nothing to change; keeps the SQL valid
-					format!("{q} = {q}")
-				} else {
-					update
-						.iter()
-						.map(|c| {
-							let q = DB::quote(c);
-							format!("{q} = VALUES({q})")
-						})
-						.collect::<Vec<_>>()
-						.join(", ")
-				}
-			} else {
+			let Some(first) = conflict.first().map(|c| DB::quote(c)) else {
 				return Err(sqlx::Error::Protocol(
-					"upsert needs at least one column".into(),
+					"upsert needs at least one conflict column".into(),
 				));
 			};
-			Ok(format!(" ON DUPLICATE KEY UPDATE {assignments}"))
+			let same = conflict
+				.iter()
+				.map(|c| {
+					let q = DB::quote(c);
+					format!("{q} = VALUES({q})")
+				})
+				.collect::<Vec<_>>()
+				.join(" AND ");
+			let guard = format!("{first} = IF({same}, {first}, (SELECT 1 UNION ALL SELECT 2))");
+			let assignments: Vec<_> = std::iter::once(guard)
+				.chain(update.iter().map(|c| {
+					let q = DB::quote(c);
+					format!("{q} = VALUES({q})")
+				}))
+				.collect();
+			Ok(format!(
+				" ON DUPLICATE KEY UPDATE {}",
+				assignments.join(", ")
+			))
 		}
 		other => Err(sqlx::Error::Protocol(format!(
 			"upsert is not supported for {other}"
 		))),
 	}
+}
+
+/// The failure of an upsert that found its row through another unique key.
+#[derive(Debug, thiserror::Error)]
+#[error("a row collides with an existing one through a unique key that is not in conflict_columns")]
+struct UpsertCollision;
+
+impl DatabaseError for UpsertCollision {
+	fn message(&self) -> &'static str {
+		"a row collides with an existing one through a unique key that is not in conflict_columns"
+	}
+
+	fn as_error(&self) -> &(dyn std::error::Error + Send + Sync + 'static) {
+		self
+	}
+
+	fn as_error_mut(&mut self) -> &mut (dyn std::error::Error + Send + Sync + 'static) {
+		self
+	}
+
+	fn into_error(self: Box<Self>) -> Box<dyn std::error::Error + Send + Sync + 'static> {
+		self
+	}
+
+	fn kind(&self) -> ErrorKind {
+		ErrorKind::UniqueViolation
+	}
+}
+
+/// Turns the failure provoked by the `MySQL` clause into the unique violation that the other
+/// databases report.
+fn upsert_error<DB: Database>(error: sqlx::Error) -> sqlx::Error {
+	const SUBQUERY_RETURNS_SEVERAL_ROWS: &str = "21000";
+	let provoked = DB::NAME == "MySQL"
+		&& error
+			.as_database_error()
+			.and_then(DatabaseError::code)
+			.is_some_and(|code| code == SUBQUERY_RETURNS_SEVERAL_ROWS);
+	if provoked {
+		sqlx::Error::Database(Box::new(UpsertCollision))
+	} else {
+		error
+	}
+}
+
+/// Multi-row `INSERT`, followed by `suffix`.
+fn insert_statement<DB: Dialect, E: SqlEntity<DB>>(rows: &[E], suffix: &str) -> QueryBuilder<DB> {
+	let mut q = QueryBuilder::<DB>::new(format!(
+		"INSERT INTO {} ({}) VALUES ",
+		DB::quote(E::TABLE),
+		quote_list::<DB>(E::COLUMNS),
+	));
+	for (i, row) in rows.iter().enumerate() {
+		q.push(if i > 0 { ", (" } else { "(" });
+		row.bind_columns(&mut ColumnBinder::insert(&mut q));
+		q.push(")");
+	}
+	q.push(suffix);
+	q
+}
+
+/// `UPDATE` of every column outside the key, for the row with the entity's key.
+fn update_statement<DB, E>(entity: &E) -> Result<QueryBuilder<DB>, sqlx::Error>
+where
+	DB: Dialect,
+	E: SqlEntity<DB>,
+	<E as Entity>::Id: SqlKey<DB>,
+{
+	let mut q = QueryBuilder::<DB>::new(format!("UPDATE {} SET ", DB::quote(E::TABLE)));
+	if E::COLUMNS.iter().all(|c| E::KEY_COLUMNS.contains(c)) {
+		// Nothing can change. The statement still tells whether the row exists.
+		if let Some(column) = E::KEY_COLUMNS.first().map(|c| DB::quote(c)) {
+			q.push(format!("{column} = {column}"));
+		}
+	} else {
+		// Not `ID_COLUMN`: with a composite key, `id` may be an ordinary column.
+		let first = E::KEY_COLUMNS.first().copied().unwrap_or(E::ID_COLUMN);
+		let mut binder = ColumnBinder::update_except(&mut q, first, E::KEY_COLUMNS);
+		entity.bind_columns(&mut binder);
+	}
+	q.push(" WHERE ");
+	push_key(&mut q, E::KEY_COLUMNS, &entity.id())?;
+	Ok(q)
 }
 
 /// Returns the column if the entity really has it.
@@ -138,11 +231,12 @@ impl<DB, E> BaseStore<DB, E>
 where
 	DB: Dialect,
 	E: SqlEntity<DB>,
+	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
 	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
 	<DB as Database>::QueryResult: RowsAffected,
 {
-	/// Multi-row INSERT in chunks, inside one transaction. `suffix` is appended to
+	/// Multi-row INSERT, in chunks inside one transaction if need be. `suffix` is appended to
 	/// each statement ("" for a plain create, the upsert clause for an upsert).
 	async fn insert_many(&self, entities: &[E], suffix: &str) -> Result<u64, sqlx::Error> {
 		if entities.is_empty() {
@@ -151,23 +245,15 @@ where
 		// Every row binds one parameter per column.
 		let rows_per_chunk = (max_bind_params::<DB>() / E::COLUMNS.len().max(1)).max(1);
 
+		if entities.len() <= rows_per_chunk {
+			// A single statement is atomic by itself.
+			let mut q = insert_statement(entities, suffix);
+			return Ok(q.build().execute(&self.pool).await?.rows_affected());
+		}
 		let mut tx = self.pool.begin().await?;
 		let mut affected = 0;
 		for chunk in entities.chunks(rows_per_chunk) {
-			let mut q = QueryBuilder::<DB>::new(format!(
-				"INSERT INTO {} ({}) VALUES ",
-				DB::quote(E::TABLE),
-				quote_list::<DB>(E::COLUMNS),
-			));
-			for (i, entity) in chunk.iter().enumerate() {
-				if i > 0 {
-					q.push(", ");
-				}
-				q.push("(");
-				entity.bind_columns(&mut ColumnBinder::insert(&mut q));
-				q.push(")");
-			}
-			q.push(suffix);
+			let mut q = insert_statement(chunk, suffix);
 			affected += q.build().execute(&mut *tx).await?.rows_affected();
 		}
 		tx.commit().await?;
@@ -179,7 +265,7 @@ impl<DB, E> Repository<E> for BaseStore<DB, E>
 where
 	DB: Dialect,
 	E: SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
-	<E as Entity>::Id: DbId<DB>,
+	<E as Entity>::Id: SqlKey<DB>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
 	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
@@ -189,7 +275,23 @@ where
 	type Error = sqlx::Error;
 
 	async fn find_by_id(&self, id: &<E as Entity>::Id) -> Result<Option<E>, Self::Error> {
-		self.find_one_by(E::ID_COLUMN, id.clone()).await
+		let mut q = QueryBuilder::<DB>::new(format!(
+			"SELECT {} FROM {} WHERE ",
+			quote_list::<DB>(E::COLUMNS),
+			DB::quote(E::TABLE),
+		));
+		push_key(&mut q, E::KEY_COLUMNS, id)?;
+		q.build_query_as::<E>().fetch_optional(&self.pool).await
+	}
+
+	async fn exists(&self, id: &<E as Entity>::Id) -> Result<bool, Self::Error> {
+		let mut q = QueryBuilder::<DB>::new(format!(
+			"SELECT COUNT(*) FROM {} WHERE ",
+			DB::quote(E::TABLE)
+		));
+		push_key(&mut q, E::KEY_COLUMNS, id)?;
+		let (count,): (i64,) = q.build_query_as().fetch_one(&self.pool).await?;
+		Ok(count > 0)
 	}
 
 	async fn create(&self, entity: &E) -> Result<(), Self::Error> {
@@ -204,10 +306,7 @@ where
 	}
 
 	async fn update(&self, entity: &E) -> Result<(), Self::Error> {
-		let mut q = QueryBuilder::<DB>::new(format!("UPDATE {} SET ", DB::quote(E::TABLE)));
-		entity.bind_columns(&mut ColumnBinder::update(&mut q, E::ID_COLUMN));
-		q.push(format!(" WHERE {} = ", DB::quote(E::ID_COLUMN)))
-			.push_bind(entity.id().clone())
+		update_statement::<DB, E>(entity)?
 			.build()
 			.execute(&self.pool)
 			.await?;
@@ -215,12 +314,9 @@ where
 	}
 
 	async fn delete(&self, id: &<E as Entity>::Id) -> Result<bool, Self::Error> {
-		let mut q = QueryBuilder::<DB>::new(format!(
-			"DELETE FROM {} WHERE {} = ",
-			DB::quote(E::TABLE),
-			DB::quote(E::ID_COLUMN),
-		));
-		let result = q.push_bind(id.clone()).build().execute(&self.pool).await?;
+		let mut q = QueryBuilder::<DB>::new(format!("DELETE FROM {} WHERE ", DB::quote(E::TABLE)));
+		push_key(&mut q, E::KEY_COLUMNS, id)?;
+		let result = q.build().execute(&self.pool).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -233,22 +329,30 @@ where
 		entities: &[E],
 		conflict_columns: &[&str],
 	) -> Result<u64, Self::Error> {
-		if conflict_columns.is_empty() {
-			return Err(sqlx::Error::Protocol(
-				"bulk_upsert needs at least one conflict column".into(),
-			));
-		}
-		for column in conflict_columns {
-			checked_column::<DB, E>(column)?;
+		// MySQL would not notice a wrong one, and could then overwrite an unrelated row.
+		let is_conflict_target = |key: &[&str]| {
+			key.len() == conflict_columns.len() && key.iter().all(|c| conflict_columns.contains(c))
+		};
+		if !is_conflict_target(E::KEY_COLUMNS)
+			&& !E::UNIQUE_KEYS.iter().copied().any(is_conflict_target)
+		{
+			return Err(sqlx::Error::Protocol(format!(
+				"{conflict_columns:?} is not a unique key of {}",
+				E::TABLE
+			)));
 		}
 		// Overwrite everything except the primary key and the conflict columns.
 		let update_columns: Vec<&str> = E::COLUMNS
 			.iter()
 			.copied()
-			.filter(|c| *c != E::ID_COLUMN && !conflict_columns.contains(c))
+			.filter(|c| !E::KEY_COLUMNS.contains(c) && !conflict_columns.contains(c))
 			.collect();
 		let clause = upsert_clause::<DB>(conflict_columns, &update_columns)?;
-		self.insert_many(entities, &clause).await
+		self.insert_many(entities, &clause)
+			.await
+			.map_err(upsert_error::<DB>)?;
+		// The databases count differently: MySQL reports 2 for a changed row.
+		Ok(entities.len() as u64)
 	}
 
 	async fn bulk_update(&self, entities: &[E]) -> Result<u64, Self::Error> {
@@ -258,10 +362,7 @@ where
 		let mut tx = self.pool.begin().await?;
 		let mut affected = 0;
 		for entity in entities {
-			let mut q = QueryBuilder::<DB>::new(format!("UPDATE {} SET ", DB::quote(E::TABLE)));
-			entity.bind_columns(&mut ColumnBinder::update(&mut q, E::ID_COLUMN));
-			q.push(format!(" WHERE {} = ", DB::quote(E::ID_COLUMN)))
-				.push_bind(entity.id().clone());
+			let mut q = update_statement::<DB, E>(entity)?;
 			affected += q.build().execute(&mut *tx).await?.rows_affected();
 		}
 		tx.commit().await?;
@@ -274,17 +375,14 @@ where
 		}
 		let mut tx = self.pool.begin().await?;
 		let mut affected = 0;
-		for chunk in ids.chunks(max_bind_params::<DB>()) {
-			let mut q = QueryBuilder::<DB>::new(format!(
-				"DELETE FROM {} WHERE {} IN (",
-				DB::quote(E::TABLE),
-				DB::quote(E::ID_COLUMN),
-			));
-			let mut separated = q.separated(", ");
-			for id in chunk {
-				separated.push_bind(id.clone());
+		for chunk in ids.chunks(MAX_KEYS_PER_STATEMENT) {
+			let mut q =
+				QueryBuilder::<DB>::new(format!("DELETE FROM {} WHERE ", DB::quote(E::TABLE)));
+			for (i, id) in chunk.iter().enumerate() {
+				q.push(if i > 0 { " OR (" } else { "(" });
+				push_key(&mut q, E::KEY_COLUMNS, id)?;
+				q.push(")");
 			}
-			q.push(")");
 			affected += q.build().execute(&mut *tx).await?.rows_affected();
 		}
 		tx.commit().await?;
@@ -292,11 +390,14 @@ where
 	}
 
 	async fn find_page(&self, request: &PageRequest) -> Result<Page<E>, Self::Error> {
-		let (order_column, descending) = match request.order() {
-			Some((column, descending)) => (checked_column::<DB, E>(column)?, descending),
-			None => (E::ID_COLUMN, false),
-		};
-		let direction = if descending { "DESC" } else { "ASC" };
+		// The key comes last, so pages never overlap when the sort column has duplicates.
+		let mut order = Vec::new();
+		if let Some((column, descending)) = request.order() {
+			let direction = if descending { "DESC" } else { "ASC" };
+			let column = DB::quote(checked_column::<DB, E>(column)?);
+			order.push(format!("{column} {direction}"));
+		}
+		order.extend(E::KEY_COLUMNS.iter().map(|c| DB::quote(c)));
 
 		let (total,): (i64,) =
 			QueryBuilder::<DB>::new(format!("SELECT COUNT(*) FROM {}", DB::quote(E::TABLE)))
@@ -304,18 +405,12 @@ where
 				.fetch_one(&self.pool)
 				.await?;
 
-		// Tie-break on the id so pages never overlap when the sort column has duplicates.
-		let tie_break = if order_column == E::ID_COLUMN {
-			String::new()
-		} else {
-			format!(", {} ASC", DB::quote(E::ID_COLUMN))
-		};
 		// LIMIT/OFFSET are u64 values, so formatting them into the SQL cannot inject anything.
 		let items = QueryBuilder::<DB>::new(format!(
-			"SELECT {} FROM {} ORDER BY {} {direction}{tie_break} LIMIT {} OFFSET {}",
+			"SELECT {} FROM {} ORDER BY {} LIMIT {} OFFSET {}",
 			quote_list::<DB>(E::COLUMNS),
 			DB::quote(E::TABLE),
-			DB::quote(order_column),
+			order.join(", "),
 			request.per_page(),
 			request.offset(),
 		))
@@ -324,5 +419,50 @@ where
 		.await?;
 
 		Ok(Page::new(items, u64::try_from(total).unwrap_or(0), request))
+	}
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+mod tests {
+	use super::*;
+	use crate::infra::helpers::sql_entity::KeyBinder;
+
+	/// Its key has two columns, and `id` is an ordinary one.
+	struct Custom;
+
+	#[derive(Clone)]
+	struct CustomKey;
+
+	impl Entity for Custom {
+		type Id = CustomKey;
+
+		fn id(&self) -> CustomKey {
+			CustomKey
+		}
+	}
+
+	impl SqlKey<sqlx::Sqlite> for CustomKey {
+		fn bind_key(&self, b: &mut KeyBinder<'_, sqlx::Sqlite>) {
+			b.bind("a").bind("b");
+		}
+	}
+
+	impl SqlEntity<sqlx::Sqlite> for Custom {
+		const TABLE: &'static str = "custom";
+		const KEY_COLUMNS: &'static [&'static str] = &["a", "b"];
+		const COLUMNS: &'static [&'static str] = &["a", "id", "b"];
+
+		fn bind_columns(&self, b: &mut ColumnBinder<'_, sqlx::Sqlite>) {
+			b.bind("a", "a").bind("id", "id").bind("b", "b");
+		}
+	}
+
+	#[test]
+	fn an_update_writes_every_column_outside_the_key() {
+		let q = update_statement::<sqlx::Sqlite, _>(&Custom).unwrap();
+		assert_eq!(
+			q.sql().as_str(),
+			"UPDATE `custom` SET `id` = ? WHERE `a` = ? AND `b` = ?"
+		);
 	}
 }

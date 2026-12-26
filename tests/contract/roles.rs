@@ -27,7 +27,10 @@ async fn manager_creates_finds_updates_and_deletes() {
 	roles.update(&admin).await.unwrap();
 	assert_eq!(
 		roles.find_by_id(&admin.id).await.unwrap(),
-		Some(admin.clone())
+		Some(Role {
+			normalized_name: Some("OWNER".into()),
+			..admin.clone()
+		})
 	);
 	assert_eq!(roles.find_by_name("admin").await.unwrap(), None);
 	assert!(roles.delete(&admin.id).await.unwrap());

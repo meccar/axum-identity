@@ -1,6 +1,9 @@
+pub mod authorization_store;
 pub mod base_store;
 pub mod db_id;
 pub mod role_store;
+pub mod security_token_store;
+pub mod session_store;
 pub mod user_account_store;
 pub mod user_claim_store;
 pub mod user_login_store;

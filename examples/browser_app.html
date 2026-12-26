@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Browser sessions</title>
+<script src="/app.js" defer></script>
+
+<h1>Browser sessions</h1>
+<p id="message" role="status"></p>
+
+<form id="login" hidden>
+	<p><label>User name <input name="user_name" autocomplete="username" required></label></p>
+	<p><label>Password <input name="password" type="password" autocomplete="current-password" required></label></p>
+	<p><label><input name="stay_signed_in" type="checkbox"> Stay signed in</label></p>
+	<button>Sign in</button>
+</form>
+
+<main id="account" hidden>
+	<p>Signed in as <strong id="name"></strong>, <span id="email"></span></p>
+	<button id="logout">Sign out</button>
+
+	<h2>Sessions</h2>
+	<ul id="sessions"></ul>
+
+	<h2>Change password</h2>
+	<form id="password">
+		<p><label>Current <input name="current" type="password" autocomplete="current-password" required></label></p>
+		<p><label>New <input name="new" type="password" autocomplete="new-password" required></label></p>
+		<button>Change password</button>
+	</form>
+</main>
+</html>
