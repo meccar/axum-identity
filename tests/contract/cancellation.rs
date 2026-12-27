@@ -46,9 +46,15 @@ async fn cancel_everywhere<T>(
 ) {
 	let elsewhere = sign_in(&db.pool);
 	let bob = register(&elsewhere, &format!("bob-{name}")).await;
-	let mut finished = false;
+	// A thread of this process answers for SQLite, sometimes before anyone has to wait.
+	// So a few calls in a row have to finish before the end.
+	let (enough, least) = match <Db as sqlx::Database>::NAME {
+		"SQLite" => (5, 2),
+		_ => (1, 5),
+	};
+	let mut finished = 0;
 	let mut waits = 0;
-	while !finished {
+	while finished < enough {
 		let argument = prepare(&elsewhere).await;
 		let revoked = elsewhere.create_session(&bob).await.unwrap();
 		let signed_out = elsewhere.create_session(&bob).await.unwrap();
@@ -59,7 +65,7 @@ async fn cancel_everywhere<T>(
 			.await
 			.unwrap();
 		let here = sign_in(&pool);
-		finished = give_up_after(waits, call(&here, argument)).await;
+		let done = give_up_after(waits, call(&here, argument)).await;
 
 		let check = async {
 			let user = here.authenticate_session(revoked.expose()).await;
@@ -75,9 +81,14 @@ async fn cancel_everywhere<T>(
 		println!("{name}, given up after waiting {waits} times");
 		let checked = tokio::time::timeout(Duration::from_secs(10), check).await;
 		checked.expect("nobody waits for the abandoned call");
-		waits += 1;
+		if done {
+			finished += 1;
+		} else {
+			finished = 0;
+			waits += 1;
+		}
 	}
-	assert!(waits > 5, "{name} finished after {waits}");
+	assert!(waits >= least, "{name} finished after {waits}");
 }
 
 #[tokio::test]
