@@ -215,6 +215,9 @@ async fn the_axum_example_works_and_refuses_what_it_should() {
 		call(&app, "GET", "/me", Some(token), Value::Null).await.0,
 		401
 	);
+	// Again: nothing is ended, and that is not reported as a success.
+	let again = call(&app, "POST", "/logout", Some(token), Value::Null).await;
+	assert_eq!(again.0, 401);
 	// By now a mail to the unknown address would have been sent as well.
 	assert_eq!(MAIL.lock().unwrap().len(), 1);
 }

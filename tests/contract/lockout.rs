@@ -93,7 +93,7 @@ async fn an_explicit_lockout_ends_at_its_time() {
 		.unwrap();
 	assert_eq!(attempt(&sign_in, PASSWORD).await, SignInResult::LockedOut);
 	assert_eq!(
-		sign_in.sign_in(&alice, false).await.unwrap(),
+		sign_in.sign_in(&alice).await.unwrap(),
 		SignInResult::LockedOut
 	);
 	users

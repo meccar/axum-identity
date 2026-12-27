@@ -14,8 +14,9 @@ use crate::core::session::SessionInfo;
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
 use crate::infra::stores::security_token_store::{LIVE, push_live, push_token};
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn, TransactionConnection};
 
-const SESSION: TokenPurpose = TokenPurpose::Session;
+pub(super) const SESSION: TokenPurpose = TokenPurpose::Session;
 
 /// ID, time and methods of the proof, end, start and last use.
 type Details = (
@@ -28,7 +29,7 @@ type Details = (
 );
 
 /// Adds the condition that no administrator's lockout of user `u` is in force.
-fn push_not_locked<'q, DB>(q: &mut QueryBuilder<DB>, now: i64)
+pub(super) fn push_not_locked<'q, DB>(q: &mut QueryBuilder<DB>, now: i64)
 where
 	DB: Dialect,
 	i64: Encode<'q, DB> + Type<DB>,
@@ -59,13 +60,17 @@ where
 	<DB as Database>::QueryResult: RowsAffected,
 {
 	// Dropping the transaction without a commit undoes it.
-	let mut tx = pool.begin().await?;
+	let mut connection = TransactionConnection::acquire(pool).await?;
+	let mut tx = connection.begin().await?;
 	for q in [&mut user, &mut session] {
 		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
 			return Ok(false);
 		}
 	}
 	tx.commit().await?;
+	connection.release();
 	Ok(true)
 }
 
@@ -109,6 +114,60 @@ pub(super) fn push_session_of<'a, DB, TId>(
 		.push(" AND t.security_stamp = ")
 		.push_bind(security_stamp);
 	push_token(q, token_hash, purpose, now);
+}
+
+/// Gives user `u` another address and new stamps. `confirmed` is an SQL constant.
+fn change_email<'a, DB, TId>(
+	change: &SessionEmailChange<'a, TId>,
+	confirmed: &'static str,
+) -> QueryBuilder<DB>
+where
+	DB: Dialect,
+	TId: DbId<DB>,
+	&'a str: Encode<'a, DB> + Type<DB>,
+	i64: Encode<'a, DB> + Type<DB>,
+{
+	let mut q = QueryBuilder::<DB>::new("UPDATE user_accounts AS u SET email = ");
+	q.push_bind(change.email)
+		.push(", normalized_email = ")
+		.push_bind(change.normalized_email)
+		.push(", email_confirmed = ")
+		.push(confirmed)
+		.push(", security_stamp = ")
+		.push_bind(change.security_stamp)
+		.push(", concurrency_stamp = ")
+		.push_bind(change.concurrency_stamp);
+	push_current_user(
+		&mut q,
+		change.user_id,
+		change.old_security_stamp,
+		change.now,
+	);
+	q
+}
+
+/// Gives the session in which the address changes the new token and stamp, so that it alone survives.
+fn keep_session<'a, DB, TId>(change: &SessionEmailChange<'a, TId>) -> QueryBuilder<DB>
+where
+	DB: Dialect,
+	TId: DbId<DB>,
+	&'a str: Encode<'a, DB> + Type<DB>,
+	i64: Encode<'a, DB> + Type<DB>,
+{
+	let mut q = update_session::<DB>();
+	q.push("token_hash = ")
+		.push_bind(change.new_token_hash)
+		.push(", security_stamp = ")
+		.push_bind(change.security_stamp);
+	push_session_of(
+		&mut q,
+		change.user_id,
+		change.old_security_stamp,
+		change.old_token_hash,
+		SESSION,
+		change.now,
+	);
+	q
 }
 
 /// Stores a session, or a challenge that can become one.
@@ -200,7 +259,7 @@ where
 {
 	async fn issue_session(&self, session: NewSession<'_, TId>) -> Result<bool, sqlx::Error> {
 		let mut q = insert_session::<DB, TId>(&session, SESSION);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -210,7 +269,7 @@ where
 		now: i64,
 	) -> Result<Option<StoredSession<TId>>, sqlx::Error> {
 		let mut q = select_session::<DB, TId>(token_hash, SESSION, now);
-		q.build_query_as().fetch_optional(self.pool()).await
+		q.build_query_as().fetch_optional_on(self.pool()).await
 	}
 
 	async fn extend_session(
@@ -227,7 +286,7 @@ where
 			.push(" WHERE t.idle_expires_at < ")
 			.push_bind(extension.only_before);
 		push_token(&mut q, token_hash, SESSION, extension.now);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -241,7 +300,7 @@ where
 		q.push("attempts = t.attempts + 1 WHERE t.attempts < ")
 			.push_bind(max_attempts);
 		push_token(&mut q, token_hash, SESSION, now);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -252,7 +311,7 @@ where
 		q.push_bind(token_hash)
 			.push(" AND purpose = ")
 			.push_bind(SESSION.as_str());
-		q.build().execute(self.pool()).await?;
+		q.build().execute_on(self.pool()).await?;
 		Ok(())
 	}
 
@@ -267,7 +326,7 @@ where
 			.push_bind(SESSION.as_str())
 			.push(" AND attempts >= ")
 			.push_bind(max_attempts);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -340,35 +399,77 @@ where
 		&self,
 		change: SessionEmailChange<'_, TId>,
 	) -> Result<bool, sqlx::Error> {
-		let mut user = QueryBuilder::<DB>::new("UPDATE user_accounts AS u SET email = ");
-		user.push_bind(change.email)
-			.push(", normalized_email = ")
-			.push_bind(change.normalized_email)
-			.push(", email_confirmed = FALSE, security_stamp = ")
-			.push_bind(change.security_stamp)
-			.push(", concurrency_stamp = ")
-			.push_bind(change.concurrency_stamp);
-		push_current_user(
+		let user = change_email(&change, "FALSE");
+		let session = keep_session(&change);
+		update_user_and_session(self.pool(), user, session).await
+	}
+
+	async fn confirm_email_in_session(
+		&self,
+		change: SessionEmailChange<'_, TId>,
+		confirmation: &str,
+		asked_in: &str,
+	) -> Result<bool, sqlx::Error> {
+		// No session has one, and PostgreSQL would fail.
+		if asked_in.contains('\0') {
+			return Ok(false);
+		}
+		// Before the transaction, so that it holds its locks no longer than needed. By the hash, because
+		// on `MySQL` a condition on the ID in the statements below can deadlock with a sign-out. If the
+		// session gets a new token in between, nothing is changed, and the user can try again.
+		let mut q =
+			QueryBuilder::<DB>::new("SELECT token_hash FROM security_tokens WHERE session_id = ");
+		q.push_bind(asked_in)
+			.push(" AND user_id = ")
+			.push_bind(change.user_id.clone())
+			.push(" AND purpose = ")
+			.push_bind(SESSION.as_str());
+		let asking: Option<(String,)> = q.build_query_as().fetch_optional_on(self.pool()).await?;
+		let Some((asking,)) = asking else {
+			return Ok(false);
+		};
+		let mut user = change_email(&change, "TRUE");
+		// Works once, as in `reset_password`: whoever comes second waits for the user, and then finds
+		// another security stamp than the token's.
+		user.push(" AND EXISTS (SELECT 1 FROM security_tokens t WHERE ")
+			.push(LIVE);
+		push_token(
 			&mut user,
-			change.user_id,
-			change.old_security_stamp,
+			confirmation,
+			TokenPurpose::EmailChange,
 			change.now,
 		);
-		let mut session = update_session::<DB>();
-		session
-			.push("token_hash = ")
-			.push_bind(change.new_token_hash)
-			.push(", security_stamp = ")
-			.push_bind(change.security_stamp);
+		user.push(")");
+		let mut connection = TransactionConnection::acquire(self.pool()).await?;
+		let mut tx = connection.begin().await?;
+		if user.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
+			return Ok(false);
+		}
+		// Changes nothing, but finds the session only if it is live, and waits for a sign-out. Not
+		// needed for the session of the request, because the last statement checks that one.
+		let mut still_live = update_session::<DB>();
+		still_live.push("attempts = t.attempts");
 		push_session_of(
-			&mut session,
+			&mut still_live,
 			change.user_id,
 			change.old_security_stamp,
-			change.old_token_hash,
+			&asking,
 			SESSION,
 			change.now,
 		);
-		update_user_and_session(self.pool(), user, session).await
+		let still_live = (asking != change.old_token_hash).then_some(still_live);
+		for mut q in still_live.into_iter().chain([keep_session(&change)]) {
+			if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+				drop(tx);
+				connection.release();
+				return Ok(false);
+			}
+		}
+		tx.commit().await?;
+		connection.release();
+		Ok(true)
 	}
 
 	async fn list_sessions(
@@ -386,7 +487,7 @@ where
 		q.push(format!(
 			" ORDER BY t.created_at DESC, t.session_id DESC LIMIT {MAX_LISTED_SESSIONS}"
 		));
-		let sessions: Vec<Details> = q.build_query_as().fetch_all(self.pool()).await?;
+		let sessions: Vec<Details> = q.build_query_as().fetch_all_on(self.pool()).await?;
 		Ok(sessions
 			.into_iter()
 			.map(
@@ -418,7 +519,8 @@ where
 				.push_bind(user_id.clone())
 				.push(" AND purpose = ")
 				.push_bind(SESSION.as_str());
-			let found: Option<(String,)> = q.build_query_as().fetch_optional(self.pool()).await?;
+			let found: Option<(String,)> =
+				q.build_query_as().fetch_optional_on(self.pool()).await?;
 			let Some((token_hash,)) = found else {
 				return Ok(false);
 			};

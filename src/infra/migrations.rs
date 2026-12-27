@@ -99,6 +99,15 @@ async fn is_current<C: Migrate>(migrator: &Migrator, connection: &mut C) -> bool
 /// Stop instances running an older version of this crate first: they cannot read users locked
 /// under the new schema, and a lockout they write during the upgrade can be lost on `MySQL`.
 ///
+/// This trusts the history of migrations and does not look at the schema. It does not notice a unique
+/// index or a foreign key that somebody has dropped since, and the rules that depend on it, such as
+/// one user for each name, are then gone without an error.
+///
+/// Foreign keys must also be enforced on every connection, as they are by default. Do not turn off
+/// `foreign_keys` (`SQLite`), `foreign_key_checks` (`MySQL`) or triggers (`session_replication_role` in
+/// `PostgreSQL`): deleting a user would leave the roles and logins behind, for whoever gets the same
+/// ID later.
+///
 /// On `SQLite` this takes the write lock only when a migration is pending, and then fails if
 /// another connection holds it for longer than the `busy_timeout`.
 ///

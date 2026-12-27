@@ -9,6 +9,7 @@ use crate::core::abstractions::repository::{Entity, Repository};
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};
 use crate::infra::helpers::sql_entity::{ColumnBinder, push_key, quote_list};
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn, TransactionConnection};
 
 /// Maximum bound parameters per statement, so large batches are split into chunks.
 fn max_bind_params<DB: Database>() -> usize {
@@ -255,6 +256,7 @@ where
 	DB: Dialect,
 	E: SqlEntity<DB> + for<'r> FromRow<'r, DB::Row>,
 	for<'c> &'c Pool<DB>: Executor<'c, Database = DB>,
+	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
 	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
 {
 	pub(crate) async fn find_one_by<'a, T>(
@@ -274,7 +276,7 @@ where
 		));
 		q.push_bind(value)
 			.build_query_as::<E>()
-			.fetch_optional(&self.pool)
+			.fetch_optional_on(&self.pool)
 			.await
 	}
 
@@ -318,15 +320,17 @@ where
 		if entities.len() <= rows_per_chunk {
 			// A single statement is atomic by itself.
 			let mut q = insert_statement(entities, suffix);
-			return Ok(q.build().execute(&self.pool).await?.rows_affected());
+			return Ok(q.build().execute_on(&self.pool).await?.rows_affected());
 		}
-		let mut tx = self.pool.begin().await?;
+		let mut connection = TransactionConnection::acquire(&self.pool).await?;
+		let mut tx = connection.begin().await?;
 		let mut affected = 0;
 		for chunk in entities.chunks(rows_per_chunk) {
 			let mut q = insert_statement(chunk, suffix);
 			affected += q.build().execute(&mut *tx).await?.rows_affected();
 		}
 		tx.commit().await?;
+		connection.release();
 		Ok(affected)
 	}
 }
@@ -351,7 +355,7 @@ where
 			DB::quote(E::TABLE),
 		));
 		push_key(&mut q, E::KEY_COLUMNS, id)?;
-		q.build_query_as::<E>().fetch_optional(&self.pool).await
+		q.build_query_as::<E>().fetch_optional_on(&self.pool).await
 	}
 
 	async fn exists(&self, id: &<E as Entity>::Id) -> Result<bool, Self::Error> {
@@ -360,7 +364,7 @@ where
 			DB::quote(E::TABLE)
 		));
 		push_key(&mut q, E::KEY_COLUMNS, id)?;
-		let (count,): (i64,) = q.build_query_as().fetch_one(&self.pool).await?;
+		let (count,): (i64,) = q.build_query_as().fetch_one_on(&self.pool).await?;
 		Ok(count > 0)
 	}
 
@@ -372,23 +376,26 @@ where
 			quote_list::<DB>(E::COLUMNS),
 		));
 		entity.bind_columns(&mut ColumnBinder::insert(&mut q));
-		q.push(")").build().execute(&self.pool).await?;
+		q.push(")").build().execute_on(&self.pool).await?;
 		Ok(())
 	}
 
 	async fn update(&self, entity: &E) -> Result<(), Self::Error> {
 		check_texts::<DB, E>(std::slice::from_ref(entity))?;
-		update_statement::<DB, E>(entity)?
-			.build()
-			.execute(&self.pool)
-			.await?;
-		Ok(())
+		let mut q = update_statement::<DB, E>(entity)?;
+		let found = q.build().execute_on(&self.pool).await?.rows_affected() > 0;
+		// MySQL counts only changed rows if the host turned `found_rows` off.
+		if found || self.exists(&entity.id()).await? {
+			Ok(())
+		} else {
+			Err(sqlx::Error::RowNotFound)
+		}
 	}
 
 	async fn delete(&self, id: &<E as Entity>::Id) -> Result<bool, Self::Error> {
 		let mut q = QueryBuilder::<DB>::new(format!("DELETE FROM {} WHERE ", DB::quote(E::TABLE)));
 		push_key(&mut q, E::KEY_COLUMNS, id)?;
-		let result = q.build().execute(&self.pool).await?;
+		let result = q.build().execute_on(&self.pool).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -433,13 +440,15 @@ where
 			return Ok(0);
 		}
 		check_texts::<DB, E>(entities)?;
-		let mut tx = self.pool.begin().await?;
+		let mut connection = TransactionConnection::acquire(&self.pool).await?;
+		let mut tx = connection.begin().await?;
 		let mut affected = 0;
 		for entity in entities {
 			let mut q = update_statement::<DB, E>(entity)?;
 			affected += q.build().execute(&mut *tx).await?.rows_affected();
 		}
 		tx.commit().await?;
+		connection.release();
 		Ok(affected)
 	}
 
@@ -447,7 +456,8 @@ where
 		if ids.is_empty() {
 			return Ok(0); // "IN ()" is invalid SQL
 		}
-		let mut tx = self.pool.begin().await?;
+		let mut connection = TransactionConnection::acquire(&self.pool).await?;
+		let mut tx = connection.begin().await?;
 		let mut affected = 0;
 		for chunk in ids.chunks(MAX_KEYS_PER_STATEMENT) {
 			let mut q =
@@ -460,6 +470,7 @@ where
 			affected += q.build().execute(&mut *tx).await?.rows_affected();
 		}
 		tx.commit().await?;
+		connection.release();
 		Ok(affected)
 	}
 
@@ -476,7 +487,7 @@ where
 		let (total,): (i64,) =
 			QueryBuilder::<DB>::new(format!("SELECT COUNT(*) FROM {}", DB::quote(E::TABLE)))
 				.build_query_as::<(i64,)>()
-				.fetch_one(&self.pool)
+				.fetch_one_on(&self.pool)
 				.await?;
 
 		// LIMIT/OFFSET are u64 values, so formatting them into the SQL cannot inject anything.
@@ -489,7 +500,7 @@ where
 			request.offset(),
 		))
 		.build_query_as::<E>()
-		.fetch_all(&self.pool)
+		.fetch_all_on(&self.pool)
 		.await?;
 
 		Ok(Page::new(items, u64::try_from(total).unwrap_or(0), request))

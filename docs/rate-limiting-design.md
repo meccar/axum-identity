@@ -93,10 +93,10 @@ Suggestions to tune with real traffic. No source prescribes these numbers.
 | Password reset request | - | 3 per hour | 20 per hour |
 | Password reset use | - | - | 20 per hour |
 | Email confirmation | - | - | 20 per hour |
-| Email change in a session | - | 10 per hour, by user ID | - |
+| Email change in a session | - | 10 per hour, by user ID | 60 per hour |
 | Second factor | - | Exact limits in the database | 30 per 5 minutes |
 | External start and callback (W-15) | - | - | 60 per 5 minutes |
-| Password change | - | Exact limit [in the session](session-security-design.md#fresh-proof), and 10 per hour by user ID | - |
+| Password change | - | Exact limit [in the session](session-security-design.md#fresh-proof), and 10 per hour by session ID | 60 per hour |
 
 - The order is address, then pair, then account. One address alone therefore uses up at most a fifth of an account's limit.
 - A **password reset request** over the account limit gets the usual 202 and sends no mail.
@@ -107,7 +107,7 @@ Suggestions to tune with real traffic. No source prescribes these numbers.
 
 - The middleware `web::limit::client_address` works out the address: the connection's. Only if that is a listed proxy, `X-Forwarded-For` is read **from the right**, and the first address that is not a listed proxy counts. Everything to its left can be forged.
 - Without an address, because the server was not told to pass it on, every request gets 500. A limit that silently does nothing would be worse.
-- The middleware `limit_address` applies address limits by route.
+- The middleware `limit_address` applies address limits by route. For `PasswordChange` and `EmailChange` it counts only requests with a session, and answers 401 to others. Strangers at the same address could otherwise use the limit up. It has to be inside `authenticate_with` for that, and the wrong order lets nobody through.
 - Account limits need the request body, so the handler calls `ActionLimits::acquire_account` **before** `authenticate`. [`examples/browser_app.rs`](../examples/browser_app.rs) shows it.
 - The managers do not limit by themselves. They do not know the address, and a hidden limit would surprise hosts that have one.
 

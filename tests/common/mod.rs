@@ -236,6 +236,27 @@ where
 	}
 }
 
+/// Drops the future when it has had to wait `waits` times. Returns whether it finished before that.
+#[allow(dead_code)] // Not every test binary needs it
+pub(crate) async fn give_up_after<F: Future>(waits: usize, future: F) -> bool {
+	let mut future = std::pin::pin!(future);
+	let mut waited = 0;
+	std::future::poll_fn(|cx| {
+		if waited == waits {
+			return std::task::Poll::Ready(false);
+		}
+		if future.as_mut().poll(cx).is_ready() {
+			return std::task::Poll::Ready(true);
+		}
+		waited += 1;
+		if waited == waits {
+			return std::task::Poll::Ready(false);
+		}
+		std::task::Poll::Pending
+	})
+	.await
+}
+
 /// Unwraps the database for a test, or ends the test when the backend is not available.
 macro_rules! db {
 	($source:expr) => {

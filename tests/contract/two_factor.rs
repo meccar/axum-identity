@@ -7,7 +7,7 @@ use axum_identity::core::abstractions::two_factor_store::{
 };
 use axum_identity::infra::security::totp::{code_at, step_at};
 use axum_identity::{
-	AuthMethod, Enrollment, IdentityError, IdentityOptions, SecondFactor, SecretKeyError,
+	AuthMethod, Enrollment, IdentityError, IdentityOptions, Policy, SecondFactor, SecretKeyError,
 	SecretKeys, SecretProtector, SecretToken, SessionAuthenticator, SessionInfo, SessionStart,
 	SignInResult, TIdentityManager, TwoFactorFailure, TwoFactorManager, UserAccount,
 };
@@ -30,7 +30,7 @@ fn with_keys(sign_in: &SignIn, keys: SecretKeys) -> TwoFactor {
 	TwoFactorManager::new(sign_in.clone(), keys, "Test App")
 }
 
-fn two_factor(sign_in: &SignIn) -> TwoFactor {
+pub(super) fn two_factor(sign_in: &SignIn) -> TwoFactor {
 	with_keys(sign_in, SecretKeys::new("a", &key(1)).unwrap())
 }
 
@@ -40,14 +40,14 @@ fn now() -> i64 {
 }
 
 /// What a user has at home.
-struct Device {
+pub(super) struct Device {
 	secret: Vec<u8>,
-	recovery_codes: Vec<SecretToken>,
+	pub(super) recovery_codes: Vec<SecretToken>,
 }
 
 impl Device {
 	/// Reads the secret as an app does.
-	fn new(enrollment: &Enrollment) -> Self {
+	pub(super) fn new(enrollment: &Enrollment) -> Self {
 		let mut secret = Vec::new();
 		let (mut bits, mut count) = (0_u32, 0);
 		for c in enrollment.secret.expose().bytes() {
@@ -70,7 +70,7 @@ impl Device {
 		}
 	}
 
-	fn code(&self) -> String {
+	pub(super) fn code(&self) -> String {
 		code_at(&self.secret, step_at(now()))
 	}
 
@@ -118,7 +118,7 @@ async fn start(sign_in: &SignIn, user: &UserAccount<String>) -> SecretToken {
 }
 
 /// Registers a user, turns two-factor on, and returns the session too.
-async fn enroll(
+pub(super) async fn enroll(
 	db: &TestDb,
 	sign_in: &SignIn,
 	name: &str,
@@ -143,10 +143,10 @@ async fn reload(sign_in: &SignIn, user: &UserAccount<String>) -> UserAccount<Str
 }
 
 /// The first step of a sign-in.
-async fn challenge(sign_in: &SignIn, name: &str) -> SecretToken {
+pub(super) async fn challenge(sign_in: &SignIn, name: &str) -> SecretToken {
 	let attempt = sign_in.authenticate(name, PASSWORD, true).await.unwrap();
 	assert_eq!(attempt.result, SignInResult::RequiresTwoFactor);
-	let user = attempt.user.unwrap();
+	let user = attempt.needs_second_factor.unwrap();
 	two_factor(sign_in).start_challenge(&user).await.unwrap()
 }
 
@@ -302,7 +302,9 @@ async fn a_challenge_ends_with_time_and_with_every_change_of_the_user() {
 	refused(&token, "new password").await;
 	let two_factor = two_factor(&sign_in);
 	assert_error!(
-		two_factor.start_challenge(&attempt.user.unwrap()).await,
+		two_factor
+			.start_challenge(&attempt.needs_second_factor.unwrap())
+			.await,
 		IdentityError::SecurityStampMismatch
 	);
 	users.set_password(&mut alice, PASSWORD).await.unwrap();
@@ -1432,4 +1434,462 @@ async fn signing_out_everywhere_ends_a_pending_second_step() {
 			.await
 			.is_ok()
 	);
+}
+
+/// RT-201: a stolen session and the password are not enough to shut the owner out.
+#[tokio::test]
+async fn a_new_password_in_a_session_takes_the_second_factor_too() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let two_factor = two_factor(&sign_in);
+	let (alice, device, stolen) = enroll(&db, &sign_in, "alice").await;
+	run(&db, "UPDATE security_tokens SET authenticated_at = 0").await;
+	let pending = challenge(&sign_in, "alice").await;
+	let owner = complete(&sign_in, &pending, SecondFactor::Code(&device.code())).await;
+	let owner = owner.unwrap();
+
+	let change = async |session: &SecretToken, current: &str| {
+		sign_in
+			.change_password(session.expose(), current, OTHER_PASSWORD)
+			.await
+	};
+	// Refused before the password is looked at, so the answer says nothing about it.
+	for password in [PASSWORD, "wrong", PASSWORD, "wrong", "wrong", "wrong"] {
+		assert_error!(
+			change(&stolen, password).await,
+			IdentityError::ProofRequired
+		);
+	}
+	let fresh = sign_in.confirm_password(stolen.expose(), PASSWORD).await;
+	let fresh = fresh.unwrap();
+	assert_error!(change(&fresh, PASSWORD).await, IdentityError::ProofRequired);
+	assert!(is_live(&sign_in, &owner).await);
+	assert_eq!(
+		reload(&sign_in, &alice).await.password_hash,
+		alice.password_hash
+	);
+
+	// A sign-in with both factors a moment ago is enough, but the current password still counts.
+	for _ in 0..4 {
+		assert_error!(
+			change(&owner, "wrong").await,
+			IdentityError::PasswordMismatch
+		);
+	}
+	let owner = change(&owner, PASSWORD).await.unwrap();
+	assert!(is_live(&sign_in, &owner).await && !is_live(&sign_in, &fresh).await);
+
+	// Later, `confirm_identity` gives the proof. A lost authenticator is no obstacle.
+	run(&db, "UPDATE security_tokens SET authenticated_at = 0").await;
+	let back = async |session: &SecretToken| {
+		sign_in
+			.change_password(session.expose(), OTHER_PASSWORD, PASSWORD)
+			.await
+	};
+	assert_error!(back(&owner).await, IdentityError::ProofRequired);
+	let recovery = SecondFactor::RecoveryCode(device.recovery_codes[0].expose());
+	let owner = two_factor
+		.confirm_identity(owner.expose(), OTHER_PASSWORD, recovery)
+		.await
+		.unwrap();
+	let owner = back(&owner).await.unwrap();
+	assert!(is_live(&sign_in, &owner).await);
+}
+
+/// RT-203: the policy for a route decides like the manager. `authenticated_within` does not.
+#[tokio::test]
+async fn a_policy_asks_for_the_second_factor_as_the_manager_does() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (_, device, both) = enroll(&db, &sign_in, "alice").await;
+	let bob = register(&sign_in, "bob").await;
+	let bobs = start(&sign_in, &bob).await;
+	let limit = std::time::Duration::from_secs(300);
+	let recent = Policy::<String>::recently_authenticated(limit);
+	let agree = async |token: &SecretToken, expected: bool| {
+		let user = sign_in.authenticate_session(token.expose()).await.unwrap();
+		assert_eq!(recent.allows(&user.unwrap()), expected);
+		let user = sign_in.find_recently_authenticated_user(token.expose());
+		assert_eq!(user.await.is_ok(), expected);
+	};
+	agree(&both, true).await;
+	agree(&bobs, true).await;
+	let password = sign_in.confirm_password(both.expose(), PASSWORD).await;
+	let password = password.unwrap();
+	agree(&password, false).await;
+	let user = sign_in.authenticate_session(password.expose()).await;
+	let user = user.unwrap().unwrap();
+	assert!(user.two_factor_enabled());
+	assert!(Policy::authenticated_within(limit).allows(&user));
+	let code = device.code();
+	let both = two_factor(&sign_in)
+		.confirm_identity(password.expose(), PASSWORD, SecondFactor::Code(&code))
+		.await
+		.unwrap();
+	agree(&both, true).await;
+	age(&db).await;
+	agree(&both, false).await;
+	agree(&bobs, false).await;
+}
+
+/// RT-204: whatever ends the session in which an enrollment was begun ends the enrollment.
+#[tokio::test]
+async fn an_enrollment_ends_with_the_session_that_began_it() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let two_factor = two_factor(&sign_in);
+	for how in ["everywhere", "by-id", "sign-out", "password", "nothing"] {
+		let (mut alice, device, stolen) = enroll(&db, &sign_in, how).await;
+		let code = device.code();
+		let current = Some(SecondFactor::Code(&code));
+		let begun = two_factor.begin_enrollment(stolen.expose(), current).await;
+		let planted = Device::new(&begun.unwrap());
+		let users = sign_in.identity_manager();
+		match how {
+			"everywhere" => drop(sign_in.revoke_sessions(&alice.id).await.unwrap()),
+			"by-id" => {
+				let id = info(&sign_in, &stolen).await.unwrap();
+				let ended = sign_in.revoke_session_by_id(&alice.id, id.id().unwrap());
+				assert!(ended.await.unwrap());
+			}
+			"sign-out" => assert!(sign_in.revoke_session(stolen.expose()).await.unwrap()),
+			"password" => users.set_password(&mut alice, PASSWORD).await.unwrap(),
+			_ => {}
+		}
+		let pending = challenge(&sign_in, how).await;
+		let recovery = SecondFactor::RecoveryCode(device.recovery_codes[0].expose());
+		let session = complete(&sign_in, &pending, recovery).await.unwrap();
+		let confirmed = two_factor
+			.confirm_enrollment(session.expose(), &planted.code())
+			.await;
+		assert_error!(confirmed, IdentityError::TwoFactorNotSetUp);
+		// The old device still works, and the refusal counted nothing.
+		assert!(is_live(&sign_in, &session).await);
+		forget_step(&db).await;
+		let pending = challenge(&sign_in, how).await;
+		complete(&sign_in, &pending, SecondFactor::Code(&device.code()))
+			.await
+			.unwrap();
+	}
+}
+
+/// The session keeps its ID through a new password, but whoever had the old token has lost it.
+#[tokio::test]
+async fn an_enrollment_ends_with_a_new_password_in_the_same_session() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let two_factor = two_factor(&sign_in);
+	let alice = register(&sign_in, "alice").await;
+	let session = start(&sign_in, &alice).await;
+	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let planted = Device::new(&begun.unwrap());
+	let session = sign_in
+		.change_password(session.expose(), PASSWORD, OTHER_PASSWORD)
+		.await
+		.unwrap();
+	assert_error!(
+		two_factor
+			.confirm_enrollment(session.expose(), &planted.code())
+			.await,
+		IdentityError::TwoFactorNotSetUp
+	);
+	// A new token for the same session changes nothing: the user may have to prove who they are.
+	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let device = Device::new(&begun.unwrap());
+	let session = sign_in
+		.confirm_password(session.expose(), OTHER_PASSWORD)
+		.await
+		.unwrap();
+	let enabled = two_factor
+		.confirm_enrollment(session.expose(), &device.code())
+		.await
+		.unwrap();
+	forget_step(&db).await;
+	let proof = two_factor
+		.confirm_identity(
+			enabled.session.expose(),
+			OTHER_PASSWORD,
+			SecondFactor::Code(&device.code()),
+		)
+		.await;
+	assert!(proof.is_ok(), "{proof:?}");
+}
+
+/// RT-205: a host with sessions of its own that looks only at `user` must not skip the second step.
+#[tokio::test]
+async fn only_a_finished_sign_in_hands_out_the_user() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (_, device, _) = enroll(&db, &sign_in, "alice").await;
+	let attempt = sign_in.authenticate("alice", PASSWORD, true).await.unwrap();
+	assert_eq!(attempt.result, SignInResult::RequiresTwoFactor);
+	assert!(attempt.user.is_none());
+	let user = attempt.needs_second_factor.unwrap();
+	assert!(
+		format!("{:?}", sign_in.authenticate("alice", PASSWORD, true).await).contains(&user.id)
+	);
+
+	// The same in the second step: a wrong code gives somebody to write to, but nobody to sign in.
+	let two_factor = two_factor(&sign_in);
+	let pending = two_factor.start_challenge(&user).await.unwrap();
+	let wrong = device.wrong();
+	let refused = two_factor
+		.complete_sign_in(pending.expose(), SecondFactor::Code(&wrong), false)
+		.await
+		.unwrap();
+	assert!(refused.session.is_none() && refused.user.is_none());
+	assert_eq!(refused.refused_user.as_ref().unwrap().id, user.id);
+	assert!(format!("{refused:?}").contains(&user.id));
+	let accepted = two_factor
+		.complete_sign_in(pending.expose(), SecondFactor::Code(&device.code()), false)
+		.await
+		.unwrap();
+	assert!(accepted.session.is_some() && accepted.refused_user.is_none());
+	assert_eq!(accepted.user.unwrap().id, user.id);
+}
+
+/// RT-207: someone with the password can go on trying codes in one session. What stops them are the
+/// limits of the authenticator.
+#[tokio::test]
+async fn a_right_password_starts_the_count_of_the_session_again_but_not_that_of_the_authenticator()
+{
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (alice, device, mut session) = enroll(&db, &sign_in, "alice").await;
+	let two_factor = two_factor(&sign_in);
+	let wrong = device.wrong();
+	for tried in 1..=8 {
+		let factor = SecondFactor::Code(&wrong);
+		let result = two_factor
+			.confirm_identity(session.expose(), PASSWORD, factor)
+			.await;
+		assert_error!(result, IdentityError::InvalidCode);
+		if tried == 4 {
+			let renewed = sign_in.confirm_password(session.expose(), PASSWORD).await;
+			session = renewed.unwrap();
+		}
+		let status = two_factor.status(&alice.id).await.unwrap();
+		assert_eq!(status.paused_until.is_some(), tried >= 5, "{tried}");
+	}
+	// Eight wrong ones, and the session is alive, but the right code is refused too.
+	assert!(is_live(&sign_in, &session).await);
+	let code = device.code();
+	let result = two_factor
+		.confirm_identity(session.expose(), PASSWORD, SecondFactor::Code(&code))
+		.await;
+	assert_error!(result, IdentityError::InvalidCode);
+}
+
+/// RT-601: someone who knows only the password pauses or disables the authenticator with wrong codes.
+/// The owner must not lose the session over right codes that nobody looked at.
+#[tokio::test]
+async fn a_code_that_was_not_checked_does_not_count_in_the_session() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (alice, device, mut session) = enroll(&db, &sign_in, "alice").await;
+	let two_factor = two_factor(&sign_in);
+	let confirm = async |session: &SecretToken, password: &str, factor| {
+		two_factor
+			.confirm_identity(session.expose(), password, factor)
+			.await
+	};
+	let change = async |session: &SecretToken| {
+		sign_in
+			.change_password(session.expose(), PASSWORD, OTHER_PASSWORD)
+			.await
+	};
+	let (code, wrong) = (device.code(), device.wrong());
+	let (code, wrong) = (SecondFactor::Code(&code), SecondFactor::Code(&wrong));
+	for state in ["paused", "disabled"] {
+		if state == "paused" {
+			let stranger = challenge(&sign_in, "alice").await;
+			for _ in 0..5 {
+				complete(&sign_in, &stranger, wrong).await.unwrap_err();
+			}
+		} else {
+			run(
+				&db,
+				"UPDATE user_totp SET failed_count = 100, retry_after = NULL",
+			)
+			.await;
+		}
+		age(&db).await;
+		// Right or wrong, the code gets the same answer, so there is nothing to learn from it either.
+		for i in 0..12 {
+			let factor = if i % 3 == 0 { wrong } else { code };
+			assert_error!(
+				confirm(&session, PASSWORD, factor).await,
+				IdentityError::InvalidCode
+			);
+		}
+		assert!(is_live(&sign_in, &session).await, "{state}");
+		let counted =
+			"SELECT COUNT(*) FROM security_tokens WHERE attempts > 0 AND purpose = 'session'";
+		assert_eq!(number(&db, counted).await, 0, "{state}");
+		assert_error!(change(&session).await, IdentityError::ProofRequired);
+		// What the documentation tells to offer.
+		let status = two_factor.status(&alice.id).await.unwrap();
+		assert_eq!(status.paused_until.is_some(), state == "paused");
+		assert_eq!(status.authenticator, state == "paused");
+		let recovery = &device.recovery_codes[usize::from(state == "paused")];
+		let recovery = SecondFactor::RecoveryCode(recovery.expose());
+		session = confirm(&session, PASSWORD, recovery).await.unwrap();
+	}
+	// Wrong passwords and wrong recovery codes still count, also now.
+	let pending = challenge(&sign_in, "alice").await;
+	let recovery = SecondFactor::RecoveryCode(device.recovery_codes[2].expose());
+	let other = complete(&sign_in, &pending, recovery).await.unwrap();
+	for (session, password, factor) in [
+		(&session, "wrong", code),
+		(&other, PASSWORD, SecondFactor::RecoveryCode("wrong")),
+	] {
+		for i in 0..5 {
+			assert!(is_live(&sign_in, session).await, "{i}");
+			// In between, one that does not count must not take back one that does.
+			assert_error!(
+				confirm(session, PASSWORD, code).await,
+				IdentityError::InvalidCode
+			);
+			assert!(confirm(session, password, factor).await.is_err());
+		}
+		assert!(!is_live(&sign_in, session).await);
+	}
+}
+
+/// RT-604: sessions of a version without IDs cannot be told apart, so none of them can enroll.
+#[tokio::test]
+async fn a_session_without_an_id_cannot_set_up_an_authenticator() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let two_factor = two_factor(&sign_in);
+	let alice = register(&sign_in, "alice").await;
+	let session = start(&sign_in, &alice).await;
+	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let device = Device::new(&begun.unwrap());
+	let (_, bobs, bobs_session) = enroll(&db, &sign_in, "bob").await;
+	run(&db, "UPDATE security_tokens SET session_id = NULL").await;
+	assert_error!(
+		two_factor.begin_enrollment(session.expose(), None).await,
+		IdentityError::InvalidToken
+	);
+	assert_error!(
+		two_factor
+			.confirm_enrollment(session.expose(), &device.code())
+			.await,
+		IdentityError::InvalidToken
+	);
+	// Refused before the recovery code is used up.
+	let current = SecondFactor::RecoveryCode(bobs.recovery_codes[0].expose());
+	let result = two_factor
+		.begin_enrollment(bobs_session.expose(), Some(current))
+		.await;
+	assert_error!(result, IdentityError::InvalidToken);
+	let used = "SELECT COUNT(*) FROM user_recovery_codes WHERE used_at IS NOT NULL";
+	assert_eq!(number(&db, used).await, 0);
+	// A new sign-in is all it takes.
+	let session = start(&sign_in, &alice).await;
+	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let device = Device::new(&begun.unwrap());
+	let enabled = two_factor
+		.confirm_enrollment(session.expose(), &device.code())
+		.await;
+	assert!(enabled.is_ok(), "{enabled:?}");
+}
+
+/// RT-603, RT-704: a secret that a host has stored itself, or an older version.
+#[tokio::test]
+async fn a_stored_secret_of_any_length_works() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (alice, _, mut session) = enroll(&db, &sign_in, "alice").await;
+	let two_factor = two_factor(&sign_in);
+	let keys = SecretKeys::new("a", &key(1)).unwrap();
+	let context = format!("axum-identity totp {}", alice.id);
+	for len in [10, 16, 20, 32, 64] {
+		let secret: Vec<u8> = (1..=len).collect();
+		let stored = keys.protect(context.as_bytes(), &secret).await.unwrap();
+		run(&db, format!("UPDATE user_totp SET secret = '{stored}'")).await;
+		forget_step(&db).await;
+		let code = code_at(&secret, step_at(now()));
+		session = two_factor
+			.confirm_identity(session.expose(), PASSWORD, SecondFactor::Code(&code))
+			.await
+			.unwrap_or_else(|error| panic!("{len} bytes: {error}"));
+	}
+}
+
+/// RT-203, RT-209: at every age and with every method, not only for the usual sessions.
+#[tokio::test]
+async fn policy_and_manager_agree_about_every_session() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let bob = register(&sign_in, "bob").await;
+	let session = start(&sign_in, &bob).await;
+	let policy = Policy::<String>::recently_authenticated(std::time::Duration::from_secs(300));
+	let mut allowed = Vec::new();
+	for on in ["FALSE", "TRUE"] {
+		run(
+			&db,
+			format!("UPDATE user_accounts SET two_factor_enabled = {on}"),
+		)
+		.await;
+		for (when, at) in [
+			("unknown", "NULL".to_owned()),
+			("ever", "0".into()),
+			("never", i64::MAX.to_string()),
+			("ahead", (now() + 40).to_string()),
+			("too far ahead", (now() + 90).to_string()),
+			("recent", (now() - 200).to_string()),
+			("old", (now() - 330).to_string()),
+		] {
+			for methods in ["NULL", "''", "'pwd'", "'pwd mfa'", "'mfax pwd'"] {
+				let sql = format!(
+					"UPDATE security_tokens SET authenticated_at = {at}, auth_methods = {methods}"
+				);
+				run(&db, sql).await;
+				let user = sign_in.authenticate_session(session.expose()).await;
+				let by_policy = policy.allows(&user.unwrap().unwrap());
+				let user = sign_in.find_recently_authenticated_user(session.expose());
+				let by_manager = user.await.is_ok();
+				assert_eq!(by_policy, by_manager, "{on} {when} {methods}");
+				if by_manager {
+					allowed.push((on, when, methods));
+				}
+			}
+		}
+	}
+	allowed.retain(|(on, ..)| *on == "TRUE");
+	let expected = [
+		("TRUE", "ahead", "'pwd mfa'"),
+		("TRUE", "recent", "'pwd mfa'"),
+	];
+	assert_eq!(allowed, expected);
+}
+
+/// RT-201: `change_password` has read the user when two-factor is turned on in another session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_new_password_and_turning_two_factor_on_do_not_mix() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let two_factor = two_factor(&sign_in);
+	for round in 0..20_u64 {
+		let user = register(&sign_in, &format!("user{round}")).await;
+		let (session, other) = (start(&sign_in, &user).await, start(&sign_in, &user).await);
+		let begun = two_factor.begin_enrollment(session.expose(), None).await;
+		let code = Device::new(&begun.unwrap()).code();
+		let changing = tokio::spawn({
+			let sign_in = sign_in.clone();
+			async move {
+				sign_in
+					.change_password(other.expose(), PASSWORD, OTHER_PASSWORD)
+					.await
+			}
+		});
+		tokio::time::sleep(std::time::Duration::from_micros(round * 150)).await;
+		let enabled = two_factor.confirm_enrollment(session.expose(), &code).await;
+		let changed = changing.await.unwrap();
+		assert_ne!(enabled.is_ok(), changed.is_ok(), "{enabled:?} {changed:?}");
+		let user = reload(&sign_in, &user).await;
+		assert_eq!(user.two_factor_enabled, enabled.is_ok());
+	}
 }

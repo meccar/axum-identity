@@ -11,7 +11,7 @@ Cookies for browsers, on top of the sessions that exist. **Implemented** with mi
 | A session is valid only while its `security_stamp` equals the user's, checked in one query | Verified |
 | Absolute expiry: `session_lifetime_secs`, 8 hours by default | Verified |
 | `authenticate`, `authorize`, `AuthenticatedUser`, `BearerToken` for the `Authorization` header | Verified |
-| `is_persistent` in `TSignInManager::sign_in` | Ignored |
+| `is_persistent` in `TSignInManager::sign_in` | Was ignored, and is gone |
 
 ## What is left
 
@@ -20,7 +20,7 @@ Cookies for browsers, on top of the sessions that exist. **Implemented** with mi
 | Session-bound methods for linked logins | W-15 |
 | Changing the user name or phone number still ends the current session too | - |
 | A session does not say whether it is persistent. After a new token, the host has to work it out from the length of the session, as `examples/browser_app.rs` does | - |
-| Revoking all sessions while one of them is in use can end in a deadlock error on MySQL, for either request. Trying again is safe | - |
+| Revoking sessions while one of them is in use can end the other request with a deadlock error on MySQL or PostgreSQL. Trying again is safe. The revocation repeats itself | - |
 
 ## Security requirements
 
@@ -78,7 +78,8 @@ Some actions need more than a session, because a session can be stolen: changing
 
 - The proof must be at most 5 minutes old. `authenticated_at` and `auth_methods` say when and how the user last proved their identity. Proving it again **replaces** both. Adding to the old methods would make a password look like a fresh second factor.
 - With two-factor on, the proof must include it: `TwoFactorManager::confirm_identity`. The two-factor settings themselves need a fresh proof and a code in the call. They give the session a new token, but the time of the proof stays.
-- `change_email` checks this. For a sensitive action without a method of its own, the host calls `find_recently_authenticated_user` instead of `find_session_user`.
+- A proof dated more than a minute in the future does not count. A minute leaves room for servers whose clocks differ.
+- `change_email` and `generate_email_change_token` check this, and `change_password` if two-factor is on. For a sensitive action without a method of its own, the host calls `find_recently_authenticated_user` instead of `find_session_user`, or puts `Policy::recently_authenticated` on the route.
 - The limit is `TokenOptions::fresh_proof_secs`.
 - A user without a password proves their identity at the provider. The request says `max_age=0`, and the `auth_time` in the ID token must be fresh. Otherwise the provider may answer from an old sign-in without asking.
 - Wrong passwords inside a session count in `attempts` of that session, before the check. The fifth ends the session.
@@ -132,7 +133,7 @@ flowchart TD
 
 ### Sign-out and revocation
 
-- Sign-out is a `POST`: it deletes the row, then clears the cookie. If the database fails, the answer is a 500 and the user is told that the session may still be open.
+- Sign-out is a `POST`: it deletes the row, then clears the cookie. If the database fails, the answer is a 500 and the user is told that the session may still be open. If the token has no session any more, someone may have given the session another one: the example answers 401 and says so.
 - `revoke_session_by_id` looks up the token hash and deletes by it, because another condition can deadlock on MySQL. If the session gets a new token in between, it looks again.
 - `list_sessions(user_id)` returns at most 1000 sessions, with their ID, start, methods and, with an idle limit, the last use. Never a hash. `revoke_session_by_id(user_id, session_id)` checks the owner in the same statement.
 
@@ -188,7 +189,7 @@ Over HTTP: exact cookie attributes, two cookies, header and cookie together, a t
 - [x] A session ends after the idle time and at the absolute limit, whichever comes first, and nothing revives it.
 - [x] The token after sign-in, password change and fresh proof differs from the one before, and the old one gets 401. The same holds for the second factor.
 - [x] Five wrong passwords inside a session end it, without a rate limiter.
-- [x] A sensitive action without a fresh proof is refused by the manager, not only by the example. So far that is `change_email`; `change_password` asks for the password itself.
+- [x] A sensitive action without a fresh proof is refused by the manager, not only by the example. That is a change of the address, and with two-factor on of the password. Without two-factor, `change_password` asks for the password itself.
 - [x] A user can list and end their own sessions, and not those of others.
 - [x] All existing session tests pass unchanged.
 

@@ -75,6 +75,10 @@ impl SessionStart {
 	}
 }
 
+/// How far ahead the clock of another server may be, in seconds. A proof from later than that is none:
+/// a clock that was wrong for a moment would make it last for as long.
+const CLOCK_DIFFERENCE: i64 = 60;
+
 /// Details of a session. None of them can be used to sign in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionInfo {
@@ -133,7 +137,8 @@ impl SessionInfo {
 		self.methods.as_deref()
 	}
 
-	/// Whether the user proved who they are at most `limit` ago. Unknown is not recent.
+	/// Whether the user proved who they are at most `limit` ago, in whatever way: with two-factor on, a
+	/// password alone counts too. Unknown is not recent, and neither is a time more than a minute ahead.
 	#[must_use]
 	pub fn authenticated_within(&self, limit: Duration) -> bool {
 		let now = SystemTime::now().duration_since(UNIX_EPOCH);
@@ -141,8 +146,17 @@ impl SessionInfo {
 			i64::try_from(now.as_secs()).unwrap_or(i64::MAX)
 		});
 		let limit = i64::try_from(limit.as_secs()).unwrap_or(i64::MAX);
-		self.authenticated_at
-			.is_some_and(|at| now.saturating_sub(at) <= limit)
+		self.authenticated_at.is_some_and(|at| {
+			at.saturating_sub(now) <= CLOCK_DIFFERENCE && now.saturating_sub(at) <= limit
+		})
+	}
+
+	/// Whether the user proved who they are at most `limit` ago, with a second factor if they have one.
+	pub(crate) fn is_fresh_proof(&self, two_factor_enabled: bool, limit: Duration) -> bool {
+		let second_factor = self
+			.methods()
+			.is_some_and(|methods| methods.contains(&AuthMethod::SecondFactor));
+		self.authenticated_within(limit) && (second_factor || !two_factor_enabled)
 	}
 
 	/// When the user signed in, in seconds since the Unix epoch. Known only in

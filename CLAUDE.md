@@ -16,8 +16,6 @@ PostgreSQL and MySQL tests **pass without running** (they print `NOT RUN`) unles
 TEST_POSTGRES_URL=postgres://... TEST_MYSQL_URL=mysql://... make test-databases
 ```
 
-The Docker targets in `makefile` refer to `docker/compose.yml`, which does not exist.
-
 ## Layout
 
 | Path | Contents |
@@ -30,6 +28,7 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 | `src/web` | Session middleware (bearer and cookie), CSRF check, rate limit layers, extractors, `authorize`, `IntoResponse` for `IdentityError` (feature `web`) |
 | `migrations/{sqlite,postgres,mysql}` | One schema per backend, kept in step |
 | `tests/contract` | Behaviour every backend must share, compiled into each `tests/<backend>.rs` |
+| `performance` | Benchmarks: a crate of its own, not published. Neither `make verify` nor CI builds it, so build it after changing the API |
 
 ## Conventions
 
@@ -56,23 +55,29 @@ The Docker targets in `makefile` refer to `docker/compose.yml`, which does not e
 - A refused sign-in must not show why: unknown user, wrong password and lockout give the same `SignInResult` after one hash and the same statements. The reason goes in `SignInAttempt::failure`. `NotAllowed` confirms a password, so it needs `complete_sign_in` too.
 - Hash only through `HashingPool` (the `_async` methods), never on an async thread or while holding a connection. Pass `IdentityError::Busy` on at once: count nothing, and treat known and unknown users alike.
 - Tokens are issued with `issue_token` and a `TokenPurpose`, sessions with `SessionStore::issue_session`, and only their hash is stored. A statement that extends or renews a session must check itself that it is live (`push_token`) and never revive it. A change to user and session locks the user first (`update_user_and_session`). Clear `attempts` only together with a new token. An unknown sign-in time or method stays `NULL`. A credential is checked and used up in one statement. Whatever should end sessions and pending resets rotates `security_stamp`.
-- An address becomes confirmed only through `SecurityTokenStore::confirm_contact` or a `*_without_proof` method. `create` and `update` refuse the flags. A new address, phone number or user name renews `security_stamp`.
+- An address becomes confirmed only through `SecurityTokenStore::confirm_contact`, `SessionStore::confirm_email_in_session` or a `*_without_proof` method. `create` and `update` refuse the flags. A new address, phone number or user name renews `security_stamp`.
+- What is begun in a session and finished later ends with that session: bind it to the session ID, and check in the statement or transaction that finishes it that the session is live (`confirm_email_in_session`). Refuse sessions without an ID. Deleting the pending row at sign-out is not enough: it can be inserted afterwards.
+- A request with a session costs one statement (`find_authorized_session`), and nothing is cached: `tests/statements.rs`. Keep its conditions the same as those of `find_session`.
+- In a join, bind texts with `push_value`: otherwise SQLite prepares the statement again each time, behind a lock of the whole process.
 - Delete tokens by `token_hash`. On MySQL, a condition on another column also locks live tokens, and deadlocks.
-- Rules for passwords belong in `validate_password`, for new passwords only, never in sign-in. A hasher that cannot take some input says so in `check_input`, and `imitate` has to cope with it, or it tells who exists.
+- Rules for passwords belong in `validate_password`, for new passwords only, never in sign-in. A hasher that cannot take some input says so in `check_input`, and `imitate` has to cope with it, or it tells who exists. A stored hash it cannot read is an error, never `Failed`; only `verify_or_pretend` hides it, and makes up for the time.
 - `SuccessRehashNeeded` only if the new hash is stronger. Tests use `FastHasher` from `tests/common`, because `Argon2PasswordHasher::new` refuses weak settings.
 - Cookies work only through `authenticate_with`, which checks the origin **before** the session, signed in or not. Only the scheme `Bearer` is exempt. A token in a cookie never bypasses it, and a missing or ambiguous header refuses.
-- A rate limit is asked before looking for a user or hashing, with the name as typed in. No credential may rely on one.
-- A second factor is checked only in `TwoFactorManager::check_factor`: count first, then compare, then use up the code in one statement. Only that may put `AuthMethod::SecondFactor` into a session, and no public method may take a host's word for it. `create` and `update` refuse a changed `two_factor_enabled`.
+- A rate limit is asked before looking for a user or hashing, with the name as typed in. No credential may rely on one. Limit what only signed-in users do by user or session ID: strangers at the same address must not be able to use the limit up, so `limit_address` counts only requests with a session there.
+- A second factor is checked only in `TwoFactorManager::check_factor`: count first, then compare, then use up the code in one statement. A code that it did not compare, because of a pause, does not count in the session. Only that method may put `AuthMethod::SecondFactor` into a session, and no public method may take a host's word for it. `create` and `update` refuse a changed `two_factor_enabled`.
 - A secret that has to be read back goes through `SecretProtector`, with a context that names its purpose and owner. An error there counts no attempt.
 - On MySQL, an `UPDATE` or `DELETE` that finds no row, or a range, locks the gap, and an insert after it deadlocks between different users. In a transaction, `SELECT` first and then write by the whole key.
+- Never run anything directly on the pool: single statements with `execute_on`, `fetch_*_on`, transactions with `TransactionConnection`. Call its `release` only after a commit, or after dropping a transaction with no statement running: a request can be dropped at any `.await`, and `sqlx-mysql` then leaves its transaction open or loses the connection.
 - `count_code_attempt` depends on MySQL assigning from left to right: a column is read before it is written.
-- A change that could take over the account needs a fresh proof, checked by the manager (`find_recently_authenticated_user`).
+- A change that could take over the account needs a fresh proof, checked by the manager (`find_recently_authenticated_user`). With two-factor on, a new password is one. `Policy::recently_authenticated` and the manager share `SessionInfo::is_fresh_proof`.
+- `SignInAttempt::user` and `TwoFactorAttempt::user` are set only for a finished sign-in. `needs_second_factor` and `refused_user` are for everything else.
+- A pending authenticator is tied to its session and stamp by a prefix inside the encrypted secret.
 - `tests/sqlite/example.rs` runs `examples/axum_auth.rs`, `browser_example.rs` runs `examples/browser_app.rs`, and README Rust blocks are doctests: keep both on real APIs.
 - New security behaviour needs a negative test (wrong, expired, reused, locked).
 
 ## Known critical defects
 
-None known, and no high ones. Open medium ones: IMP-1 and IMP-5 in `docs/feature-matrix.md`.
+None known, and no high or medium ones in the code. What blocks a release is in `docs/PRODUCTION_RELEASE_DECISION.md`. Red-team findings (RT-*) and their fixes are in `docs/security/red-team`: never edit the report, append to `REMEDIATION_LOG.md`.
 
 ## Documentation
 
@@ -81,7 +86,9 @@ None known, and no high ones. Open medium ones: IMP-1 and IMP-5 in `docs/feature
 - [docs/database-design.md](docs/database-design.md): schema, compatibility matrix, DB-* findings
 - [docs/security-model.md](docs/security-model.md): guarantees, gaps, SEC-* findings
 - [docs/upgrading.md](docs/upgrading.md): upgrade steps, backups, mixed versions
-- [docs/release-readiness-audit.md](docs/release-readiness-audit.md): verdict, evidence and what blocks a release
+- [docs/PRODUCTION_RELEASE_DECISION.md](docs/PRODUCTION_RELEASE_DECISION.md): the present verdict, evidence, deployment profiles and what blocks a release
+- [docs/release-readiness-audit.md](docs/release-readiness-audit.md): the audit before the red-team exercise
+- [docs/performance-audit.md](docs/performance-audit.md), [docs/performance-benchmarks.md](docs/performance-benchmarks.md): P-* findings, how to measure, what to set. Compare versions in turn, never one after the other
 - [docs/implementation-roadmap.md](docs/implementation-roadmap.md): prioritized work (R-*), dependencies, acceptance criteria
 
 When `README.md` disagrees with the code, trust the code.

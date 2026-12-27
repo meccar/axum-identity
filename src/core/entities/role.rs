@@ -4,7 +4,7 @@ use ulid::Ulid;
 
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Entity;
-use crate::core::normalization::normalize;
+use crate::core::normalization::{LONGEST_LOOKUP, normalize};
 
 /// The form in which role names are compared and stored in `normalized_name`: without surrounding
 /// ASCII whitespace, in upper case, and with one representation for characters that have several.
@@ -16,8 +16,14 @@ use crate::core::normalization::normalize;
 /// // A letter that only looks like another one, here an i without its dot, stays different.
 /// assert_ne!(normalize_role_name("adm\u{131}n"), "ADMIN");
 /// ```
+///
+/// No role can have a name of more than 4096 bytes. Such a text is returned as it is, because working
+/// on megabytes would take long.
 #[must_use]
 pub fn normalize_role_name(name: &str) -> String {
+	if name.len() > LONGEST_LOOKUP {
+		return name.to_owned();
+	}
 	normalize(name)
 }
 
@@ -56,6 +62,16 @@ impl<TId: Clone> Entity for Role<TId> {
 #[cfg(test)]
 mod tests {
 	use super::normalize_role_name;
+
+	/// Two megabytes of combining marks took a second.
+	#[test]
+	fn a_text_that_is_too_long_for_a_name_is_left_alone() {
+		let padded = |spaces| format!("admin{}", " ".repeat(spaces));
+		assert_eq!(normalize_role_name(&padded(4091)), "ADMIN");
+		assert_eq!(normalize_role_name(&padded(4092)), padded(4092));
+		let marks = "a\u{301}\u{316}".repeat(400_000);
+		assert_eq!(normalize_role_name(&marks), marks);
+	}
 
 	#[test]
 	fn only_the_same_name_in_another_form_is_equal() {

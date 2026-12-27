@@ -1,6 +1,9 @@
 //! Rate limits for Axum routes: whose request it is, and the answer when there were too many.
 //!
 //! ```
+//! # #[tokio::main(flavor = "current_thread")]
+//! # async fn main() {
+//! use axum::extract::State;
 //! use axum::{Router, middleware::from_fn_with_state, routing::post};
 //! use axum_identity::web::limit::{
 //!     AddressLimit, ClientAddress, TooManyRequests, TrustedProxies, client_address, limit_address,
@@ -9,8 +12,10 @@
 //!
 //! type Limiter = InMemoryRateLimiter;
 //!
-//! async fn login(ClientAddress(address): ClientAddress) -> Result<(), TooManyRequests> {
-//!     let limiter = Limiter::default(); // take it from the state, so that it can count
+//! async fn login(
+//!     State(limiter): State<Limiter>,
+//!     ClientAddress(address): ClientAddress,
+//! ) -> Result<(), TooManyRequests> {
 //!     let action = LimitedAction::SignIn;
 //!     let limits = ActionLimits::suggested(action);
 //!     // Before `authenticate`, so that a refused attempt costs nothing.
@@ -19,14 +24,36 @@
 //!     Ok(())
 //! }
 //!
-//! let limit = AddressLimit::suggested(Limiter::default(), LimitedAction::SignIn);
+//! // Create one when the application starts. Clones count together, but each new one counts anew.
+//! let limiter = Limiter::default();
+//! let limit = AddressLimit::suggested(limiter.clone(), LimitedAction::SignIn);
 //! let app: Router = Router::new()
 //!     .route("/login", post(login))
 //!     .route_layer(from_fn_with_state(limit, limit_address::<Limiter>))
 //!     // Outermost, because the layer above needs it.
-//!     .layer(from_fn_with_state(TrustedProxies::none(), client_address));
+//!     .layer(from_fn_with_state(TrustedProxies::none(), client_address))
+//!     .with_state(limiter);
+//! # let tested = app.clone();
 //! // The address comes from here:
 //! let service = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
+//! # // This example was wrong once, and limited nothing.
+//! # let from = |last: u8| {
+//! #     let peer = std::net::SocketAddr::from(([192, 0, 2, last], 4711));
+//! #     tested.clone().layer(axum::extract::connect_info::MockConnectInfo(peer))
+//! # };
+//! # let allowed = async |last: u8| {
+//! #     let mut allowed = 0;
+//! #     for _ in 0..100 {
+//! #         let request = axum::http::Request::post("/login");
+//! #         let request = request.body(axum::body::Body::empty()).unwrap();
+//! #         let response = tower::ServiceExt::oneshot(from(last), request).await.unwrap();
+//! #         allowed += u32::from(response.status() == 200);
+//! #     }
+//! #     allowed
+//! # };
+//! # assert_eq!(allowed(1).await, 10);
+//! # assert_eq!(allowed(2).await, 10);
+//! # }
 //! ```
 
 use std::future::{Future, ready};
@@ -42,6 +69,7 @@ use axum::response::{IntoResponse, Response};
 
 use crate::core::rate_limit::{ActionLimits, Decision, LimitedAction, RateLimiter};
 use crate::web::InvalidSetting;
+use crate::web::auth::{Unauthenticated, has_session};
 
 /// The proxies whose `X-Forwarded-For` header counts.
 ///
@@ -215,8 +243,8 @@ pub struct AddressLimit<L> {
 }
 
 impl<L: RateLimiter> AddressLimit<L> {
-	/// Uses `limits.address`. The other limits need the account, so the handler applies them with
-	/// [`ActionLimits::acquire_account`].
+	/// Uses `limits.address`, and **lets everything through if that is `None`**. The other limits need
+	/// the account, so the handler applies them with [`ActionLimits::acquire_account`].
 	pub fn new(limiter: L, action: LimitedAction, limits: ActionLimits) -> Self {
 		Self {
 			limiter,
@@ -225,7 +253,13 @@ impl<L: RateLimiter> AddressLimit<L> {
 		}
 	}
 
-	/// See [`ActionLimits::suggested`].
+	/// See [`ActionLimits::suggested`], which has a limit by address for every action.
+	///
+	/// For [`PasswordChange`](LimitedAction::PasswordChange) and
+	/// [`EmailChange`](LimitedAction::EmailChange), prefer [`ActionLimits::acquire_account`] in the
+	/// handler, with the ID of the session for the password and of the user for the address. This one adds up everyone in an office or a mobile network, so a
+	/// signed-in user there can use it up for the others. It counts only requests with a session: see
+	/// [`limit_address`].
 	pub fn suggested(limiter: L, action: LimitedAction) -> Self {
 		Self::new(limiter, action, ActionLimits::suggested(action))
 	}
@@ -233,12 +267,27 @@ impl<L: RateLimiter> AddressLimit<L> {
 
 /// Middleware that answers 429 if one address sends too many requests. Add it with `route_layer`,
 /// after the routes it is for, and [`client_address()`] outside it.
+///
+/// For [`PasswordChange`](LimitedAction::PasswordChange) and
+/// [`EmailChange`](LimitedAction::EmailChange), it also has to be **inside**
+/// [`authenticate`](crate::web::auth::authenticate) or
+/// [`authenticate_with`](crate::web::auth::authenticate_with). It answers 401 to a request without a
+/// valid session, and does not count it. Otherwise strangers at the same address, or a foreign site in
+/// the user's own browser, could use up the limit and keep the user from changing the password. In the
+/// wrong order, nobody gets through. With sessions of your own, use [`ActionLimits::acquire_address`].
 pub async fn limit_address<L: RateLimiter>(
 	State(limit): State<AddressLimit<L>>,
 	ClientAddress(address): ClientAddress,
 	request: Request,
 	next: Next,
 ) -> Response {
+	let for_users = matches!(
+		limit.action,
+		LimitedAction::PasswordChange | LimitedAction::EmailChange
+	);
+	if for_users && !has_session(&request) {
+		return Unauthenticated.into_response();
+	}
 	let decision = limit
 		.limits
 		.acquire_address(&limit.limiter, limit.action, address)

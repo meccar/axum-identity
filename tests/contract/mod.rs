@@ -3,9 +3,12 @@
 
 mod accounts;
 mod bulk;
+mod cancellation;
 mod confirmation;
 #[cfg(feature = "web")]
 mod cookies;
+mod email_change;
+mod guards;
 mod hardening;
 #[cfg(feature = "web")]
 mod http;

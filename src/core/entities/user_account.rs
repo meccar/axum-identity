@@ -44,7 +44,8 @@ pub struct UserAccount<TId> {
 	pub lockout_end: Option<i64>,
 	/// When the lockout caused by failed sign-ins ends, in seconds since the Unix epoch.
 	pub auto_lockout_end: Option<i64>,
-	/// Whether failed sign-ins can lock this user out.
+	/// Whether failed sign-ins can lock this user out. [`Self::new`] turns it on, for users who are
+	/// stored without `IdentityManager::create`, which decides by the options.
 	pub lockout_enabled: bool,
 	pub access_failed_count: i32,
 }
@@ -66,7 +67,7 @@ impl<TId: IdentityId> UserAccount<TId> {
 			two_factor_enabled: false,
 			lockout_end: None,
 			auto_lockout_end: None,
-			lockout_enabled: false,
+			lockout_enabled: true,
 			access_failed_count: 0,
 		}
 	}

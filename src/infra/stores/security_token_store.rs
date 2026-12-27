@@ -13,10 +13,28 @@ use crate::core::security_token::TokenPurpose;
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
 use crate::infra::stores::session_store::push_current_user;
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn, TransactionConnection};
 
 /// Matches a token `t` that belongs to user `u` as the user is now. The caller adds the hash,
 /// purpose and time.
 pub(super) const LIVE: &str = "t.user_id = u.id AND t.security_stamp = u.security_stamp";
+
+/// Binds a value that a query over several tables compares a text column with.
+///
+/// `SQLite` notes which values its planner looked at. `SQLx` clears them after each use, and `SQLite`
+/// then prepares the statement again the next time, behind a lock of the whole process: more
+/// requests at once got slower instead of faster. The planner does not look into a subquery.
+pub(super) fn push_value<'a, DB>(q: &mut QueryBuilder<DB>, value: &'a str)
+where
+	DB: Dialect,
+	&'a str: Encode<'a, DB> + Type<DB>,
+{
+	if DB::NAME == "SQLite" {
+		q.push("(SELECT ").push_bind(value).push(")");
+	} else {
+		q.push_bind(value);
+	}
+}
 
 /// Adds the hash, purpose and time to a statement about token `t`. Only a session can have an idle
 /// limit.
@@ -30,7 +48,8 @@ pub(super) fn push_token<'a, DB>(
 	&'a str: Encode<'a, DB> + Type<DB>,
 	i64: Encode<'a, DB> + Type<DB>,
 {
-	q.push(" AND t.token_hash = ").push_bind(token_hash);
+	q.push(" AND t.token_hash = ");
+	push_value(q, token_hash);
 	push_live(q, purpose, now);
 }
 
@@ -41,13 +60,45 @@ where
 	&'a str: Encode<'a, DB> + Type<DB>,
 	i64: Encode<'a, DB> + Type<DB>,
 {
-	q.push(" AND t.purpose = ")
-		.push_bind(purpose.as_str())
-		.push(" AND t.expires_at > ")
+	q.push(" AND t.purpose = ");
+	push_value(q, purpose.as_str());
+	q.push(" AND t.expires_at > ")
 		.push_bind(now)
 		.push(" AND (t.idle_expires_at IS NULL OR t.idle_expires_at > ")
 		.push_bind(now)
 		.push(")");
+}
+
+/// How often a sign-out is tried when the database ends it because of a deadlock.
+const DELETE_ATTEMPTS: usize = 10;
+
+/// Runs one `DELETE`, and repeats it after a deadlock with a request that uses one of the tokens. The
+/// database has then undone the statement, and a sign-out must not fail because a thief is busy.
+async fn delete_tokens<DB>(
+	pool: &Pool<DB>,
+	delete: impl Fn() -> QueryBuilder<DB>,
+) -> Result<u64, sqlx::Error>
+where
+	DB: Dialect,
+	for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>,
+	for<'q> <DB as Database>::Arguments: IntoArguments<DB>,
+	<DB as Database>::QueryResult: RowsAffected,
+{
+	let mut attempt = 1;
+	loop {
+		match delete().build().execute_on(pool).await {
+			Err(error) if attempt < DELETE_ATTEMPTS && is_deadlock(&error) => attempt += 1,
+			result => return Ok(result?.rows_affected()),
+		}
+	}
+}
+
+/// `PostgreSQL` has a code of its own. `MySQL` uses the one for "try the transaction again".
+fn is_deadlock(error: &sqlx::Error) -> bool {
+	let code = error
+		.as_database_error()
+		.and_then(sqlx::error::DatabaseError::code);
+	matches!(code.as_deref(), Some("40P01" | "40001"))
 }
 
 /// How many expired tokens are deleted in one transaction.
@@ -84,7 +135,7 @@ where
 			.push_bind(token.user_id.clone())
 			.push(" AND security_stamp = ")
 			.push_bind(token.security_stamp);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -103,7 +154,7 @@ where
 			columns.join(", ")
 		));
 		push_token(&mut q, token_hash, purpose, now);
-		q.build_query_as().fetch_optional(self.pool()).await
+		q.build_query_as().fetch_optional_on(self.pool()).await
 	}
 
 	async fn reset_password(&self, reset: PasswordReset<'_, TId>) -> Result<bool, sqlx::Error> {
@@ -130,7 +181,7 @@ where
 			reset.now,
 		);
 		q.push(")");
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -143,7 +194,8 @@ where
 			Contact::Email => ("email_confirmed", "email"),
 			Contact::Phone => ("phone_number_confirmed", "phone_number"),
 		};
-		let mut tx = self.pool().begin().await?;
+		let mut connection = TransactionConnection::acquire(self.pool()).await?;
+		let mut tx = connection.begin().await?;
 		// The user first, as everywhere. This also makes parallel calls wait for each other.
 		let mut q = QueryBuilder::<DB>::new(format!(
 			"UPDATE user_accounts AS u SET {confirmed} = TRUE, concurrency_stamp = "
@@ -158,6 +210,8 @@ where
 		q.push(format!(" AND u.{address} = "))
 			.push_bind(confirmation.address);
 		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
 			return Ok(false);
 		}
 		// Whoever deletes the token has used it. For anyone else, the transaction is undone.
@@ -172,6 +226,8 @@ where
 			.push(" AND expires_at > ")
 			.push_bind(confirmation.now);
 		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
 			return Ok(false);
 		}
 		// One by one by primary key: a condition on the user would lock the user's sessions too on
@@ -191,6 +247,7 @@ where
 			q.build().execute(&mut *tx).await?;
 		}
 		tx.commit().await?;
+		connection.release();
 		Ok(true)
 	}
 
@@ -199,12 +256,14 @@ where
 		token_hash: &str,
 		purpose: TokenPurpose,
 	) -> Result<bool, sqlx::Error> {
-		let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE token_hash = ");
-		q.push_bind(token_hash)
-			.push(" AND purpose = ")
-			.push_bind(purpose.as_str());
-		let result = q.build().execute(self.pool()).await?;
-		Ok(result.rows_affected() > 0)
+		let deleted = delete_tokens(self.pool(), || {
+			let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE token_hash = ");
+			q.push_bind(token_hash)
+				.push(" AND purpose = ")
+				.push_bind(purpose.as_str());
+			q
+		});
+		Ok(deleted.await? > 0)
 	}
 
 	async fn revoke_tokens(
@@ -212,11 +271,14 @@ where
 		user_id: &TId,
 		purpose: TokenPurpose,
 	) -> Result<u64, sqlx::Error> {
-		let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE user_id = ");
-		q.push_bind(user_id.clone())
-			.push(" AND purpose = ")
-			.push_bind(purpose.as_str());
-		Ok(q.build().execute(self.pool()).await?.rows_affected())
+		delete_tokens(self.pool(), || {
+			let mut q = QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE user_id = ");
+			q.push_bind(user_id.clone())
+				.push(" AND purpose = ")
+				.push_bind(purpose.as_str());
+			q
+		})
+		.await
 	}
 
 	async fn delete_expired_tokens(&self, now: i64) -> Result<u64, sqlx::Error> {
@@ -230,10 +292,12 @@ where
 					"SELECT token_hash FROM security_tokens WHERE {column} <= "
 				));
 				q.push_bind(now).push(format!(" LIMIT {CLEAN_UP_BATCH}"));
-				let mut expired: Vec<(String,)> = q.build_query_as().fetch_all(self.pool()).await?;
+				let mut expired: Vec<(String,)> =
+					q.build_query_as().fetch_all_on(self.pool()).await?;
 				// In one order, so that two clean-ups cannot wait for each other.
 				expired.sort_unstable();
-				let mut tx = self.pool().begin().await?;
+				let mut connection = TransactionConnection::acquire(self.pool()).await?;
+				let mut tx = connection.begin().await?;
 				for (token_hash,) in &expired {
 					let mut q =
 						QueryBuilder::<DB>::new("DELETE FROM security_tokens WHERE token_hash = ");
@@ -243,6 +307,7 @@ where
 					deleted += q.build().execute(&mut *tx).await?.rows_affected();
 				}
 				tx.commit().await?;
+				connection.release();
 				if expired.len() < CLEAN_UP_BATCH {
 					break;
 				}

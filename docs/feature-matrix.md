@@ -19,16 +19,18 @@ Unless the note says otherwise, tests run on SQLite, PostgreSQL and MySQL. IDs s
 | Create, find, update, delete user | Supported | Creating a user requires a password. A refused or failed change leaves the caller's copy as it was |
 | Change user name | Limited | Accepts no name at all |
 | User name validation | Supported | List of allowed characters, at most 256 of them |
-| Email validation | Limited | Checks length, a single inner `@`, and no spaces or control characters. Only a confirmation shows that an address exists |
-| Unique email | Limited | `require_unique_email = false` only skips the first check: the unique index still applies |
+| Email validation | Limited | Checks length, a single inner `@`, and no spaces, control characters or `"(),:;<>[\]`. Only a confirmation shows that an address exists |
+| Phone number validation | Limited | At most 256 characters, no line breaks or control characters. No format |
+| Unique email | Supported | Always: a unique index. It cannot be turned off |
 | Password policy | Supported | The same everywhere. No list of common passwords and no history: add a `PasswordValidator` |
 | Argon2id hashing | Supported | 19 MiB, 2 iterations, parallelism 1. On blocking threads, with a limit |
-| bcrypt verify and upgrade | Supported | Feature `bcrypt`. Upgraded at the next successful sign-in, except for passwords over 72 bytes or with a zero byte |
+| bcrypt verify and upgrade | Supported | Feature `bcrypt`. Upgraded at the next successful sign-in, except for passwords over 72 bytes or with a zero byte. A cost over 16 is refused |
 | Add, change, remove password | Supported | `add_password` returns `ConcurrencyFailure` if one exists |
 | Reset password | Supported | Hashed, single-use, expiring token |
 | Optimistic concurrency | Limited | Users through `IdentityManager` only; not roles, and not `UserAccountManager` or a store |
-| Custom password validator | Supported | `with_password_validator` |
-| Custom name normalizer | Planned | The trait `LookupNormalizer` exists, but no manager takes one |
+| Custom password validator | Supported | `with_password_validator`, as many as you add. Does not see the user |
+| Check of the options | Limited | Unknown keys and values that switch a protection off are errors with serde. `IdentityOptions::validate` has to be called for options set in code, and for groups read alone |
+| Custom name normalizer | Planned | The rules are fixed |
 | Custom ID type | Limited | Has to be stored as text of at most 36 characters. `Uuid` itself is refused by the compiler (DB-7) |
 | Custom user type or fields | Planned | Keep them in a table of your own, with the user's ID |
 | Personal data export | Planned | |
@@ -38,9 +40,10 @@ Unless the note says otherwise, tests run on SQLite, PostgreSQL and MySQL. IDs s
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Confirming the current email address or phone number | Supported | By a token that works once, for one address |
-| Changing an email address | Limited | **The new address replaces the old one at once**, and is unconfirmed. `change_email` needs a fresh proof |
-| Changing a phone number | Limited | The same, without a variant that keeps the session |
-| Change only after the new address is confirmed, short phone codes | Planned | |
+| Changing an email address inside a session | Supported | `generate_email_change_token`, then `confirm_email_change`: the old address stays until the new one is proved. Needs a fresh proof. Ends with the session that asked; another device can confirm |
+| Changing it at once | Limited | `change_email` and `set_email`. The new address is unconfirmed. `change_email` refuses if `require_confirmed_email` is on |
+| Changing a phone number | Limited | At once and unconfirmed, without a variant that keeps the session |
+| Short phone codes | Planned | |
 | Custom token purposes | Planned | |
 | Stored user tokens | Limited | Stored readable, as given, without expiry |
 
@@ -49,7 +52,7 @@ Unless the note says otherwise, tests run on SQLite, PostgreSQL and MySQL. IDs s
 | Feature | Status | Notes |
 | --- | --- | --- |
 | Password sign-in | Supported | Unknown users, wrong passwords and locked accounts look alike |
-| Lockout after failures | Supported | On for new users. [Existing users](upgrading.md#steps) need one statement |
+| Lockout after failures | Supported | On for new and imported users. [Existing users](upgrading.md#steps) need one statement |
 | Lockout by an administrator | Supported | `set_lockout_end`; independent of the failure count |
 | Require confirmed email or phone | Supported | |
 | Two-factor with an authenticator app (TOTP) | Limited | Feature `mfa`. **Not tried with a real app.** No QR code: the host draws it from the link |
@@ -74,7 +77,7 @@ Unless the note says otherwise, tests run on SQLite, PostgreSQL and MySQL. IDs s
 
 | Feature | Status | Notes |
 | --- | --- | --- |
-| Role create, update, delete, find by ID | Limited | Names are unique whatever their case. No validation, a duplicate is a store error, and updating a deleted role returns `Ok` (IMP-1) |
+| Role create, update, delete, find by ID | Limited | Names are unique whatever their case. No validation, and a duplicate or a missing role is a store error |
 | Find role by name | Supported | Whatever its case |
 | Role membership | Limited | By role **ID**: add, remove, list. A list holds pairs of IDs, without pages. Adding twice is a store error |
 | `is_in_role`, membership by role name, batches | Planned | Inside a session, `Principal::has_role` does the check |
@@ -93,7 +96,7 @@ Tested on all three databases, with requests through the router.
 | Session middleware, `AuthenticatedUser`, `SessionToken`, `BearerToken` | Supported | |
 | Check of the origin, CSRF token | Supported | Part of `authenticate_with` |
 | Client address, limit by address, 429 | Supported | `web::limit`. Behind a proxy, list it in `TrustedProxies`. Not tried with a real proxy |
-| Role, claim and custom policies | Supported | `Policy` and `authorize` |
+| Role, claim and custom policies | Supported | `Policy` and `authorize`. `Policy::recently_authenticated` asks for a fresh proof |
 | Ready-made endpoints | Planned | `examples/axum_auth.rs` and `examples/browser_app.rs` show them |
 | Service registration by builder | Planned | `IdentityBuilder` migrates and exports SQL. It builds no manager |
 
@@ -104,23 +107,15 @@ Tested on all three databases, with requests through the router.
 | Bulk create, upsert, update, delete | Supported | [Two differences](database-design.md#db-16-limits-differed-between-backends-fixed-was-medium) between the databases remain |
 | Paging | Supported | |
 | Embedded migrations | Supported | A failure on MySQL needs manual repair (DB-12). There are no down migrations |
-| Migrating when the application starts | Planned | `auto_migrate` has no effect: call `migrate` |
+| Migrating when the application starts | Planned | Call `migrate` |
 | Custom user store | Limited | 17 required methods, and more traits for tokens, sessions and two-factor. Only the SQL stores are tested |
 
 ## Public items without an effect
 
-They compile and do nothing. Removing or connecting them changes the public API, which is decided with R-17 and R-19 of the [roadmap](implementation-roadmap.md).
+The others are [gone](upgrading.md#code-that-no-longer-compiles).
 
 | Item | What happens |
 | --- | --- |
-| `IdentityOptions::auto_migrate` | Never read |
-| `IdentityConfig`, `DatabaseProvider`, `IdentityIdType` | Never read. `Int64` and `Uuid` name types that are no `IdentityId` |
-| `is_persistent` of `TSignInManager::sign_in` | Ignored |
-| `IdentityBuilder::{with_options, options, with_key}` | Stored only |
-| `LookupNormalizer`, `UpperInvariantLookupNormalizer` | No manager takes one |
-| `Dialect::placeholder`, `Dialect::SUPPORTS_RETURNING` | Never used |
-| `IdentityResult`, `IdentityErrorDescription` | Never produced |
-| `generate_random_bytes` | Never called |
 | `Role::concurrency_stamp` | Stored, never compared |
 
 ## Implementation defects
@@ -129,9 +124,9 @@ Methods that exist but do not do what they promise. Security and database defect
 
 | ID | Severity | Defect | Evidence |
 | --- | --- | --- | --- |
-| IMP-1 | Medium, open | Updating a role that no longer exists returns `Ok`. Fixed for users | `BaseStore::update` ignores the number of rows |
+| IMP-1 | Fixed, was medium | Updating a role that no longer exists returned `Ok`, and so did `Repository::update` for every entity. It is `sqlx::Error::RowNotFound` now | `roles::updating_a_role_that_is_gone_fails_and_brings_nothing_back`, `integrity::*_support_every_generic_operation` |
 | IMP-2 | Fixed | `IdentityManager::update` reported a duplicate name or email as a store error | `integrity::a_conflicting_change_reports_the_duplicate_and_keeps_both_users` |
 | IMP-3 | Fixed, was high | A failed write left the caller's `UserAccount` changed, so the next save could store a password that had been refused | `accounts::a_change_that_fails_leaves_the_callers_copy_alone` |
 | IMP-4 | Fixed | `confirm_email` and `confirm_phone_number` succeeded when there was no email or phone | `tests/contract/confirmation.rs` |
-| IMP-5 | Medium, open | An unsupported stored hash is reported as a wrong password, not an error. So is any bcrypt hash when the `bcrypt` feature is off. Nobody gets in, but the cause is hard to find | `refuse_unknown_format` in `argon2_password_hasher.rs` |
+| IMP-5 | Fixed, was medium | An unsupported stored hash was reported as a wrong password, and so was any bcrypt hash without the feature `bcrypt`. It is an error now, and `DamagedHash` in the diagnosis of a sign-in. Strangers still see no difference | `hardening::an_unsupported_hash_is_hidden_from_strangers_and_an_error_for_the_host` |
 | IMP-7 | Fixed | `set_two_factor_enabled` worked although the crate had no second step. The method is gone | `accounts::an_administrator_can_turn_two_factor_off` |

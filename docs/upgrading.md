@@ -115,6 +115,25 @@ Options that you read from a file keep the values in it. `max_length` is new, so
 
 With `BcryptPasswordHasher`, new passwords of more than 72 bytes, or with a zero byte, are refused.
 
+## Hashes that take too much
+
+A stored bcrypt hash with a cost over 16 no longer works, and neither does an Argon2id hash with more than 1 GiB (`m=1048576`), or with `m` times `t` over 4,194,304. [Why](security-model.md#sec-18-weak-or-ignored-hashing-settings-fixed). The hashers of this crate have never made such hashes with settings they accept today, so only an import, a hasher of your own or a very old version can have. Look for bcrypt hashes before the upgrade:
+
+```sql
+SELECT id, user_name FROM user_accounts
+WHERE password_hash LIKE '$2%' AND SUBSTR(password_hash, 5, 2) > '16';
+```
+
+For Argon2id, the settings are at the start of the hash, as in `$argon2id$v=19$m=19456,t=2,p=1$`:
+
+```sql
+SELECT DISTINCT SUBSTR(password_hash, 1, 29) FROM user_accounts WHERE password_hash LIKE '$argon2id$%';
+```
+
+A signed-in user with such a hash gets `IdentityError::PasswordHash`, a 500, from `confirm_password` and `change_password` until the password is reset.
+
+These users have to reset their password. Tell them first. If that will not do, a `PasswordHasher` of your own can check such hashes and answer `SuccessRehashNeeded`, which replaces each at the next sign-in. **Until the last one is gone, a stranger who knows such a user's name can hold up every sign-in.** After the upgrade, `SignInFailure::DamagedHash` in your log shows the ones you missed.
+
 ## Confirmed addresses
 
 Flags that are already set stay set, although nothing in the crate has ever checked them. If your application called `confirm_email` without a proof of its own, decide whether to trust them. This asks everyone again:
@@ -229,7 +248,12 @@ Code that compiles unchanged can still behave differently:
 - User names have at most 256 characters. Other values have [limits](database-design.md#longest-values) too, the same on every database, and null characters are refused.
 - `bulk_upsert` refuses a batch that names the same key twice.
 - When a change to a user fails, the `UserAccount` you passed stays as it was.
-- `revoke_sessions` also ends a sign-in that waits for its second factor.
+- `revoke_sessions` also ends a sign-in that waits for its second factor, a change of the email address that waits for its confirmation, and a new authenticator that waits for its first code. The last two end with the session in which they were begun, however it ends.
+- **Sessions that a version without session IDs started cannot change the address with a mail or set up an authenticator.** `generate_email_change_token`, `begin_enrollment` and `confirm_enrollment` answer `InvalidToken`: let the user sign in again. A custom `SessionStore` has to return `StoredSession::session_id`.
+- **For users with two-factor on, `SignInManager::change_password` answers `ProofRequired`** unless the session has a fresh proof with the second factor. Ask with `TwoFactorManager::confirm_identity`, and then call it again with the new token. Nothing changes for other users. **Offer a recovery code and a reset by mail there:** someone who knows the password can pause the authenticator with wrong codes.
+- **`SignInManager::change_email` answers `NotAllowed` if `sign_in.require_confirmed_email` is on.** Use `generate_email_change_token` and `confirm_email_change`, which are the better choice without the option too.
+- A new authenticator can be confirmed only in the session in which it was begun. One that was begun before the upgrade is refused with `TwoFactorNotSetUp`: the user begins again. Authenticators in use keep working. **Do not go back to an older version** once users have set up an authenticator with this one: it cannot compute their codes.
+- A proof of identity dated more than a minute in the future is not fresh.
 
 - A stale save returns `ConcurrencyFailure`, and saving a deleted user returns `UserNotFound`. Both used to return `Ok`. Load the user again and repeat the change.
 - `IdentityManager::update` no longer writes `access_failed_count` or `lockout_end`. Use `access_failed`, `reset_access_failed_count` and `set_lockout_end`.
@@ -237,7 +261,17 @@ Code that compiles unchanged can still behave differently:
 - `reset_access_failed_count` no longer lifts an administrator's lockout. `set_lockout_end(None)` lifts every lockout.
 - `lockout_end` applies even when lockout is off for the user or in the options.
 - With two-factor on, a correct password no longer clears the failure count. An accepted code does.
-- `create` sets `lockout_enabled = true` unless `lockout.allowed_for_new_users` is false.
+- `IdentityManager::create` sets `lockout_enabled` to `lockout.allowed_for_new_users`, whatever the user you pass says.
+- **`UserAccount::new` and `UserAccount::create` turn `lockout_enabled` on.** They used to leave it off. It matters for users that you save with a store or `UserAccountManager`. Set it to `false` for accounts you exempt, such as service accounts.
+- **Reading `IdentityOptions` or `Argon2Options` with serde fails for keys that do not exist**, and for `IdentityOptions` with values that `IdentityOptions::validate` refuses. An application whose file has a misspelt or outdated key does not start. The same happens if you go back to an older version and the file has a newer key.
+- Do not read them where an error does not count. **`#[serde(flatten)] Option<IdentityOptions>` and untagged enums turn an error into `None` or another variant, so one misspelt key now loses the whole configuration**, where it used to lose only itself. A group that is read alone, such as `LockoutOptions`, is not validated: call `IdentityOptions::validate` on the whole.
+- `with_password_validator` adds a check. A second call used to replace the first. A password over `max_length` gets that reason only, and no check of the host sees it.
+- `SignInManager::change_password` answers `InvalidToken` for an invalid session also if the new password is refused. It used to be `PasswordValidation`.
+- A password of more than 64 KiB is wrong when it is checked, unless four times `password.max_length` is more. If you have ever allowed longer ones, keep `max_length` at that value.
+- `normalize_role_name` returns a text of more than 4,096 bytes as it is, and `RoleManager::find_by_name` finds nothing for it.
+- `create`, `update` and `set_phone_number` answer `InvalidPhoneNumber` to a number with line breaks or control characters, or with more than 256 characters. New addresses with `"(),:;<>[\]` are `InvalidEmail`. Stored ones stay.
+- `ActionLimits::suggested` has a limit of 60 per hour by address for `PasswordChange` and `EmailChange`. It applies only where you use the address limit. For these two, `limit_address` counts only requests with a session, and answers 401 to all others: put it inside `authenticate` or `authenticate_with`. If you have sessions of your own, call `ActionLimits::acquire_address` in the handler instead.
+- With `require_csrf_token`, a form over the host's own `DefaultBodyLimit` gets 413 before the token is checked, if that layer is outside `authenticate_with`.
 - `sign_in` reads the user from the database, and returns `SecurityStampMismatch` or `UserNotFound` for a stale copy.
 - `reset_password` accepts only tokens from `generate_password_reset_token`. Links sent before the upgrade, which carried the security stamp, stop working.
 - `set_email` rotates the security stamp, which signs the user out everywhere. Start a new session if the user should stay signed in. **`set_user_name` and `set_phone_number` do the same.** A new phone number is unconfirmed.
@@ -246,13 +280,15 @@ Code that compiles unchanged can still behave differently:
 - `RoleManager` ignores case and surrounding spaces, and sets `normalized_name` itself. Creating `admin` next to `Admin` fails with a unique violation. `Policy::role` and `Principal::has_role` compare names the same way. Claims still match exactly.
 - `RoleStore::find_by_name` expects a name that went through `normalize_role_name`. A custom role store has to look up `normalized_name`.
 - On MySQL, external login keys, names, emails and token names match exactly. `find_by_login` with another case no longer finds the user, so pass on what the provider sent.
+- On MySQL, a request that is given up during a statement or transaction of this crate closes that connection, and the pool opens another. So does a database error in a transaction. **Set up your pool too**: the crate guards only what it runs itself, and transactions of yours can leave a connection behind on which revoked sessions go on: [DB-18](database-design.md#db-18-on-mysql-a-cancelled-request-left-its-transaction-open-fixed-was-high).
 - `set_token` replaces an existing value instead of failing.
 - A name or address taken during a registration gives `DuplicateUserName` or `DuplicateEmail`, not `Store`.
 - `bulk_upsert` returns the number of entities given on every database. It refuses `conflict_columns` that are not a unique key, and fails instead of overwriting a row it finds through another one.
 - **`authenticate` and `password_sign_in` no longer return `LockedOut`.** A locked account gives `InvalidCredentials`, like a wrong password. The compiler does not notice code that waits for `LockedOut`, so search for it. The reason is in `SignInAttempt::failure`: log it, but do not show it. `sign_in` still returns `LockedOut`.
 - `NotAllowed` is returned only for the right password. Wrong passwords for an unconfirmed account give `InvalidCredentials`, are counted, and can lock it.
 - A sign-in with an unknown name takes as long as any other, and can fail with the errors of the password hasher.
-- A stored Argon2 hash with missing parts is an error in `verify_password_async`, `check_password_async` and `change_password`, not a wrong password. A sign-in treats every damaged hash as a wrong password, and sets `failure` to `DamagedHash`.
+- **A stored hash that is damaged, or in a format the hasher does not support, is an error** in `verify_password_async`, `check_password_async` and `change_password`, not a wrong password. That includes a bcrypt hash without the feature `bcrypt`. A sign-in treats every such hash as a wrong password, and sets `failure` to `DamagedHash`. A hasher of your own that tries `Argon2PasswordHasher` first and waits for `Failed` before it tries another format has to look at the format first.
+- `RoleManager::update`, and `Repository::update` of the SQL stores, return `sqlx::Error::RowNotFound` if the row does not exist. They used to return `Ok`. A custom store should fail too. `bulk_update` still returns how many rows there were.
 - An old hash is upgraded at sign-in also if the password no longer meets the policy.
 - Passwords are hashed on Tokio's blocking threads, at most `hashing.max_concurrent` at a time. A custom hasher that depends on the async worker thread, for example on thread-local data, has to change. Create one manager and clone it: each new one has a limit of its own.
 - `mıke@x.com` and `mike@x.com` are two addresses, and so are two names that differ like this. See [above](#names-and-email-addresses).
@@ -270,6 +306,9 @@ Code that compiles unchanged can still behave differently:
 | --- | --- |
 | `confirm_email` or `confirm_phone_number` takes one more argument, or is not found in code generic over `TIdentityManager` | Send a token from `generate_email_confirmation_token` and pass it on. If you have checked a proof of your own, call `confirm_email_without_proof`. Both need `IdentityManager` |
 | `confirm_contact` is missing in a custom `SecurityTokenStore` | Implement it as its documentation says, in one transaction |
+| `SignInAttempt::user` is `None` for `RequiresTwoFactor`. **The compiler does not notice this one** | Pass `needs_second_factor` to `start_challenge`. `user` is now there only for a finished sign-in, so that nobody takes a half one for signed in |
+| `TwoFactorAttempt::user` is `None` after a refusal. **Nor this one** | The user to log or to write to is in `refused_user` |
+| `confirm_email_in_session` is missing in a custom `SessionStore` | Implement it as its documentation says. It must check the token **and that the session with the ID `asked_in` is live**, and change the user, in one step |
 | `BcryptPasswordHasher` is not a value | `BcryptPasswordHasher::default()`, or `new(cost)` |
 | `verify_password`, `hash_password` or `check_password` is not found | Use the `_async` method of `IdentityManager`. Without an async runtime, call the hasher itself |
 | `Uuid` does not implement `IdentityId` | Use [a type of your own](../README.md#extending) that stores it as text. Rows that SQLite holds with 16-byte IDs have to be converted first |
@@ -286,6 +325,10 @@ Code that compiles unchanged can still behave differently:
 | `TwoFactorStore` is not implemented for a custom user store | Implement it to use `TwoFactorManager` or `disable_two_factor_without_proof`. The rest works without |
 | `SessionStart` or `StoredSession` cannot be built as a literal | Use `SessionStart::new` and `StoredSession::new` |
 | `remove_login` or `remove_claim` takes one more argument | Pass the ID of the user who must own it first, as in `remove_claim(&user_id, &claim_id)`. A custom store has to check it in the same statement |
+| `auto_migrate`, `require_unique_email`, `IdentityConfig`, `DatabaseProvider`, `IdentityIdType`, `LookupNormalizer`, `IdentityResult`, `IdentityErrorDescription`, `generate_random_bytes`, or a method of `IdentityBuilder` or `Dialect` is not found | They did nothing, or not what they said, and are gone. Call `migrate` yourself. Email addresses are always unique. **An options file with `auto_migrate` or `require_unique_email` is refused:** remove the keys |
+| `sign_in` takes one argument less | Leave out `is_persistent`, which did nothing. Use `SessionStart::persistent` |
 | Non-exhaustive patterns in a `match` on `IdentityError` or `SignInResult` | Add a `_` arm. For `SignInResult`, let it refuse the sign-in |
+
+Code that is generic over the database and uses `AuthorizationStore` of the SQL stores needs one more bound: `for<'c> &'c mut <DB as Database>::Connection: Executor<'c, Database = DB>`. The other stores ask for it already.
 
 A user without a security stamp, such as an imported one, cannot get a session or a reset token. Call `update_security_stamp` once for each.

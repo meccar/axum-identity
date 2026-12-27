@@ -17,6 +17,18 @@ pub(crate) fn generate_secret() -> Vec<u8> {
 	random_bytes()[..SECRET_LEN].to_vec()
 }
 
+/// How long is what stands in front of a new secret while it is being set up, and stays there.
+pub(crate) const PREFIX_LEN: usize = 32;
+
+/// The secret in a stored value. Only a value as long as those of this version has a prefix. Any other
+/// is a secret as it is: from an older version, or from an import of the host, of whatever length.
+pub(crate) fn without_prefix(mut value: Vec<u8>) -> Vec<u8> {
+	if value.len() == PREFIX_LEN + SECRET_LEN {
+		value.drain(..PREFIX_LEN);
+	}
+	value
+}
+
 /// The number of the period of 30 seconds that a time is in, in seconds since the Unix epoch.
 #[must_use]
 pub const fn step_at(seconds: i64) -> i64 {
@@ -130,6 +142,15 @@ mod tests {
 		assert_eq!(matched(step - 2, ""), None);
 		assert_eq!(matched(step + 2, ""), None);
 		assert_eq!(matching_step(&secret, "", now), None);
+	}
+
+	#[test]
+	fn only_the_prefix_of_this_version_is_cut_off() {
+		for len in [0, 10, 16, 20, 32, 51, 53, 64] {
+			assert_eq!(without_prefix(vec![7; len]), vec![7; len]);
+		}
+		let stored = [[1; 32].as_slice(), &[2; 20]].concat();
+		assert_eq!(without_prefix(stored), [2; 20]);
 	}
 
 	/// The examples of RFC 4648, without padding.

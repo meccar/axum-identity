@@ -7,9 +7,9 @@ use unicode_normalization::UnicodeNormalization;
 /// others.
 const ASCII_IN_DISGUISE: [char; 3] = ['\u{37e}', '\u{1fef}', '\u{212a}'];
 
-/// No name or address of a user is longer, in bytes: they have at most 256 characters, with spaces
-/// around them at most a few more. Normalizing megabytes from a request would cost a stranger nothing
-/// and the server a tenth of a second.
+/// No name of a user or role, and no address, is longer, in bytes: they have at most 256 characters,
+/// with spaces around them at most a few more. Normalizing megabytes from a request would cost a
+/// stranger nothing and the server a tenth of a second.
 pub(crate) const LONGEST_LOOKUP: usize = 4096;
 
 /// Removes surrounding ASCII whitespace, changes to upper case, and gives characters that can be
@@ -19,6 +19,14 @@ pub(crate) const LONGEST_LOOKUP: usize = 4096;
 /// up that passes for someone else's.
 pub(crate) fn normalize(text: &str) -> String {
 	let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+	if text.is_ascii() {
+		// The same, only faster.
+		return text.to_ascii_uppercase();
+	}
+	normalize_unicode(text)
+}
+
+fn normalize_unicode(text: &str) -> String {
 	let mut normalized = String::with_capacity(text.len());
 	for part in text.split_inclusive(ASCII_IN_DISGUISE) {
 		let end = part.trim_end_matches(ASCII_IN_DISGUISE).len();
@@ -41,7 +49,7 @@ pub(crate) fn normalize(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-	use super::normalize;
+	use super::{normalize, normalize_unicode};
 
 	#[test]
 	fn no_other_character_becomes_ascii() {
@@ -54,6 +62,19 @@ mod tests {
 			);
 			assert_eq!(normalize(&once), once, "{c:?}");
 		}
+	}
+
+	#[test]
+	fn the_short_way_for_ascii_gives_the_same() {
+		for c in '\0'..='\u{7f}' {
+			let inside = format!("a{c}b{c}{c}Z");
+			assert_eq!(normalize(&inside), normalize_unicode(&inside), "{c:?}");
+			if !c.is_ascii_whitespace() {
+				let alone = c.to_string();
+				assert_eq!(normalize(&alone), normalize_unicode(&alone), "{c:?}");
+			}
+		}
+		assert_eq!(normalize_unicode(""), "");
 	}
 
 	#[test]

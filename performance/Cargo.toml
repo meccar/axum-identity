@@ -1,0 +1,21 @@
+# Measures axum-identity. A package of its own, so that the library gets no dependency from it, and
+# may forbid unsafe code: counting allocations needs an allocator. It is never published.
+[package]
+name = "axum-identity-performance"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+axum = "0.8"
+axum-identity = { path = "..", default-features = false, features = ["sqlite", "postgres", "mysql", "bcrypt", "web"] }
+libc = "0.2"
+log = "0.4"
+sqlx = { version = "0.9.1", features = ["runtime-tokio"] }
+tokio = { version = "1.54", features = ["full"] }
+tower = { version = "0.5", features = ["util"] }
+
+[profile.release]
+debug = 1

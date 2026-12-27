@@ -3,6 +3,7 @@ use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::role_manager::TRoleManager;
 use crate::core::abstractions::role_store::RoleStore;
 use crate::core::entities::{Role, normalize_role_name};
+use crate::core::normalization::LONGEST_LOOKUP;
 
 #[derive(Debug, Clone)]
 pub struct RoleManager<TId: IdentityId, TStore> {
@@ -65,13 +66,17 @@ where
 		&self,
 		name: &str,
 	) -> Result<Option<Role<TId>>, <TStore as Repository<Role<TId>>>::Error> {
+		if name.len() > LONGEST_LOOKUP {
+			return Ok(None);
+		}
 		self.store.find_by_name(&normalize_role_name(name)).await
 	}
 
 	/// Updates an existing role. Sets `normalized_name` from the name.
 	///
 	/// # Errors
-	/// Returns the repository error if the update fails, also because another role has the name.
+	/// Returns the repository error if the update fails, also because another role has the name, or
+	/// because the role does not exist: `sqlx::Error::RowNotFound` with the SQL stores.
 	pub async fn update(
 		&self,
 		role: &Role<TId>,
@@ -103,6 +108,9 @@ where
 	}
 
 	async fn find_by_name(&self, name: &str) -> Result<Option<Role<TId>>, Self::Error> {
+		if name.len() > LONGEST_LOOKUP {
+			return Ok(None);
+		}
 		self.store.find_by_name(&normalize_role_name(name)).await
 	}
 

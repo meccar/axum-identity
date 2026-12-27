@@ -12,7 +12,7 @@
 //! `insecure_for_local_development`, use HTTPS, and load the key for the secrets of the authenticators
 //! from a safe place.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
 use axum::extract::{Path, State};
@@ -34,8 +34,8 @@ use axum_identity::web::limit::{
 use axum_identity::{
 	ActionLimits, Argon2PasswordHasher, AuthMethod, IdentityError, IdentityOptions,
 	InMemoryRateLimiter, LimitedAction, Principal, SecondFactor, SecretKeys, SecretToken,
-	SessionStart, SignInManager, SignInResult, TIdentityManager, TwoFactorManager, UserAccount,
-	UserAccountManager,
+	SessionInfo, SessionStart, SignInManager, SignInResult, TIdentityManager, TwoFactorManager,
+	UserAccount, UserAccountManager,
 };
 use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
@@ -80,10 +80,10 @@ async fn login(
 		.sign_in
 		.authenticate(&input.user_name, &input.password, true)
 		.await?;
-	let user = match (attempt.result, attempt.user) {
-		(SignInResult::Success, Some(user)) => user,
+	let user = match (attempt.result, attempt.user, attempt.needs_second_factor) {
+		(SignInResult::Success, Some(user), _) => user,
 		// 202: the page asks for the code. Whoever gets here knows the password.
-		(SignInResult::RequiresTwoFactor, Some(user)) => {
+		(SignInResult::RequiresTwoFactor, _, Some(user)) => {
 			let token = state.two_factor.start_challenge(&user).await?;
 			let cookie = state.challenge.cookie(&token);
 			let cookie = cookie.persistent(Duration::from_secs(300));
@@ -160,10 +160,29 @@ async fn signed_in(
 /// If the database fails, the cookie stays and the page says so: the session is still open.
 async fn logout(
 	State(state): State<AppState>,
+	user: Option<AuthenticatedUser>,
 	SessionToken(token): SessionToken,
-) -> Result<impl IntoResponse, Error> {
-	state.sign_in.revoke_session(token.expose()).await?;
-	Ok((state.browsers.cookie().removal(), StatusCode::NO_CONTENT))
+) -> Result<Response, Error> {
+	let user = user.as_ref().map(|AuthenticatedUser(user)| user);
+	let id = user.and_then(|user| Some((user.id(), user.session()?.id()?)));
+	let ended = if let Some((user, id)) = id {
+		// By its ID, which also finds a session that gets a new token at this moment. If there is none
+		// any more, somebody else has ended it.
+		state.sign_in.revoke_session_by_id(user, id).await?;
+		true
+	} else {
+		state.sign_in.revoke_session(token.expose()).await?
+	};
+	// This browser has no use for the cookie either way.
+	let removal = state.browsers.cookie().removal();
+	if ended {
+		return Ok((removal, StatusCode::NO_CONTENT).into_response());
+	}
+	// Do not call that a success. Most likely the session was over, but someone who has stolen it may
+	// have given it a new token, and then it goes on.
+	let warning = "this session had ended already, or someone else goes on with it: \
+	               sign in again, look at your sessions, and end those you do not know";
+	Ok((removal, (StatusCode::UNAUTHORIZED, warning)).into_response())
 }
 
 #[derive(Serialize)]
@@ -229,29 +248,41 @@ async fn end_session(
 	)
 }
 
-/// The cookie for the new token of a session. If the user wanted to stay signed in, it has to outlive
+/// The cookie for the next token of a session. If the user wanted to stay signed in, it has to outlive
 /// the browser again. The session says so by its length.
-async fn renewed_cookie(
-	state: &AppState,
-	user: &Principal<String>,
-	token: &SecretToken,
-) -> Result<SessionCookie, Error> {
-	let cookie = state.browsers.cookie().cookie(token);
-	let current = user.session().and_then(|session| session.id());
-	let sessions = state.sign_in.list_sessions(user.id()).await?;
-	let session = sessions
-		.iter()
-		.find(|session| session.id().is_some() && session.id() == current);
-	let Some((session, started_at)) = session.and_then(|s| Some((s, s.started_at()?))) else {
-		return Ok(cookie);
-	};
-	let lifetime = u64::try_from(session.expires_at() - started_at).unwrap_or(0);
-	let options = state.sign_in.identity_manager().options();
-	Ok(if lifetime > options.token.session_lifetime_secs {
-		cookie.persistent(Duration::from_secs(lifetime))
-	} else {
-		cookie
-	})
+///
+/// Make it **before** the change: once the change is stored, nothing may fail any more, or the browser
+/// never gets the new token, and the user never sees the recovery codes.
+struct RenewedCookie {
+	options: SessionCookieOptions,
+	lifetime: Option<Duration>,
+}
+
+impl RenewedCookie {
+	async fn prepare(state: &AppState, user: &Principal<String>) -> Result<Self, Error> {
+		let current = user.session().and_then(|session| session.id());
+		let sessions = state.sign_in.list_sessions(user.id()).await?;
+		let session = sessions
+			.iter()
+			.find(|session| session.id().is_some() && session.id() == current);
+		let lifetime = session
+			.and_then(|session| u64::try_from(session.expires_at() - session.started_at()?).ok());
+		let options = state.sign_in.identity_manager().options();
+		Ok(Self {
+			options: state.browsers.cookie().clone(),
+			lifetime: lifetime
+				.filter(|lifetime| *lifetime > options.token.session_lifetime_secs)
+				.map(Duration::from_secs),
+		})
+	}
+
+	fn with(self, token: &SecretToken) -> SessionCookie {
+		let cookie = self.options.cookie(token);
+		match self.lifetime {
+			Some(lifetime) => cookie.persistent(lifetime),
+			None => cookie,
+		}
+	}
 }
 
 #[derive(Deserialize)]
@@ -260,26 +291,54 @@ struct PasswordChange {
 	new: String,
 }
 
-/// Ends every other session, and gives this one a new token.
+/// The limit of a signed-in user. Not by address: others there could use it up.
+///
+/// For the password by session, because a thief with a stolen one could use up a limit by user ID. The
+/// owner signs in again and has a new limit. For the address by user ID, because the answers tell who
+/// has an account: nobody gets more of them by signing in again.
+async fn check_limit(
+	state: &AppState,
+	action: LimitedAction,
+	address: IpAddr,
+	user: &Principal<String>,
+) -> Result<(), TooManyRequests> {
+	let limits = ActionLimits::suggested(action);
+	let session = user.session().and_then(SessionInfo::id);
+	let key = match (action, session) {
+		(LimitedAction::PasswordChange, Some(session)) => session,
+		_ => user.id(),
+	};
+	let decision = limits.acquire_account(&state.limiter, action, address, key);
+	TooManyRequests::check(decision.await)
+}
+
+/// Ends every other session, and gives this one a new token. A user with two-factor on gets 403 if the
+/// last proof with a code is more than 5 minutes old: the page then confirms password and code first.
 async fn change_password(
 	State(state): State<AppState>,
+	ClientAddress(address): ClientAddress,
 	AuthenticatedUser(user): AuthenticatedUser,
 	SessionToken(session): SessionToken,
 	Json(input): Json<PasswordChange>,
-) -> Result<impl IntoResponse, Error> {
+) -> Result<Response, Error> {
+	let action = LimitedAction::PasswordChange;
+	if let Err(refusal) = check_limit(&state, action, address, &user).await {
+		return Ok(refusal.into_response());
+	}
+	let cookie = RenewedCookie::prepare(&state, &user).await?;
 	let token = state
 		.sign_in
 		.change_password(session.expose(), &input.current, &input.new)
 		.await?;
-	let cookie = renewed_cookie(&state, &user, &token).await?;
-	Ok((cookie, StatusCode::NO_CONTENT))
+	let cookie = cookie.with(&token);
+	Ok((cookie, StatusCode::NO_CONTENT).into_response())
 }
 
 #[derive(Deserialize)]
 struct Proof {
 	password: String,
-	/// `change_email` needs it from a user with two-factor on. The two-factor settings do not: they take
-	/// a code themselves, and no code works twice.
+	/// `change_password` and `change_email` need it from a user with two-factor on. The two-factor
+	/// settings do not: they take a code themselves, and no code works twice.
 	code: Option<String>,
 }
 
@@ -290,6 +349,7 @@ async fn confirm_password(
 	SessionToken(session): SessionToken,
 	Json(input): Json<Proof>,
 ) -> Result<impl IntoResponse, Error> {
+	let cookie = RenewedCookie::prepare(&state, &user).await?;
 	let (session, password) = (session.expose(), &input.password);
 	let token = if let Some(code) = &input.code {
 		let factor = second_factor(code);
@@ -298,7 +358,7 @@ async fn confirm_password(
 	} else {
 		state.sign_in.confirm_password(session, password).await?
 	};
-	let cookie = renewed_cookie(&state, &user, &token).await?;
+	let cookie = cookie.with(&token);
 	Ok((cookie, StatusCode::NO_CONTENT))
 }
 
@@ -307,8 +367,11 @@ struct NewEmail {
 	email: String,
 }
 
-/// 403 if the user signed in, or confirmed the password, more than 5 minutes ago. A real application
-/// also tells the old address.
+/// 403 if the user signed in, or confirmed the password, more than 5 minutes ago.
+///
+/// This example can send no mail, so the address changes at once and is unconfirmed. A real application
+/// calls `generate_email_change_token`, mails the token to the new address and a note to the old one,
+/// and when the link is opened, shows the address and asks before it calls `confirm_email_change`.
 async fn change_email(
 	State(state): State<AppState>,
 	ClientAddress(address): ClientAddress,
@@ -316,18 +379,17 @@ async fn change_email(
 	SessionToken(session): SessionToken,
 	Json(input): Json<NewEmail>,
 ) -> Result<Response, Error> {
-	// By user, because the answer tells whether someone else has the address.
+	// The answer tells whether someone else has the address.
 	let action = LimitedAction::EmailChange;
-	let limits = ActionLimits::suggested(action);
-	let decision = limits.acquire_account(&state.limiter, action, address, user.id());
-	if let Err(refusal) = TooManyRequests::check(decision.await) {
+	if let Err(refusal) = check_limit(&state, action, address, &user).await {
 		return Ok(refusal.into_response());
 	}
+	let cookie = RenewedCookie::prepare(&state, &user).await?;
 	let token = state
 		.sign_in
 		.change_email(session.expose(), &input.email)
 		.await?;
-	let cookie = renewed_cookie(&state, &user, &token).await?;
+	let cookie = cookie.with(&token);
 	Ok((cookie, StatusCode::NO_CONTENT).into_response())
 }
 
@@ -362,12 +424,13 @@ async fn confirm_enrollment(
 	SessionToken(session): SessionToken,
 	Json(input): Json<Code>,
 ) -> Result<impl IntoResponse, Error> {
+	let cookie = RenewedCookie::prepare(&state, &user).await?;
 	let code = input.code.unwrap_or_default();
 	let enabled = state
 		.two_factor
 		.confirm_enrollment(session.expose(), &code)
 		.await?;
-	let cookie = renewed_cookie(&state, &user, &enabled.session).await?;
+	let cookie = cookie.with(&enabled.session);
 	Ok((cookie, Json(texts(&enabled.recovery_codes))))
 }
 
@@ -394,12 +457,13 @@ async fn disable_two_factor(
 	SessionToken(session): SessionToken,
 	Json(input): Json<Code>,
 ) -> Result<impl IntoResponse, Error> {
+	let cookie = RenewedCookie::prepare(&state, &user).await?;
 	let code = input.code.unwrap_or_default();
 	let token = state
 		.two_factor
 		.disable(session.expose(), second_factor(&code))
 		.await?;
-	let cookie = renewed_cookie(&state, &user, &token).await?;
+	let cookie = cookie.with(&token);
 	Ok((cookie, StatusCode::NO_CONTENT))
 }
 

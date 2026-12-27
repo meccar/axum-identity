@@ -30,7 +30,7 @@ async function show(message = "") {
 	$("two-factor-status").textContent = me.two_factor
 		? `On. ${me.recovery_codes_left} recovery codes left.`
 		: "Off.";
-	$("current-code").hidden = !me.two_factor;
+	$("current-code").hidden = $("password-code").hidden = !me.two_factor;
 	for (const button of $("two-factor").querySelectorAll("button")) {
 		button.hidden = !me.two_factor && button.value !== "enroll";
 	}
@@ -124,8 +124,21 @@ async function showRecoveryCodes(codes) {
 }
 $("password").onsubmit = async (event) => {
 	event.preventDefault();
-	const input = Object.fromEntries(new FormData(event.target));
-	if (await act("POST", "/password/change", input, "Password changed.")) event.target.reset();
+	const form = event.target;
+	const { code, ...input } = Object.fromEntries(new FormData(form));
+	if (code) {
+		// The proof with both factors lasts a few minutes, and the code works only once.
+		const proof = { password: input.current, code };
+		const response = await call("POST", "/password/confirm", proof);
+		form.elements.code.value = "";
+		if (response.status === 401) {
+			// After wrong codes, perhaps of someone who knows the password, the app's codes are refused.
+			return show("Wrong password or code. If the app's codes keep failing, use a recovery code.");
+		}
+		if (!response.ok) return show(await explain(response));
+		await show(); // For the new CSRF token
+	}
+	if (await act("POST", "/password/change", input, "Password changed.")) form.reset();
 };
 $("logout").onclick = () => {
 	$("confirm").hidden = $("recovery").hidden = true;

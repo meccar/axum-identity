@@ -128,7 +128,9 @@ impl SessionCookieOptions {
 	/// have been planted.
 	///
 	/// The origin of the request must have been checked, as
-	/// [`authenticate_with`](crate::web::auth::authenticate_with) does.
+	/// [`authenticate_with`](crate::web::auth::authenticate_with) does, **except for a request with an
+	/// `Authorization: Bearer` header**, whatever is in it. That matters only if your CORS settings
+	/// allow this header, together with cookies, for an origin that you do not trust.
 	#[must_use]
 	pub fn find_token(&self, headers: &HeaderMap) -> Option<SecretToken> {
 		match self.find(headers) {

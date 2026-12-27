@@ -9,6 +9,16 @@ repository = "https://github.com/meccar/axum-identity"
 readme = "README.md"
 keywords = ["axum", "identity", "authentication", "authorization"]
 categories = ["authentication", "web-programming"]
+# Only what a user of the crate needs. The documents are in the repository.
+include = [
+	"/src",
+	"/migrations",
+	"/tests",
+	"/examples",
+	"/build.rs",
+	"/README.md",
+	"/LICENSE-*",
+]
 
 [features]
 default = ["sqlite", "bcrypt", "web"]

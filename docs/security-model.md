@@ -2,7 +2,7 @@
 
 Audited at commit `6e110b8` and updated with each fix since. "Tested" findings were reproduced by running the crate; "by reading" ones were not.
 
-**The crate is not ready for production.** No finding in the table below is open, but some have remainders, and the release gates in the [release readiness audit](release-readiness-audit.md) are incomplete. Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
+**The crate is not ready for production.** No finding in the table below is open, but some have remainders, and release gates are incomplete: see the [release decision](PRODUCTION_RELEASE_DECISION.md). A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) found one high finding and five medium ones, all [fixed and attacked again](security/red-team/REMEDIATION_LOG.md). Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
 
 ## Scope
 
@@ -56,7 +56,8 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 - Passwords are hashed away from the async threads, a limited number at a time.
 - An administrator's lockout is stored apart from automatic ones and always applies.
 - A browser gets the session in a `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite`. Unsafe requests, also to sign in, have to come from the application's own origin or a listed one. See [Browser sessions](#browser-sessions).
-- Changing the email address inside a session needs a proof of identity that is at most 5 minutes old, and with two-factor on a second factor.
+- Changing the email address inside a session needs a proof of identity that is at most 5 minutes old, and with two-factor on a second factor. So does changing the password with two-factor on.
+- A new address can be proved before it replaces the old one. With `require_confirmed_email` on, there is no other way inside a session.
 - Every refusal by a rate limit is made before looking for the user, so it tells nothing about who exists.
 - `unsafe` code is forbidden. CI runs `cargo audit`.
 
@@ -67,10 +68,14 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Going around the second step | Nothing else issues a session while the flag is on. A host cannot claim a second factor, and `create` and `update` cannot change the flag |
 | Guessing a code | Five for each challenge. Five wrong ones in a row start a pause of 15 minutes, and 100, in a row or in 30 days, disable the authenticator. Counted before the check, so parallel guesses all count, wherever a code is accepted. With these limits, someone who knows the password has a chance of about 0.2% in a year ([calculation](mfa-design.md#why-lockout-is-not-enough)) |
 | Using a code again | The step it belongs to is stored in the statement that accepts it. Older ones are refused |
+| Someone with the password and a stolen session shuts the owner out with a new password | `change_password` needs a fresh proof with the second factor |
+| A stolen session prepares a new device, to confirm it later | What was begun ends with that session, also by `revoke_sessions`, and with every new security stamp. A session without an ID, from an old version, cannot begin |
 | A stolen session turns two-factor off or changes the device | A proof with password (and code, if two-factor is on) at most 5 minutes old, **and** a code in the call. None of these calls renews the proof, so codes alone never keep a session fresh |
 | Reading the database | Secrets are encrypted, codes and challenges hashed. A value copied to another user does not decrypt |
 
-**Not covered.** A page that imitates yours and passes password and code on at once: only passkeys prevent that. Someone who knows the password can disable the authenticator by guessing; the owner then needs a recovery code. Whoever has the database **and** the key can compute codes.
+**Not covered.** A page that imitates yours and passes password and code on at once: only passkeys prevent that. Whoever has the database **and** the key can compute codes.
+
+**The price of these limits.** Someone who knows the password can pause the authenticator with five wrong codes, again and again, and disable it after 100. Then the right code is refused as well, and a signed-in owner without a fresh proof cannot replace the very password that has leaked. Two ways stay open, and a thief has neither: **a recovery code**, which `confirm_identity` accepts all the time, and **a reset by mail**, which keeps two-factor on. Offer both where you ask for a code. A code that was not checked because of the pause does not count in the session, so the owner stays signed in, unless more than five requests run at once. A wrong password still counts, and the answer to a code is the same whether it was right or wrong.
 
 ## Browser sessions
 
@@ -82,7 +87,9 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | A script reads the cookie | `HttpOnly`. The script can still act as the user while the page is open |
 | A stolen session changes the address, to reset the password later | `change_email` needs a fresh proof |
 
-**Not covered.** A `GET` that changes something. A trusted origin that is itself taken over. `allow_clients_without_origin` lets requests without a session through if they do not say where they come from; they get no session cookie.
+**Not covered.** A `GET` that changes something. A trusted origin that is itself taken over. `allow_clients_without_origin` lets requests without a session through if they do not say where they come from; they get no session cookie, but any other cookie that the host sets, such as a two-factor challenge.
+
+Two settings of the host can undo the check. Middleware that turns a `GET` into a `POST` (`_method`) must run before it. And a request with a `Bearer` header is not checked, so CORS must not allow the `Authorization` header for foreign origins.
 
 `insecure_for_local_development` drops `Secure` and the prefix. `CookieSessions::with_cookie` refuses it unless the origin is on this computer.
 
@@ -95,6 +102,7 @@ They reduce load and guessing across many accounts. **No credential relies on th
 - `X-Forwarded-For` counts only from listed proxies, read from the right. List a network only if nobody else can connect from it. **Each listed proxy has to add the address it was called from, or replace the header.** One that passes it on unchanged lets every client choose its address. If you forget to list your proxy, all users share its limit.
 - Whoever knows a name can use up the limit of that account from several addresses, 50 attempts an hour by default. That keeps its owner from signing in, as the lockout does.
 - Whoever is signed in can learn with `change_email` whether an address is registered, as anyone can by registering. Limit it by user ID with `LimitedAction::EmailChange`.
+- For password and email changes, a limit by address can be used up by others in the same office or mobile network. `limit_address` counts only requests with a session there, and answers 401 to the rest, so it has to be inside `authenticate_with`. A signed-in user can still use it up: prefer a limit by session ID for the password and by user ID for the address. By user ID, a thief with a stolen session can use up the owner's password changes until that session is ended (RT-720).
 - A flood of keys with the same quota can make the in-memory limiter forget keys that were used only a little.
 - The address limit counts an IPv6 customer by the /64 network. Someone with a larger one has as many allowances as it has /64 networks.
 
@@ -120,6 +128,55 @@ They reduce load and guessing across many accounts. **No credential relies on th
 | SEC-16 | Fixed (was high) | README quick start had no real authentication | Tested |
 | SEC-17 | Fixed (was low) | Claims and logins were removed without an owner check | Tested |
 | SEC-18 | Fixed (was low) | Weak or ignored hashing settings | Tested |
+| SEC-19 | Fixed (was high). [MySQL hosts have to set up their pool for their own statements](#sec-19-on-mysql-hanging-up-kept-revoked-sessions-alive-fixed) | On MySQL, hanging up kept revoked sessions alive | Tested |
+
+### Found by the red team
+
+In the [report of 27 December 2026](security/red-team/RED_TEAM_REPORT.md). Tests repeat each one that is fixed in code, in `tests/contract` and for the example in `tests/sqlite/browser_example.rs`. RT-108 is only as far fixed as the table says.
+
+| ID | Severity | Finding | Now |
+| --- | --- | --- | --- |
+| RT-101 | Fixed (was medium) | A second `with_password_validator` removed the first | All of them apply |
+| RT-102 | Fixed (was medium) | A check on an `IdentityManager` did not reach a `SignInManager` made separately | `SignInManager::from_identity_manager` shares checks, options and hashing limit. **Two managers made separately still know nothing of each other** |
+| RT-103 | Fixed (was low) | One guess at a user with a very expensive hash held up all sign-ins | [Refused like a damaged hash](#sec-18-weak-or-ignored-hashing-settings-fixed) |
+| RT-104 | Fixed (was low) | Users stored without `create` could never be locked out | `UserAccount::new` turns lockout on. With SQL, set `lockout_enabled` yourself |
+| RT-105 | Fixed (was low) | Megabytes were read before cheap checks | Length and session are checked first. [Limits](#long-input) |
+| RT-106 | Fixed (was low) | Misspelt options were ignored, and some values switched lockout off | Unknown keys are errors. `IdentityOptions::validate` finds such values, but in code **you have to call it**. Every way through serde does, since RT-650 and RT-702 |
+| RT-107 | Fixed (was low) | Phone numbers could contain line breaks | `InvalidPhoneNumber`, a 400 |
+| RT-108 | Partly fixed (informational) | `x,victim@example.com` was a valid address | Refused, as are `"` `(` `)` `:` `;` `<` `>` `[` `]` and `\`. Invisible characters are still accepted, and so are fullwidth forms such as `，` and `＠`, which a mail system that normalizes them could read as `,` and `@`. A password may still equal the user name: check that in the handler |
+| RT-201 | Fixed (was medium) | With two-factor on, a stolen session and the password were enough to set a new password | `change_password` needs a fresh proof with the second factor. `IdentityManager::change_password` has no session, so the host has to ask |
+| RT-202 | Fixed (was medium) | `change_email` got around `require_confirmed_email`, and a mistyped address could reset the password | [Prove first, then change](#sec-7-addresses-were-confirmed-without-proof-fixed). Without the option, `change_email` still changes at once |
+| RT-203 | Fixed (was low) | The checklist called `Policy::authenticated_within` equal to the check of the manager. It accepts a password alone | `Policy::recently_authenticated` is equal |
+| RT-204 | Fixed (was low) | A new authenticator begun in a stolen session survived `revoke_sessions` and a new password | It can be confirmed only in the same session, under the same stamp. Sessions without an ID cannot enroll (RT-604) |
+| RT-205 | Fixed (was low) | `SignInAttempt::user` was there while the second factor was missing, and hosts with their own sessions could take it for signed in | It is there only for `Success`. The other is called `needs_second_factor` |
+| RT-206 | Fixed (was low) | In the browser example, a failing query after a change lost the session or the recovery codes | The example asks first |
+| RT-207 | Documented (informational) | Whoever knows the password can try codes in one session without end | [Stopped by the authenticator](#guessing-inside-a-session) |
+| RT-208 | Documented (informational) | Signing out with a token that was just replaced ends nothing | It says `false`, which the browser example no longer calls a success (RT-606). `revoke_session_by_id` ends it |
+| RT-209 | Fixed (was informational) | A proof dated in the future was fresh for as long as the clock was behind | Refused, if it is more than a minute ahead |
+| RT-210, RT-211 | Documented (informational) | What `allow_clients_without_origin`, a changed method and CORS do to the origin check | [Browser sessions](#browser-sessions) |
+| RT-302 | Documented (informational) | `Repository::update` and `bulk_upsert` move an external login to another user | On purpose, for imports. The warning is at both methods |
+| RT-310, RT-311 | Documented (informational) | Without foreign keys, a new user with an old ID gets the old roles. `migrate` does not see a dropped index | Up to whoever runs the database. The warning is at `migrate` |
+| RT-312 | Documented (informational) | With a stricter isolation level, parallel wrong guesses are not all counted | [Leave the default](#sec-5-a-concurrent-sign-in-undid-a-password-change-fixed) |
+| RT-313 | Documented (informational) | MySQL with `found_rows` off refuses sign-ins | The same place |
+| RT-414 | Documented (informational) | 5,000 claims cost 35 to 100 ms for each request | Nothing limits the number: keep it small |
+| RT-411 | Fixed (was low) | `AddressLimit::suggested` let everything through for password and email changes | 60 per hour for each address, and only requests with a session count (RT-651) |
+| RT-601 | Fixed in part (was low) | Someone who knows the password could keep the owner from changing it, and the owner's right codes ended the session | Codes that were not checked no longer count in the session. The rest is [the price](#two-factor-sign-in): offer a recovery code or a reset |
+| RT-602, RT-605, RT-701 | Fixed (was low) | A change of the email address that was begun in a stolen session outlived it, and one that was asked for during `revoke_sessions` survived | [Tied to the session](#sec-7-addresses-were-confirmed-without-proof-fixed) |
+| RT-603, RT-704 | Fixed (was informational) | A TOTP secret longer than 20 bytes that a host had stored itself never matched | Only what this version puts in front of a secret is cut off. A secret of exactly 52 bytes cannot be told from that |
+| RT-720 | Fixed (was low) | In the example, a thief with a stolen session could use up the owner's password changes | The example limits them by session |
+| RT-721 | Fixed (was low) | `revoke_sessions` could fail with a deadlock on PostgreSQL and MySQL while a session was in use | It tries again by itself |
+| RT-412 | Fixed (was low) | The example of `web::limit` limited nothing | Corrected, and tested |
+| RT-413 | Fixed (was low) | The search for the CSRF token read 2 MiB, whatever the host allowed | A `DefaultBodyLimit` outside `authenticate_with` counts. One on the route itself comes too late |
+
+#### Long input
+
+| Input | Limit |
+| --- | --- |
+| A new password | `max_length`. A longer one is not looked at any further, also not by checks of the host |
+| A password to check | 64 KiB, or four bytes for each character of `max_length` if that is more. A longer one is wrong for everyone, counts as a failure, and costs the usual hash and statements |
+| User name, address or role to look up | 4,096 bytes. A longer one finds nothing |
+
+These limits keep the server from working on such input, not from receiving it. **The host still has to limit the size of requests**, since every waiting sign-in keeps its request in memory.
 
 External logins match exactly on every database, and an identity that is linked cannot be linked again. `Repository::update` and `bulk_upsert` on `UserLogin` can still move it to another user, so use `add_login`.
 
@@ -133,8 +190,8 @@ IDs match exactly on every database too ([DB-17](database-design.md#db-17-mysql-
 | --- | --- |
 | `create_session`, `create_session_with` | That the user has just proved who they are. They do check two-factor, confirmation and lockout |
 | `start_challenge` | The same. After it, a code alone is enough |
-| `SessionStore::issue_session` and the other store methods | Password, second factor, confirmation and lockout. They check only that the user exists and has the given stamp |
-| `UserAccountManager::update`, the writes of `Repository` | Anything. They can turn two-factor off or replace a password hash |
+| `SessionStore::issue_session`, `renew_session`, `issue_challenge` with `complete_challenge`, and the other store methods | Password, second factor, confirmation and lockout. They check only that the user exists and has the given stamp |
+| `UserAccountManager::update`, the writes of `Repository` | Anything. They can turn two-factor off or replace a password hash. So can the methods of `TwoFactorStore` |
 | `disable_two_factor_without_proof`, `set_password`, `add_password` | Who is asking |
 
 ### Rows that wait for cleanup
@@ -143,7 +200,7 @@ Expired rows in `security_tokens` stay until `delete_expired_tokens`, and nothin
 
 ### SEC-1: Lockout was off for new users (fixed)
 
-`UserAccount::new` left `lockout_enabled` false and nothing changed it, so passwords could be guessed without limit. `create` now turns it on, unless `lockout.allowed_for_new_users` is false. Users created earlier keep their value: [turn lockout on for them](upgrading.md#steps).
+`UserAccount::new` left `lockout_enabled` false and nothing changed it, so passwords could be guessed without limit. `create` now sets it to `lockout.allowed_for_new_users`, and `UserAccount::new` turns it on for users who are stored another way. Users created earlier keep their value: [turn lockout on for them](upgrading.md#steps).
 
 #### Defaults and their cost
 
@@ -158,7 +215,7 @@ Expired rows in `security_tokens` stay until `delete_expired_tokens`, and nothin
 
 - The lockout is short, and failures during it neither extend it nor count towards the next.
 - An automatic lockout does not end sessions, so a signed-in user is not affected.
-- Guessing cannot stop a signed-in user from changing the password: failures do not change `concurrency_stamp`, and `change_password` ignores an automatic lockout. Inside a session, five wrong passwords end that session and nothing else, so a stolen one cannot be used for guessing: see [below](#guessing-inside-a-session).
+- Guessing passwords cannot stop a signed-in user from changing the password (with two-factor on, wrong **codes** [can](#two-factor-sign-in), until a recovery code or a reset): failures do not change `concurrency_stamp`, and `change_password` ignores an automatic lockout. Inside a session, five wrong passwords end that session and nothing else, so a stolen one cannot be used for guessing: see [below](#guessing-inside-a-session).
 - An administrator can lift a lockout with `set_lockout_end(None)`.
 
 #### Guessing inside a session
@@ -166,6 +223,8 @@ Expired rows in `security_tokens` stay until `delete_expired_tokens`, and nothin
 `SignInManager::change_password` and `confirm_password` take the session token. Each attempt is counted in the session before the password is checked, so parallel requests get no more than five checks between them. The count goes back to zero only together with a new token for the session. Requests that are given up still count. `IdentityManager::change_password` takes no session and counts nothing.
 
 Whoever guesses in one session can start another only by signing in, where the lockout applies.
+
+That stops guesses at the **password**. Someone who knows it can set the count back with `confirm_password`, and so try codes in `confirm_identity` for as long as they like. What stops them are the [limits of the authenticator](#two-factor-sign-in), a pause after five wrong codes and an end after 100, which no password lifts. A code sent during the pause is not checked, and with the right password it does not count in the session either.
 
 Alternatives considered:
 
@@ -223,7 +282,7 @@ Alternatives considered:
 | Unknown user | `InvalidCredentials`, at once | `InvalidCredentials`, one hash |
 | Wrong password | `InvalidCredentials`, one hash | the same |
 | User without a password | `InvalidCredentials`, no hash | `InvalidCredentials`, one hash |
-| Damaged stored hash | An error, or `InvalidCredentials` at once | `InvalidCredentials`, one hash, counted |
+| Damaged or unsupported stored hash | An error, or `InvalidCredentials` at once | `InvalidCredentials`, one hash, counted |
 | Locked, wrong or right password | `LockedOut`, at once | `InvalidCredentials`, one hash |
 | Confirmation missing, wrong password | `NotAllowed`, at once, never counted | `InvalidCredentials`, one hash, counted |
 | Confirmation missing, right password | `NotAllowed`, at once | `NotAllowed`, one hash |
@@ -306,11 +365,11 @@ User names are public in most applications. If yours must not tell which **email
 - Failures, resets, lockouts and hash upgrades write only their own columns. A hash is upgraded after the sign-in is accepted, and only if the old hash is still there. This changes no stamp, so repeated sign-ins cannot make a password change fail.
 - `SignInManager::authenticate` returns the user that was verified. `validate_security_stamp` tells the host whether a session is still valid.
 
-**Why no explicit transaction or isolation level is needed.** Each check and its write are one statement on one row, which every backend makes atomic. PostgreSQL waits for a concurrent change to commit and evaluates the condition again. MySQL locks the row and reads the latest committed version, even under `REPEATABLE READ`. SQLite allows one writer at a time. No transaction is held open while hashing. Reads and writes must go to the primary, not a replica. This assumes each server's default isolation level: with PostgreSQL set to `REPEATABLE READ` or stricter, parallel sign-ins can fail with a serialization error. On MySQL, keep SQLx's `found_rows` option on, as it is by default: with it off, sign-ins that change no value look refused.
+**Why no explicit transaction or isolation level is needed.** Each check and its write are one statement on one row, which every backend makes atomic. PostgreSQL waits for a concurrent change to commit and evaluates the condition again. MySQL locks the row and reads the latest committed version, even under `REPEATABLE READ`. SQLite allows one writer at a time. No transaction is held open while hashing. Reads and writes must go to the primary, not a replica. This assumes each server's default isolation level: with PostgreSQL set to `REPEATABLE READ` or stricter, parallel sign-ins can fail with a serialization error. **A wrong password that ends like this is not counted**, so guesses made in parallel lock the account later than they should. Leave the isolation level as it is. On MySQL, keep SQLx's `found_rows` option on, as it is by default: with it off, sign-ins that change no value look refused.
 
 **Not covered.** `UserAccountManager::update` and the stores still write every column without a check, so a stale copy saved there brings an old password back.
 
-**What the host must do.** Pass the user that `authenticate` returned to `create_session`, which refuses it if the password has changed since. A host with sessions of its own stores that user's `security_stamp` and calls `validate_security_stamp` on each request.
+**What the host must do.** Pass the user that `authenticate` returned to `create_session`, which refuses it if the password has changed since. A host with sessions of its own stores that user's `security_stamp` and calls `validate_security_stamp` on each request. That check cannot know whether the second factor is still missing, so such a session may start only for `SignInAttempt::user`.
 
 ### SEC-6: Lockout expiry and format problems (fixed)
 
@@ -338,7 +397,16 @@ User names are public in most applications. If yours must not tell which **email
 
 A changed user name or phone number now also rotates the security stamp.
 
-**Behaviour to know.** Asking for another token does not cancel earlier ones, because anyone may be able to ask. Confirming signs nobody out. `set_email` changes the address at once and leaves it unconfirmed; there is no "change it only after confirmation" yet ([R-20](implementation-roadmap.md#r-20-confirmation-tokens-main-part-done)).
+**Behaviour to know.** Asking for another token does not cancel earlier ones, because anyone may be able to ask. Confirming signs nobody out. `set_email` and `SignInManager::change_email` change the address at once and leave it unconfirmed.
+
+**Changing it only once it is proved.** `SignInManager::generate_email_change_token` needs a fresh proof and returns a token for the *new* address. It stores nothing else, so the old address stays in place. `confirm_email_change` checks that token and changes the address in one statement, confirms it, renews both stamps and keeps only the session of the request. All of it is one transaction.
+
+- It needs a session of the same user. Someone who receives such a mail by mistake and clicks cannot attach their address to a stranger's account.
+- The token ends with every new security stamp, and **with the session in which it was asked for**, however that ends. The ID of that session stands in front of the token, and the hash covers it. The transaction checks that the session is live. So it does not matter when the token was stored: one that is issued during `revoke_sessions` is worth nothing either. Another device can confirm while the first session goes on.
+- A session without an ID, from an old version, cannot ask: `InvalidToken`, until the user signs in again.
+- **Show the address and ask before you confirm.** Someone with a stolen session that is still live can send the owner the link for an address of their own, and wait for a click.
+- If someone else has taken the address meanwhile, the owner of the mailbox gets `DuplicateEmail`. Everyone else gets `InvalidToken`.
+- With `require_confirmed_email` on, `change_email` answers `NotAllowed`. Otherwise someone could sign in with a confirmed address and go on with one of someone else.
 
 **Not covered.** Phone tokens are meant for a link. Do not cut them down to a code of six digits: nothing counts wrong guesses. Someone can register with an address that is not theirs, and the owner may then confirm it by clicking. Let nobody act on an unconfirmed address, and never link accounts by one.
 
@@ -358,7 +426,7 @@ A changed user name or phone number now also rotates the security stamp.
 Characters are Unicode code points, and case works for every script. [How to keep the old rules](upgrading.md#new-rules-for-passwords).
 
 - **Signing in never applies the policy**, so existing passwords keep working.
-- **Common and leaked passwords are not blocked by themselves.** Add a check with `with_password_validator`. It comes on top of the options and cannot replace them. It is synchronous, so read a list into memory. To ask a service, do it in the handler, before the call.
+- **Common and leaked passwords are not blocked by themselves.** Add a check with `with_password_validator`. It comes on top of the options and cannot replace them, and several can be added. Every manager needs it: see RT-102 [above](#found-by-the-red-team). It is synchronous, so read a list into memory. To ask a service, do it in the handler, before the call.
 - **What the hasher cannot take** is refused with a reason: see `PasswordHasher::check_input`.
 - **No history of old passwords.** It makes people count upwards, and would mean storing more hashes.
 - **Passwords are not normalized.** `é` typed as one character or as two gives two passwords. Changing that would lock out users whose hash was made without it. Normalize to NFC in the host, everywhere, if your application is new and this matters to you.
@@ -371,6 +439,7 @@ Characters are Unicode code points, and case works for every script. [How to kee
 
 - At most `IdentityOptions::hashing.max_concurrent` run at once: by default as many as there are cores. The others wait in order, without a thread or a database connection.
 - A request that is dropped while waiting leaves the queue. A hash that has started cannot be stopped, so it keeps its place until it ends: hanging up does not get around the limit.
+- All cores hashing leave little for other requests. [How many to allow](performance-benchmarks.md#what-to-set).
 - Hashers, stored hashes and errors are unchanged. A panic in a hasher still reaches the caller.
 
 With 4 workers on 8 cores, 256 simultaneous sign-ins made a 1 ms timer up to 194 ms late before, and up to 21 ms late now, in about the same total time. With other programs keeping the machine busy it was 436 ms and 60 ms.
@@ -437,7 +506,7 @@ A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: tru
 
 ### SEC-15: Email validation accepted line breaks and spaces (fixed)
 
-`"a@b.co\r\nBcc: v"` was valid, so a host that built mail headers from it could be made to add some. Whitespace and control characters are now rejected. Addresses stored earlier are not checked again.
+`"a@b.co\r\nBcc: v"` was valid, so a host that built mail headers from it could be made to add some. Whitespace and control characters are now rejected, and so are characters with which a mail program would read a list or another address (RT-108). Addresses stored earlier are not checked again.
 
 ### SEC-16: README quick start had no real authentication (fixed)
 
@@ -471,22 +540,37 @@ The lower limits let through each combination that the OWASP Password Storage Ch
 
 Stored hashes are checked with the settings they contain, also with weaker ones, and replaced at the next sign-in. A custom `PasswordHasher` is not checked.
 
+**A stored hash that takes more than the most in this table is an error, and nothing is computed:** bcrypt with a cost over 16, and Argon2id with more than 1 GiB or with memory times iterations over 4,194,304. One guess at such a user, by anyone who knows the name, could otherwise keep a processor busy for minutes. A sign-in treats it like a damaged hash: `InvalidCredentials` after one hash, with `DamagedHash` as the reason. No hasher of this crate makes such hashes, but an import can bring them. [What to do about them](upgrading.md#hashes-that-take-too-much). A hash just below the limit still takes seconds and up to 1 GiB, so replace those of an import that are far above your own settings.
+
+### SEC-19: On MySQL, hanging up kept revoked sessions alive (fixed)
+
+**Cause.** A client that hung up at the wrong moment left its database connection in an open transaction. Whoever got that connection next read old data and wrote into a transaction that nobody committed: a revoked session was accepted, and a sign-out answered `true` but was not stored. Or the connection never came back, and other users waited for one. 20 to 30 requests with any account were enough. PostgreSQL and SQLite were not affected.
+
+**Fix.** On MySQL, the stores close the connection after a transaction or a single statement that was cut short: [DB-18](database-design.md#db-18-on-mysql-a-cancelled-request-left-its-transaction-open-fixed-was-high), and [DB-19](database-design.md#db-19-mysql-could-lose-the-connection-of-a-request-that-was-given-up-fixed-was-medium) for a connection that never came back, for which no account was needed.
+
+**Not covered.** The crate shares the pool with you. A transaction **of yours** that a client cuts short does the same harm to the sessions of this crate, and without TLS to the MySQL server a single statement of yours can cost a connection for good. One pool setting ends both.
+
 ## Checklist for host applications
 
+- [ ] On MySQL, set `after_release` on the pool [as shown](database-design.md#db-18-on-mysql-a-cancelled-request-left-its-transaction-open-fixed-was-high), for statements and transactions of your own. The crate guards only its own. Otherwise a client that hangs up during a transaction of yours can keep revoked sessions alive. Use TLS to the server.
 - [ ] After upgrading, turn lockout on for existing users, and always pass `lockout_on_failure: true`.
+- [ ] Call `IdentityOptions::validate` when the application starts.
 - [ ] Call `create_session` or `create_session_with` only with the user that `authenticate` returned. They do not check a password. Name only methods that the user has just passed.
 - [ ] Put `AuthenticatedUser` or `authorize` on every route that is not public, and test that each answers 401 without a token.
-- [ ] Pass `start_challenge` the user that `authenticate` returned, never one found by a name or ID from the client: a code alone would then be enough to sign in. In browsers, keep the challenge in a cookie of its own.
+- [ ] Pass `start_challenge` the user in `SignInAttempt::needs_second_factor`, never one found by a name or ID from the client: a code alone would then be enough to sign in. In browsers, keep the challenge in a cookie of its own.
 - [ ] Never accept `UserRole` or `UserClaim` from a request: they can still be deserialized, and storing one grants a privilege.
-- [ ] Log `TwoFactorAttempt::failure`, but answer every refusal alike. Write to the user when it is `Paused` or `AuthenticatorDisabled`, and when a recovery code was used: someone else may know the password.
+- [ ] Log `TwoFactorAttempt::failure`, but answer every refusal alike. Write to the user in `refused_user` when it is `Paused` or `AuthenticatorDisabled`, and when a recovery code was used: someone else may know the password.
 - [ ] Call `disable_two_factor_without_proof` only for an administrator who has checked who is asking. Never offer it by mail.
-- [ ] If you keep sessions of your own instead, store the `security_stamp` of the user that `authenticate` returned, and call `validate_security_stamp` on each request.
+- [ ] If you keep sessions of your own instead, start one only for `SignInAttempt::user`, never for `needs_second_factor`. Store the user's `security_stamp`, call `validate_security_stamp` on each request, and sign out everywhere with `update_security_stamp`: `revoke_sessions` does not know your sessions.
 - [ ] Rate-limit sign-in and registration by IP address and account, before calling `authenticate`, and set a request timeout: sign-ins wait for a free place to hash. List your proxies in `TrustedProxies`.
 - [ ] For browsers, put all routes with `authenticate_with` in one place, and test that a `POST` with a foreign `Origin` gets 403, also at the sign-in.
-- [ ] At sign-in, revoke the session that the browser brought along. At sign-out, end the session first and then remove the cookie.
+- [ ] At sign-in, revoke the session that the browser brought along. At sign-out, end the session first and then remove the cookie. Use `revoke_session_by_id` with the ID from `Principal::session`: it also ends a session that someone has just given another token. If you have only the token and `revoke_session` answers `false`, do not report success: tell the user to sign in again and look at the list of sessions.
+- [ ] Where you ask for a code, also offer a recovery code and a password reset by mail: wrong codes of someone else can pause or disable the authenticator.
+- [ ] Do every query you need for the answer before a call that changes the token or returns recovery codes. If one fails afterwards, both are lost.
 - [ ] Before something sensitive that has no method of its own, use `find_recently_authenticated_user`.
 - [ ] Show one message for every refused sign-in. Log `SignInAttempt::failure`, but never return it.
-- [ ] Create one `SignInManager` when the application starts, and clone it. Each new one has a hashing limit of its own.
+- [ ] Create one `SignInManager` when the application starts, and clone it. Each new one has a hashing limit and password checks of its own. If you need an `IdentityManager` too, use `identity_manager()` or `from_identity_manager`.
+- [ ] Limit the size of requests, with a small limit for forms and sign-ins.
 - [ ] After restoring a backup, delete all rows of `security_tokens` before the application starts: [why](upgrading.md#restoring-a-backup).
 - [ ] Never call methods of a store or of `UserAccountManager` from a handler: see [Ways to start a session](#ways-to-start-a-session).
 - [ ] Never call `confirm_email_without_proof` or `confirm_phone_number_without_proof` because of a request from the user.
@@ -496,12 +580,17 @@ Stored hashes are checked with the settings they contain, also with weaker ones,
 - [ ] Put a reset token in the fragment of a link (`#token=…`), or keep the page's URL out of logs and `Referer` headers.
 - [ ] Never print `password_hash`, `security_stamp` or a token, and log only `code()` and `kind()` of database errors: on MySQL their text contains values of the row.
 - [ ] Treat `RequiresTwoFactor` as not signed in.
-- [ ] Give imported users a security stamp with `update_security_stamp`. Without one they can sign in, but cannot get a session or a reset token.
+- [ ] Give imported users a security stamp with `update_security_stamp`. Without one they can sign in, but cannot get a session or a reset token. Import them with `lockout_enabled` on, or their passwords can be guessed without limit. `UserAccount::new` sets it.
 - [ ] For a signed-in user, call `SignInManager::change_password`. The method of `IdentityManager` does not count wrong passwords.
-- [ ] When it answers `ProofRequired`, ask with `confirm_password`. `Policy::authenticated_within` does the same for a whole route.
+- [ ] On `ProofRequired`, ask with `confirm_password`, or with `confirm_identity` if two-factor is on. For a whole route, use `Policy::recently_authenticated`. `Policy::authenticated_within` accepts the password alone, also from users with two-factor on.
 - [ ] On `ConcurrencyFailure` or a store error, load the user again and repeat the change. Do not save users through `UserAccountManager` or a store: those writes are unconditional.
 - [ ] Put the user's ID in a reset link as well. Looking the user up by address when the link is used takes longer for one that exists.
 - [ ] Send reset and confirmation mail only to the stored address, never the one typed in.
-- [ ] After `change_email`, tell the old address.
+- [ ] Limit password changes by session ID and email changes by user ID, not only by address. `limit_address` for them belongs inside `authenticate_with`.
+- [ ] Read `IdentityOptions` where an error stops the start, never into a flattened `Option` or an untagged enum. Call `validate` if you put it together from groups.
+- [ ] Change addresses with `generate_email_change_token` and `confirm_email_change`, and tell the old address. Show the new address and ask before you confirm it. Decide nothing by an address unless `Principal::email_confirmed()` is true.
+- [ ] Never pass an entity made from a request to `update` or `bulk_upsert` of a store.
+- [ ] Leave foreign keys and the isolation level of the connections as they are. `migrate` does not notice an index or a foreign key that somebody has dropped: compare the schema after work done by hand.
+- [ ] Keep roles and claims to a few dozen for each user. All of them are read for every request.
 - [ ] When you remove a claim or login, pass the ID of the signed-in user, not one from the request.
-- [ ] Call `delete_expired_tokens` regularly. On MySQL, ending all sessions of a user (`revoke_sessions`) at the moment when one of them is used or ended can make either request fail with a deadlock error, `revoke_session_by_id` included. Nothing is half done: try again.
+- [ ] Call `delete_expired_tokens` regularly. A request that uses a session at the moment when it is ended can fail with a deadlock error on MySQL and PostgreSQL. Nothing is half done: try again. Ending sessions repeats itself.

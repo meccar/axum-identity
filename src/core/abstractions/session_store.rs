@@ -101,6 +101,21 @@ pub trait SessionStore<TId: IdentityId>: SecurityTokenStore<TId> {
 		change: SessionEmailChange<'_, TId>,
 	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
 
+	/// Like [`Self::change_email_in_session`], but the address becomes confirmed, because the user owns a
+	/// live token for `TokenPurpose::EmailChange` with the hash `confirmation`, which is about this
+	/// address, **and** a live session with the ID `asked_in`. That is where the change was asked for. It
+	/// can be the session of `change` or another one, and may have had any number of new tokens since.
+	///
+	/// The checks of that token and session must be part of the same atomic step, and of parallel calls
+	/// with one token only one may succeed. The new security stamp makes the token, and every other one
+	/// of the user, unusable. Returns `false`, changing nothing, also if one of the two is not live.
+	fn confirm_email_in_session(
+		&self,
+		change: SessionEmailChange<'_, TId>,
+		confirmation: &str,
+		asked_in: &str,
+	) -> impl Future<Output = Result<bool, StoreError<TId, Self>>> + Send;
+
 	/// Returns the live sessions of a user, newest first and at most [`MAX_LISTED_SESSIONS`], with
 	/// their times. See [`SessionInfo::with_times`].
 	fn list_sessions(
@@ -233,7 +248,8 @@ impl<TId: fmt::Debug> fmt::Debug for SessionPasswordChange<'_, TId> {
 	}
 }
 
-/// What to check and write for [`SessionStore::change_email_in_session`].
+/// What to check and write for [`SessionStore::change_email_in_session`] and
+/// [`SessionStore::confirm_email_in_session`].
 #[derive(Clone, Copy)]
 pub struct SessionEmailChange<'a, TId> {
 	pub user_id: &'a TId,

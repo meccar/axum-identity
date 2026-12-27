@@ -27,10 +27,15 @@ pub trait Repository<E: Entity>: Send + Sync {
 		&self,
 		entity: &E,
 	) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
-	/// Writes every column, whatever changed since `entity` was loaded.
+	/// Writes every column, whatever changed since `entity` was loaded. Fails if the row does not
+	/// exist: the SQL stores return `sqlx::Error::RowNotFound`.
 	///
 	/// For users, prefer `IdentityManager::update`: an outdated copy written here brings back an old
 	/// password, security stamp or lockout.
+	///
+	/// **Never pass on an entity made from a request.** A `UserLogin` or `UserToken` with the key of
+	/// another user's would move to the user it names, or overwrite the value. Use `add_login` and
+	/// `set_token`, with the ID of the signed-in user.
 	fn update(
 		&self,
 		entity: &E,
@@ -54,13 +59,15 @@ pub trait Repository<E: Entity>: Send + Sync {
 	/// Simultaneous batches that change the same rows in another order can deadlock. The database
 	/// then ends one of them with an error, and it changed nothing: sort the batch, or try again.
 	///
-	/// This replaces whole rows on purpose. Never register users with it.
+	/// This replaces whole rows on purpose. Never register users with it, and never pass on entities
+	/// made from a request: a `UserLogin` moves to the user it names.
 	fn bulk_upsert(
 		&self,
 		entities: &[E],
 		conflict_columns: &[&str],
 	) -> impl Future<Output = Result<u64, Self::Error>> + Send;
-	/// Like [`Self::update`] for many: every column, without the checks of a manager.
+	/// Like [`Self::update`] for many: every column, without the checks of a manager. A missing row is
+	/// no error: the result says how many there were.
 	fn bulk_update(&self, entities: &[E]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 	fn bulk_delete(&self, ids: &[E::Id]) -> impl Future<Output = Result<u64, Self::Error>> + Send;
 

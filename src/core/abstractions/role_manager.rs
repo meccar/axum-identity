@@ -24,7 +24,8 @@ pub trait TRoleManager<TId: IdentityId>: Send + Sync {
 		role: &Role<TId>,
 	) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send;
 
-	/// Updates a role. Fails if another one has the same name, whatever its case.
+	/// Updates a role. Fails if it does not exist, or if another one has the same name, whatever its
+	/// case.
 	fn update(
 		&self,
 		role: &Role<TId>,

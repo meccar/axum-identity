@@ -9,6 +9,7 @@ use crate::core::entities::{UserToken, UserTokenKey};
 use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn};
 
 impl<DB, TId> SqlEntity<DB> for UserToken<TId>
 where
@@ -120,7 +121,7 @@ where
 			.push(" AND name = ")
 			.push_bind(name)
 			.build_query_as::<UserToken<TId>>()
-			.fetch_optional(self.pool())
+			.fetch_optional_on(self.pool())
 			.await
 	}
 
@@ -136,7 +137,7 @@ where
 			.push_bind(login_provider)
 			.push(" AND name = ")
 			.push_bind(name);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -145,7 +146,7 @@ where
 		let result = q
 			.push_bind(user_id.clone())
 			.build()
-			.execute(self.pool())
+			.execute_on(self.pool())
 			.await?;
 		usize::try_from(result.rows_affected())
 			.map_err(|error| sqlx::Error::Protocol(error.to_string()))

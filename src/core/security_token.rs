@@ -13,6 +13,8 @@ pub enum TokenPurpose {
 	Session,
 	EmailConfirmation,
 	PhoneConfirmation,
+	/// Puts a confirmed address in place of the old one.
+	EmailChange,
 	/// Between the password and the second factor.
 	TwoFactor,
 }
@@ -26,6 +28,7 @@ impl TokenPurpose {
 			Self::Session => "session",
 			Self::EmailConfirmation => "email-confirmation",
 			Self::PhoneConfirmation => "phone-confirmation",
+			Self::EmailChange => "email-change",
 			Self::TwoFactor => "two-factor",
 		}
 	}
@@ -45,6 +48,12 @@ impl SecretToken {
 	/// Panics if the operating system cannot supply random bytes. There is no safe way to go on.
 	pub(crate) fn generate() -> Self {
 		Self(hex(&random_bytes()))
+	}
+
+	/// Creates a token that says in which session it was asked for. The ID stands in front and is no
+	/// secret, but the hash covers it, so nobody can put in another.
+	pub(crate) fn generate_in_session(session_id: &str) -> Self {
+		Self(format!("{session_id}.{}", Self::generate().0))
 	}
 
 	/// For other secrets that are shown once.
@@ -69,6 +78,11 @@ impl fmt::Debug for SecretToken {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
 		f.write_str("SecretToken([redacted])")
 	}
+}
+
+/// The ID in a token from [`SecretToken::generate_in_session`], as whoever sent the token claims.
+pub(crate) fn session_in(token: &str) -> Option<&str> {
+	token.rsplit_once('.').map(|(session_id, _)| session_id)
 }
 
 /// The form in which a token is stored and looked up.
@@ -128,6 +142,15 @@ mod tests {
 		assert!(tokens.iter().all(|t| t.len() == 64));
 		let token = SecretToken::generate();
 		assert!(!format!("{token:?}").contains(token.expose()));
+	}
+
+	#[test]
+	fn a_token_names_the_session_it_was_asked_for_in() {
+		let token = SecretToken::generate_in_session("01ABC");
+		assert_eq!(token.expose().len(), 5 + 1 + 64);
+		assert_eq!(session_in(token.expose()), Some("01ABC"));
+		assert_eq!(session_in("a.b.c"), Some("a.b"));
+		assert_eq!(session_in(SecretToken::generate().expose()), None);
 	}
 
 	#[test]

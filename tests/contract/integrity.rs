@@ -82,12 +82,16 @@ where
 	expect(&[first, second, third, fourth]).await;
 
 	store.update(&changed).await.unwrap();
+	// Writing what is there already is no failure.
+	store.update(&changed).await.unwrap();
 	expect(&[&changed, second, third, fourth]).await;
 	assert_eq!(store.bulk_update(&rows[..2]).await.unwrap(), 2);
 	expect(&[first, second, third, fourth]).await;
 
 	assert!(store.delete(&first.id()).await.unwrap());
 	assert!(!store.delete(&first.id()).await.unwrap());
+	let gone = store.update(&changed).await.unwrap_err();
+	assert!(matches!(gone, sqlx::Error::RowNotFound), "{gone}");
 	expect(&[second, third, fourth]).await;
 	assert_eq!(
 		store.bulk_update(&rows[..2]).await.unwrap(),
@@ -550,25 +554,18 @@ async fn simultaneous_registrations_of_one_email_create_one_user() {
 		("carol", "me@Example.com"),
 		("dave", "ME@EXAMPLE.COM"),
 	];
-	// The database keeps addresses unique whatever the option says, and never overwrites a user.
-	for require_unique_email in [true, false] {
-		let db = db!(migrated());
-		let mut options = IdentityOptions::default();
-		options.user.require_unique_email = require_unique_email;
-		let results = register(&db, options, users).await;
-		assert_one_winner(&db, results, |error| {
-			matches!(error, IdentityError::DuplicateEmail)
-		})
-		.await;
-	}
+	let db = db!(migrated());
+	let results = register(&db, IdentityOptions::default(), users).await;
+	assert_one_winner(&db, results, |error| {
+		matches!(error, IdentityError::DuplicateEmail)
+	})
+	.await;
 }
 
 #[tokio::test]
 async fn a_conflicting_change_reports_the_duplicate_and_keeps_both_users() {
 	let db = db!(migrated());
-	let mut options = IdentityOptions::default();
-	options.user.require_unique_email = false;
-	let sign_in = crate::common::sign_in_with(&db.pool, options);
+	let sign_in = sign_in(&db.pool);
 	let manager = sign_in.identity_manager();
 	let (alice, mut bob) = two_users(&db).await;
 	let before = bob.clone();
