@@ -236,9 +236,35 @@ where
 	}
 }
 
-/// Drops the future when it has had to wait `waits` times. Returns whether it finished before that.
+/// Gives up a call after each number of waits in turn. An answer sometimes arrives before anyone has
+/// to wait for it, on every database, so how often a call waits is partly luck. That is why only
+/// several calls in a row that finish show that there is nothing left to give up.
 #[allow(dead_code)] // Not every test binary needs it
-pub(crate) async fn give_up_after<F: Future>(waits: usize, future: F) -> bool {
+#[derive(Default)]
+pub(crate) struct GiveUps {
+	pub(crate) waits: usize,
+	finished: usize,
+}
+
+#[allow(dead_code)]
+impl GiveUps {
+	pub(crate) fn done(&self) -> bool {
+		self.finished == 5
+	}
+
+	pub(crate) async fn run<F: Future>(&mut self, call: F) {
+		if give_up_after(self.waits, call).await {
+			self.finished += 1;
+		} else {
+			self.finished = 0;
+			self.waits += 1;
+		}
+	}
+}
+
+/// Drops the future when it has had to wait `waits` times. Returns whether it finished before that.
+#[allow(dead_code)]
+async fn give_up_after<F: Future>(waits: usize, future: F) -> bool {
 	let mut future = std::pin::pin!(future);
 	let mut waited = 0;
 	std::future::poll_fn(|cx| {

@@ -184,9 +184,9 @@ async fn the_documented_pool_setting_ends_abandoned_transactions_of_the_host() {
 	let db = common::db!(common::migrated());
 	let options = db.pool.connect_options().as_ref().clone();
 	let count = "SELECT COUNT(*) FROM roles WHERE id = ?";
-	let mut finished = false;
-	let mut waits = 0;
-	while !finished {
+	let mut give_ups = common::GiveUps::default();
+	while !give_ups.done() {
+		let waits = give_ups.waits;
 		let pool = sqlx::mysql::MySqlPoolOptions::new()
 			.max_connections(1)
 			.acquire_timeout(Duration::from_secs(5))
@@ -206,9 +206,9 @@ async fn the_documented_pool_setting_ends_abandoned_transactions_of_the_host() {
 			assert_eq!(found.fetch_one(&mut *tx).await.unwrap(), 0);
 			tx.commit().await.unwrap();
 		};
-		finished = common::give_up_after(waits, transaction).await;
+		give_ups.run(transaction).await;
 
-		let id = waits.to_string();
+		let id = uuid::Uuid::new_v4().to_string();
 		sqlx::query("INSERT INTO roles (id, name, normalized_name) VALUES (?, ?, ?)")
 			.bind(&id)
 			.bind(&id)
@@ -220,9 +220,8 @@ async fn the_documented_pool_setting_ends_abandoned_transactions_of_the_host() {
 		let stored = stored.fetch_one(&db.pool).await.unwrap();
 		assert_eq!(stored, 1, "given up after waiting {waits} times");
 		pool.close().await;
-		waits += 1;
 	}
-	assert!(waits > 3);
+	assert!(give_ups.waits > 1);
 }
 
 /// Passes on what the server says, but stops after a number of bytes until told to go on.

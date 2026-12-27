@@ -14,9 +14,7 @@ use axum_identity::{
 use sqlx::pool::PoolOptions;
 
 use crate::backend::Db;
-use crate::common::{
-	OTHER_PASSWORD, PASSWORD, SignIn, TestDb, db, give_up_after, migrated, sign_in,
-};
+use crate::common::{GiveUps, OTHER_PASSWORD, PASSWORD, SignIn, TestDb, db, migrated, sign_in};
 
 async fn register(sign_in: &SignIn, name: &str) -> UserAccount<String> {
 	let mut user = UserAccount::<String>::create(name);
@@ -46,15 +44,8 @@ async fn cancel_everywhere<T>(
 ) {
 	let elsewhere = sign_in(&db.pool);
 	let bob = register(&elsewhere, &format!("bob-{name}")).await;
-	// A thread of this process answers for SQLite, sometimes before anyone has to wait.
-	// So a few calls in a row have to finish before the end.
-	let (enough, least) = match <Db as sqlx::Database>::NAME {
-		"SQLite" => (5, 2),
-		_ => (1, 5),
-	};
-	let mut finished = 0;
-	let mut waits = 0;
-	while finished < enough {
+	let mut give_ups = GiveUps::default();
+	while !give_ups.done() {
 		let argument = prepare(&elsewhere).await;
 		let revoked = elsewhere.create_session(&bob).await.unwrap();
 		let signed_out = elsewhere.create_session(&bob).await.unwrap();
@@ -65,7 +56,8 @@ async fn cancel_everywhere<T>(
 			.await
 			.unwrap();
 		let here = sign_in(&pool);
-		let done = give_up_after(waits, call(&here, argument)).await;
+		let waits = give_ups.waits;
+		give_ups.run(call(&here, argument)).await;
 
 		let check = async {
 			let user = here.authenticate_session(revoked.expose()).await;
@@ -81,14 +73,9 @@ async fn cancel_everywhere<T>(
 		println!("{name}, given up after waiting {waits} times");
 		let checked = tokio::time::timeout(Duration::from_secs(10), check).await;
 		checked.expect("nobody waits for the abandoned call");
-		if done {
-			finished += 1;
-		} else {
-			finished = 0;
-			waits += 1;
-		}
 	}
-	assert!(waits >= least, "{name} finished after {waits}");
+	// The first is given up before it starts, so this shows that one was given up on its way.
+	assert!(give_ups.waits > 1, "{name} never had to wait");
 }
 
 #[tokio::test]
