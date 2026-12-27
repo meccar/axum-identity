@@ -1,7 +1,7 @@
 use axum_identity::core::abstractions::internal::PageRequest;
 use axum_identity::core::abstractions::repository::Repository;
 use axum_identity::infra::stores::role_store::SqlRoleStore;
-use axum_identity::{Role, RoleManager};
+use axum_identity::{Role, RoleManager, TRoleManager};
 
 use crate::backend::Db;
 use crate::common::{db, migrated};
@@ -35,6 +35,27 @@ async fn manager_creates_finds_updates_and_deletes() {
 	assert_eq!(roles.find_by_name("admin").await.unwrap(), None);
 	assert!(roles.delete(&admin.id).await.unwrap());
 	assert_eq!(roles.find_by_id(&admin.id).await.unwrap(), None);
+	assert_eq!(roles.find_by_id(&editor.id).await.unwrap(), Some(editor));
+}
+
+/// It used to look like a success (IMP-1).
+#[tokio::test]
+async fn updating_a_role_that_is_gone_fails_and_brings_nothing_back() {
+	let db = db!(migrated());
+	let roles = RoleManager::new(SqlRoleStore::<Db, String>::new(db.pool.clone()));
+	let (admin, editor) = (role("1", "admin"), role("2", "editor"));
+	roles.create(&admin).await.unwrap();
+	roles.create(&editor).await.unwrap();
+	assert!(roles.delete(&admin.id).await.unwrap());
+	for missing in [&admin, &role("3", "never")] {
+		for error in [
+			roles.update(missing).await.unwrap_err(),
+			TRoleManager::update(&roles, missing).await.unwrap_err(),
+		] {
+			assert!(matches!(error, sqlx::Error::RowNotFound), "{error}");
+		}
+		assert_eq!(roles.find_by_id(&missing.id).await.unwrap(), None);
+	}
 	assert_eq!(roles.find_by_id(&editor.id).await.unwrap(), Some(editor));
 }
 
@@ -95,4 +116,20 @@ async fn unknown_sort_columns_are_rejected() {
 	let request = PageRequest::new(1, 10).order_by("name\"; DROP TABLE roles; --", false);
 	let error = roles.find_page(&request).await.unwrap_err();
 	assert!(matches!(error, sqlx::Error::ColumnNotFound(_)), "{error}");
+}
+
+/// They are not even normalized: a test next to `normalize_role_name` shows that.
+#[tokio::test]
+async fn a_role_name_of_megabytes_finds_nothing_and_cannot_be_stored() {
+	let db = db!(migrated());
+	let roles = RoleManager::new(SqlRoleStore::<Db, String>::new(db.pool.clone()));
+	roles
+		.create(&Role::<String>::create("admin"))
+		.await
+		.unwrap();
+	let endless = "a\u{301}\u{316}".repeat(400_000);
+	assert!(roles.find_by_name(&endless).await.unwrap().is_none());
+	assert!(roles.create(&Role::create(&endless)).await.is_err());
+	let padded = format!("admin{}", " ".repeat(4000));
+	assert!(roles.find_by_name(&padded).await.unwrap().is_some());
 }

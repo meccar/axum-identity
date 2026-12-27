@@ -139,12 +139,16 @@ This covers R-20 and most of R-09.
 ### Release gate
 
 - [x] DB-7, DB-16 and DB-17 are fixed.
-- [ ] No open finding of medium severity or higher. Open: IMP-1 and IMP-5 of the [feature matrix](feature-matrix.md#implementation-defects).
+- [x] No open finding of medium severity or higher in the code. IMP-1 and IMP-5 of the [feature matrix](feature-matrix.md#implementation-defects) were the last.
 - [ ] Someone who did not write the code has reviewed sign-in, two-factor, cookies and external sign-in.
 - [ ] Load tests: more sign-ins than can be hashed, a slow database, Redis stopped.
-- [ ] Every optional feature is tested alone and with all others, on each database.
+- [x] Every optional feature is tested alone and with all others, on each database.
+- [x] A red-team exercise against the crate, with its findings fixed: [report](security/red-team/RED_TEAM_REPORT.md).
 - [ ] A minimal build has no dependency from an optional feature, checked in CI.
-- [ ] Licence files exist, and the API items of R-16 to R-19 are decided.
+- [x] Licence files exist.
+- [ ] The API items of R-16 to R-19 are decided.
+
+The present decision: [PRODUCTION_RELEASE_DECISION.md](PRODUCTION_RELEASE_DECISION.md).
 
 Passing this gate makes the crate a reasonable candidate. Whether it is ready for a certain application also depends on the [host's part](security-model.md#checklist-for-host-applications).
 

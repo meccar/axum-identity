@@ -12,6 +12,7 @@ use crate::infra::helpers::sql_entity::ColumnBinder;
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::base_store::check_texts;
 use crate::infra::stores::db_id::DbId;
+use crate::infra::stores::transaction::QueryOn;
 
 impl<DB, TId> SqlEntity<DB> for UserAccount<TId>
 where
@@ -171,7 +172,7 @@ where
 		));
 		q.push(" WHERE id = ").push_bind(user.id.clone());
 		push_equals(&mut q, "concurrency_stamp", expected_stamp);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -196,7 +197,7 @@ where
 			.push_bind(failure.now)
 			.push(")")
 			.build()
-			.execute(self.pool())
+			.execute_on(self.pool())
 			.await?;
 		Ok(())
 	}
@@ -206,7 +207,7 @@ where
 		q.push(CLEAR_FAILURES)
 			.push(" WHERE id = ")
 			.push_bind(user_id.clone());
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -227,7 +228,7 @@ where
 			None => q.push("NULL, ").push(CLEAR_FAILURES),
 		};
 		q.push(" WHERE id = ").push_bind(user_id.clone());
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -243,7 +244,7 @@ where
 			.push_bind(verified.id.clone());
 		push_equals(&mut q, "password_hash", verified.password_hash.as_deref());
 		push_equals(&mut q, "security_stamp", verified.security_stamp.as_deref());
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -274,7 +275,7 @@ where
 				.push_bind(completion.now)
 				.push(")");
 		}
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 }

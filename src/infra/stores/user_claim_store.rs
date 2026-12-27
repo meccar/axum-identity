@@ -9,6 +9,7 @@ use crate::core::entities::UserClaim;
 use crate::infra::helpers::sql_entity::ColumnBinder;
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn};
 
 impl<DB, TId> SqlEntity<DB> for UserClaim<TId>
 where
@@ -76,7 +77,7 @@ where
 		));
 		q.push_bind(user_id.clone())
 			.build_query_as::<UserClaim<TId>>()
-			.fetch_all(self.pool())
+			.fetch_all_on(self.pool())
 			.await
 	}
 
@@ -85,7 +86,7 @@ where
 		q.push_bind(claim_id.clone())
 			.push(" AND user_id = ")
 			.push_bind(user_id.clone());
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -94,7 +95,7 @@ where
 		let result = q
 			.push_bind(user_id.clone())
 			.build()
-			.execute(self.pool())
+			.execute_on(self.pool())
 			.await?;
 		usize::try_from(result.rows_affected())
 			.map_err(|error| sqlx::Error::Protocol(error.to_string()))

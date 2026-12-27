@@ -9,6 +9,7 @@ use crate::core::entities::{UserRole, UserRoleKey};
 use crate::infra::helpers::sql_entity::{ColumnBinder, KeyBinder};
 use crate::infra::stores::BaseStore;
 use crate::infra::stores::db_id::DbId;
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn};
 
 impl<DB, TId> SqlEntity<DB> for UserRole<TId>
 where
@@ -75,7 +76,7 @@ where
 		q.push_bind(user_id.clone())
 			.push(" AND role_id = ")
 			.push_bind(role_id.clone());
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -87,7 +88,7 @@ where
 		));
 		q.push_bind(user_id.clone())
 			.build_query_as::<UserRole<TId>>()
-			.fetch_all(self.pool())
+			.fetch_all_on(self.pool())
 			.await
 	}
 
@@ -99,7 +100,7 @@ where
 		));
 		q.push_bind(role_id.clone())
 			.build_query_as::<UserRole<TId>>()
-			.fetch_all(self.pool())
+			.fetch_all_on(self.pool())
 			.await
 	}
 }

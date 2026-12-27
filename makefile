@@ -1,51 +1,14 @@
 
-COMPOSE = docker compose -f docker/compose.yml
-ENV_FILE ?= .env.dev
-
-.PHONY: rebuild shell install dev down restart logs ps config config-env generate migrate studio seed db-shell \
-        format format-check lint check test test-databases audit verify
-
-# ==========================================
-# Docker
-# ==========================================
-
-rebuild:
-	$(COMPOSE) --env-file $(ENV_FILE) up -d --build --force-recreate server
-
-shell:
-	$(COMPOSE) --env-file $(ENV_FILE) exec server sh
-
-install:
-	$(COMPOSE) --env-file $(ENV_FILE) exec server bun install
-
-dev:
-	$(COMPOSE) --env-file $(ENV_FILE) up -d
-
-down:
-	$(COMPOSE) --env-file $(ENV_FILE) down
-
-restart:
-	$(COMPOSE) --env-file $(ENV_FILE) up -d --force-recreate
-
-logs:
-	$(COMPOSE) --env-file $(ENV_FILE) logs -f
-
-ps:
-	$(COMPOSE) --env-file $(ENV_FILE) ps
-
-config:
-	$(COMPOSE) --env-file $(ENV_FILE) config
-
-config-env:
-	$(COMPOSE) --env-file $(ENV_FILE) config --environment
-
+.PHONY: format format-check lint check test test-databases audit verify
 
 # ==========================================
 # Rust Code Quality
 # ==========================================
 
-# Each backend alone, and SQLite with one optional feature at a time
-FEATURE_SETS = sqlite postgres mysql sqlite,web sqlite,bcrypt sqlite,mfa
+# Each backend alone, and with one optional feature at a time
+FEATURE_SETS = sqlite sqlite,web sqlite,bcrypt sqlite,mfa \
+               postgres postgres,web postgres,bcrypt postgres,mfa \
+               mysql mysql,web mysql,bcrypt mysql,mfa
 
 # Automatically format the entire workspace
 format:
@@ -91,4 +54,6 @@ audit:
 
 # Run the complete local quality gate
 verify: format-check lint check test
-	@echo "All quality checks passed!"
+	@test -n "$$TEST_POSTGRES_URL" || echo "NOT TESTED: PostgreSQL (TEST_POSTGRES_URL is not set)"
+	@test -n "$$TEST_MYSQL_URL" || echo "NOT TESTED: MySQL (TEST_MYSQL_URL is not set)"
+	@echo "All checks that ran have passed."

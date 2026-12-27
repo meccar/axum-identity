@@ -51,6 +51,15 @@ use crate::web::csrf::{self, CookieSessions, OriginCheck};
 #[derive(Clone)]
 struct SignedIn<TId>(Principal<TId>);
 
+/// Next to [`SignedIn`], for whoever does not know the type of the ID.
+#[derive(Clone)]
+struct HasSession;
+
+/// Whether the middleware has found a valid session.
+pub(super) fn has_session(request: &Request) -> bool {
+	request.extensions().get::<HasSession>().is_some()
+}
+
 /// The token by which the request asked to be signed in, valid or not.
 #[derive(Clone)]
 struct Presented(SecretToken);
@@ -113,6 +122,7 @@ async fn identify<M: SessionAuthenticator>(
 	next: Next,
 ) -> Response {
 	request.extensions_mut().remove::<SignedIn<M::Id>>();
+	request.extensions_mut().remove::<HasSession>();
 	request.extensions_mut().remove::<Presented>();
 	// Keeps tokens out of anything after this that prints the headers.
 	if let Entry::Occupied(mut headers) = request.headers_mut().entry(AUTHORIZATION) {
@@ -154,6 +164,7 @@ async fn identify<M: SessionAuthenticator>(
 					};
 				}
 				request.extensions_mut().insert(SignedIn(user));
+				request.extensions_mut().insert(HasSession);
 			}
 			Ok(None) => {}
 			Err(error) => return error.into_response(),

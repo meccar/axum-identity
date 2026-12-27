@@ -38,7 +38,11 @@ async fn only_an_accepted_sign_in_returns_the_user() {
 	set_two_factor(&db.pool, &mut alice, true).await;
 	let half = sign_in.authenticate("alice", PASSWORD, true).await.unwrap();
 	assert_eq!(half.result, SignInResult::RequiresTwoFactor);
-	assert_eq!(half.user, users.find_by_id(&alice.id).await.unwrap());
+	assert_eq!(half.user, None);
+	assert_eq!(
+		half.needs_second_factor,
+		users.find_by_id(&alice.id).await.unwrap()
+	);
 	users
 		.set_lockout_end(&mut alice, Some(i64::MAX))
 		.await
@@ -80,18 +84,18 @@ async fn a_session_from_before_a_password_change_is_invalid() {
 	assert!(!valid(&stamp).await);
 	assert!(valid(current.security_stamp.as_deref().unwrap()).await);
 	// Signing in with the copy from before the change is refused too.
-	let error = sign_in.sign_in(&signed_in, false).await.unwrap_err();
+	let error = sign_in.sign_in(&signed_in).await.unwrap_err();
 	assert!(
 		matches!(error, IdentityError::SecurityStampMismatch),
 		"{error}"
 	);
 	alice = current;
 	assert_eq!(
-		sign_in.sign_in(&alice, false).await.unwrap(),
+		sign_in.sign_in(&alice).await.unwrap(),
 		SignInResult::Success
 	);
 	users.delete(&alice).await.unwrap();
-	let error = sign_in.sign_in(&alice, false).await.unwrap_err();
+	let error = sign_in.sign_in(&alice).await.unwrap_err();
 	assert!(matches!(error, IdentityError::UserNotFound), "{error}");
 	let stamp = alice.security_stamp.as_deref().unwrap();
 	let gone = sign_in.validate_security_stamp(&alice.id, stamp).await;
@@ -109,7 +113,7 @@ async fn only_an_administrator_lockout_ends_sessions() {
 		sign_in.authenticate("alice", "wrong", true).await.unwrap();
 	}
 	assert_eq!(
-		sign_in.sign_in(&alice, false).await.unwrap(),
+		sign_in.sign_in(&alice).await.unwrap(),
 		SignInResult::LockedOut
 	);
 	let session = sign_in.validate_security_stamp(&alice.id, &stamp).await;
@@ -131,7 +135,7 @@ async fn sign_in_without_a_password_applies_the_confirmation_policy() {
 	let sign_in = sign_in_with(&db.pool, options);
 	let alice = register(&sign_in).await;
 	assert_eq!(
-		sign_in.sign_in(&alice, false).await.unwrap(),
+		sign_in.sign_in(&alice).await.unwrap(),
 		SignInResult::NotAllowed
 	);
 }

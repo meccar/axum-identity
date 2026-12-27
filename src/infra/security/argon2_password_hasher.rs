@@ -12,7 +12,7 @@ use crate::core::abstractions::security::{PasswordHasher, PasswordVerificationRe
 /// The defaults are the ones OWASP recommends. Raise `memory_kib` first, as far as the machine allows
 /// for `HashingOptions::max_concurrent` hashes at once.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
 pub struct Argon2Options {
 	/// 7 MiB to 1 GiB, in KiB.
@@ -30,6 +30,11 @@ pub struct Argon2Options {
 
 const DEFAULT_HASH_LEN: usize = 32;
 
+/// In KiB, for new and for stored hashes.
+const MAX_MEMORY: u64 = 1024 * 1024;
+/// Memory times iterations, which is what the time depends on.
+const MAX_WORK: u64 = 4 * 1024 * 1024;
+
 impl Argon2Options {
 	fn hash_len(&self) -> usize {
 		self.hash_len.unwrap_or(DEFAULT_HASH_LEN)
@@ -41,17 +46,13 @@ impl Argon2Options {
 			(
 				"memory_kib",
 				u64::from(self.memory_kib),
-				7 * 1024..=1024 * 1024,
+				7 * 1024..=MAX_MEMORY,
 			),
 			("iterations", u64::from(self.iterations), 1..=64),
 			("parallelism", u64::from(self.parallelism), 1..=16),
 			("salt_len", self.salt_len as u64, 16..=48),
 			("hash_len", self.hash_len() as u64, 16..=64),
-			(
-				"memory_kib times iterations",
-				work,
-				35 * 1024..=4 * 1024 * 1024,
-			),
+			("memory_kib times iterations", work, 35 * 1024..=MAX_WORK),
 		] {
 			if !range.contains(&value) {
 				return Err(format!(
@@ -78,6 +79,11 @@ impl Default for Argon2Options {
 }
 
 /// Argon2id password hasher that emits and accepts PHC strings.
+///
+/// A stored hash is checked with the settings it contains, unless they would take more than the most
+/// that [`Argon2Options`] allows: more than 1 GiB, or `memory_kib` times `iterations` over 4,194,304.
+/// Such a hash is an error, because a few guesses at its owner could exhaust the machine. For bcrypt,
+/// the most is a cost of 16.
 #[derive(Debug, Clone)]
 pub struct Argon2PasswordHasher {
 	argon2: Argon2<'static>,
@@ -109,11 +115,19 @@ impl Argon2PasswordHasher {
 		})
 	}
 
-	/// Refuses a hash that this hasher cannot check, but not faster than a wrong password: that
-	/// would show that the user exists.
-	fn refuse_unknown_format(&self, password: &str) -> Result<PasswordVerificationResult, String> {
-		self.hash_password(password)?;
-		Ok(PasswordVerificationResult::Failed)
+	/// Refuses a stored hash that would take more than any that [`Self::new`] allows. Iterations and
+	/// parallelism have no limit of their own: by themselves, they cost nothing.
+	fn check_cost(hash: &PasswordHash<'_>) -> Result<(), String> {
+		let params = Params::try_from(hash).map_err(|error| error.to_string())?;
+		let memory = u64::from(params.m_cost());
+		let work = memory * u64::from(params.t_cost());
+		if memory > MAX_MEMORY || work > MAX_WORK {
+			return Err(format!(
+				"the stored hash takes {memory} KiB and {} iterations, which is too much",
+				params.t_cost()
+			));
+		}
+		Ok(())
 	}
 
 	/// Whether a new hash would be no stronger. What counts is the memory, and the total work: a hash
@@ -169,6 +183,7 @@ impl PasswordHasher for Argon2PasswordHasher {
 			if parsed.salt.is_none() || parsed.hash.is_none() {
 				return Err("the stored hash is incomplete".to_owned());
 			}
+			Self::check_cost(&parsed)?;
 			match self.argon2.verify_password(password.as_bytes(), &parsed) {
 				Ok(()) => {}
 				Err(argon2::password_hash::Error::Password) => {
@@ -185,12 +200,10 @@ impl PasswordHasher for Argon2PasswordHasher {
 		} else if password_hash.starts_with("$2") {
 			#[cfg(feature = "bcrypt")]
 			{
-				if !bcrypt::verify(password, password_hash).map_err(|error| error.to_string())? {
+				use super::BcryptPasswordHasher as Bcrypt;
+				if Bcrypt::verify(password, password_hash)?.is_none() {
 					Ok(PasswordVerificationResult::Failed)
-				} else if super::BcryptPasswordHasher::default()
-					.check_input(password)
-					.is_ok()
-				{
+				} else if Bcrypt::default().check_input(password).is_ok() {
 					Ok(PasswordVerificationResult::SuccessRehashNeeded)
 				} else {
 					// bcrypt has not looked at all of it. A new hash would, and could make a mistyped
@@ -200,25 +213,12 @@ impl PasswordHasher for Argon2PasswordHasher {
 			}
 			#[cfg(not(feature = "bcrypt"))]
 			{
-				self.refuse_unknown_format(password)
+				Err("the stored hash is a bcrypt hash, which needs the feature `bcrypt`".to_owned())
 			}
 		} else {
-			self.refuse_unknown_format(password)
+			Err("the stored hash has an unsupported format".to_owned())
 		}
 	}
-}
-
-/// Generates an application token with a cryptographically secure random source.
-///
-/// # Errors
-/// This function cannot fail because it reads random bytes from the operating system RNG.
-#[must_use]
-#[allow(clippy::missing_const_for_fn)]
-pub fn generate_random_bytes(length: usize) -> Vec<u8> {
-	use rand::RngCore;
-	let mut bytes = vec![0_u8; length];
-	rand::rng().fill_bytes(&mut bytes);
-	bytes
 }
 
 #[cfg(test)]
@@ -336,24 +336,60 @@ mod tests {
 		}
 	}
 
+	/// Everything that `new` allows has to work. Not computed here, because it takes long.
 	#[test]
-	fn an_unknown_hash_is_not_refused_faster_than_a_wrong_password() {
-		let hasher = Argon2PasswordHasher::default();
-		let hash = hasher.hash_password("Strong1!Password").expect("hash");
-		let fastest = |hash: &str| {
-			let time = |_| {
-				let start = std::time::Instant::now();
-				let result = hasher.verify_password("wrong", hash);
-				assert_eq!(result, Ok(PasswordVerificationResult::Failed));
-				start.elapsed()
-			};
-			(0..5).map(time).min().expect("five runs")
+	fn a_stored_hash_that_takes_too_much_is_an_error_and_not_computed() {
+		let hash = |settings: &str| {
+			format!("$argon2id$v=19${settings}$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA")
 		};
-		let wrong = fastest(&hash);
-		for unknown in ["", "plain", "$pbkdf2$1$abc"] {
-			// Without the extra work it takes less than a thousandth.
-			assert!(fastest(unknown) > wrong / 4, "{unknown}");
+		let check = |settings: &str| {
+			Argon2PasswordHasher::check_cost(&PasswordHash::new(&hash(settings)).expect("a hash"))
+		};
+		for allowed in [
+			"m=1048576,t=4,p=16",
+			"m=65536,t=64,p=1",
+			// Of others, and cheap: much of what is counted, but little work.
+			"m=8,t=524288,p=1",
+			"m=4096,t=100,p=64",
+		] {
+			assert_eq!(check(allowed), Ok(()), "{allowed}");
 		}
+		let hasher = Argon2PasswordHasher::default();
+		for refused in [
+			"m=1048577,t=1,p=1",
+			"m=1048576,t=5,p=1",
+			"m=8,t=524289,p=1",
+			"m=8,t=4294967295,p=1",
+			"m=4294967295,t=4294967295,p=1",
+			"m=4294967295,t=1,p=16777215",
+		] {
+			let error = hasher.verify_password("a", &hash(refused));
+			assert!(error.expect_err(refused).contains("too much"), "{refused}");
+		}
+	}
+
+	/// Whoever must not learn of it, such as a sign-in, has to hide it.
+	#[test]
+	fn an_unsupported_hash_is_an_error() {
+		let hasher = Argon2PasswordHasher::default();
+		for unknown in [
+			"",
+			"plain",
+			"$pbkdf2$1$abc",
+			"$argon2i$v=19$m=16,t=1,p=1$YQ$YQ",
+		] {
+			let error = hasher.verify_password("Strong1!Password", unknown);
+			let error = error.expect_err(unknown);
+			assert!(unknown.is_empty() || !error.contains(unknown), "{error}");
+		}
+	}
+
+	#[cfg(not(feature = "bcrypt"))]
+	#[test]
+	fn a_bcrypt_hash_without_the_feature_is_an_error_that_names_it() {
+		let hash = "$2b$04$abcdefghijklmnopqrstuuXzxA8NQbUiTFr8.Yk2G3ZKnvDFUcLTa";
+		let error = Argon2PasswordHasher::default().verify_password("a", hash);
+		assert!(error.expect_err("no feature").contains("`bcrypt`"));
 	}
 
 	fn with(change: impl Fn(&mut Argon2Options)) -> Result<Argon2PasswordHasher, String> {

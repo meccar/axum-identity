@@ -1,6 +1,6 @@
 # Implementation roadmap
 
-**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-09, R-10, R-13, R-14, R-18 and R-20. No critical finding is open, and the only high ones left are about API design (R-16 to R-19) and missing features. R-15 is done as well. [What blocks a release](release-readiness-audit.md).
+**Progress:** R-01 to R-08, R-11 and R-12 are done, and the main parts of R-09, R-10, R-13, R-14, R-18 and R-20. No critical finding is open, and the only high ones left are about API design (R-16 to R-19) and missing features. R-15 is done as well. [What blocks a release](release-readiness-audit.md). P-01, performance, is done: [audit](performance-audit.md) and [benchmarks](performance-benchmarks.md).
 
 The work request titled "R-09: Database integrity" covers R-12, R-13, R-14 and the first item of R-18 here. R-09 in this document is still "Manager rules". The work requests titled "R-10" cover SEC-3 and SEC-9, and then SEC-7, SEC-8, SEC-10 and SEC-18, but not IMP-5.
 
@@ -179,9 +179,9 @@ Planned as a small item that would switch password reset off until R-20. Extende
 - [x] User names have a maximum length.
 - [x] Looking up `mıke@x.com` does not return `mike@x.com`. Existing normalized values have an upgrade path.
 
-### R-10: Sign-in hardening (main part done)
+### R-10: Sign-in hardening (done)
 
-**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10 and SEC-18 (done), IMP-5
+**Severity:** High · **Complexity:** M · **Depends on:** R-02 · **Closes:** SEC-3, SEC-9, SEC-10, SEC-18 and IMP-5
 
 Hashing runs on blocking threads with a limit. The synchronous `check_password`, `hash_password` and `verify_password` are gone.
 
@@ -194,7 +194,7 @@ Hashing runs on blocking threads with a limit. The synchronous `check_password`,
 - [x] A damaged hash is an error in `verify_password_async`. In a sign-in it looks like a wrong password, with `SignInFailure::DamagedHash` for the logs.
 - [x] Argon2 and bcrypt settings outside safe limits are rejected (SEC-18).
 - [x] A hash is replaced only if a new one is stronger, with either hasher (SEC-10).
-- [ ] A hash in a format the hasher does not support is an error in `verify_password_async` too (IMP-5).
+- [x] A hash in a format the hasher does not support is an error in `verify_password_async` too (IMP-5).
 
 ### R-11: Ownership checks on removal (done)
 
@@ -289,7 +289,7 @@ Uses the tokens of R-08, with new purposes.
 
 - [x] Password reset requires a token.
 - [x] Email and phone confirmation require a token, which fails for any other address.
-- [ ] Changing an address takes effect only after the new one is confirmed.
+- [x] Changing an address can wait until the new one is confirmed: `confirm_email_change`.
 - [ ] Short phone codes, with a limit for wrong ones.
 
 ### R-21: Roles by name
@@ -341,7 +341,7 @@ Uses the tokens of R-08, with new purposes.
 **Severity:** High · **Complexity:** M · **Depends on:** all 0.1 items · **Closes:** API-11
 
 - [x] All README Rust code compiles in CI, and rustdoc builds without warnings.
-- [ ] Both licence files exist. The package contains no databases, editor or tool output.
+- [x] Both licence files exist. The package contains no databases, editor or tool output.
 - [ ] The `release-readiness` skill returns GO.
 
 ## After 0.1

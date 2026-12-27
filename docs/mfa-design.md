@@ -50,6 +50,7 @@ sequenceDiagram
 
 - Both calls take the session, not just the user, and refuse one without a fresh proof.
 - The new secret waits in `pending_secret` and replaces nothing until a code from it is accepted.
+- It is encrypted together with a hash of the session ID and the security stamp. Only the session that began can confirm it, as long as the stamp is the same. So `revoke_sessions`, a new password and every other change that ends sessions end it too. A session without an ID, from an old version, cannot begin. After it is confirmed, the hash stays in front of the secret and means nothing. Only a value of exactly 52 bytes, 32 for the hash and 20 for the secret, is taken to have one.
 - Confirming is one transaction: activate the secret, record its step as used, store the recovery codes, set the flag, renew both stamps. The user row is locked first, so two confirmations cannot mix.
 - The host turns the link into a QR code. The crate does not, which saves an image dependency.
 
@@ -83,7 +84,7 @@ Steps 1 and 2 count **before** the check, so guesses in flight are all counted. 
 
 The first code of a **new** device is different: there is no authenticator yet to disable. It counts as an attempt at the session, which ends after five.
 
-**The price:** someone who knows the password can disable the owner's authenticator, in no less than 4 hours and 45 minutes because of the pauses (faster if the owner signs in meanwhile, which ends a row). That is accepted, because the alternative is to let them keep guessing. The owner is told at the first pause and can change the password. Strangers cannot do this.
+**The price:** someone who knows the password can disable the owner's authenticator, in no less than 4 hours and 45 minutes because of the pauses (faster if the owner signs in meanwhile, which ends a row). That is accepted, because the alternative is to let them keep guessing. The owner is told at the first pause. To change the password then, the owner needs a recovery code or a reset by mail, because the change takes a second factor too. Codes that are refused without a check do not count in the owner's session. Strangers cannot do this.
 
 ### Finishing
 

@@ -15,6 +15,8 @@ pub struct Principal<TId> {
 	id: TId,
 	user_name: Option<String>,
 	email: Option<String>,
+	email_confirmed: bool,
+	two_factor_enabled: bool,
 	roles: Vec<String>,
 	claims: Vec<(String, String)>,
 	session: Option<SessionInfo>,
@@ -28,6 +30,8 @@ impl<TId: Clone> Principal<TId> {
 			id: user.id.clone(),
 			user_name: user.user_name.clone(),
 			email: user.email.clone(),
+			email_confirmed: user.email_confirmed,
+			two_factor_enabled: user.two_factor_enabled,
 			roles,
 			claims: claims
 				.into_iter()
@@ -56,9 +60,24 @@ impl<TId> Principal<TId> {
 		self.user_name.as_deref()
 	}
 
+	/// The address stored for the user. **It may be anyone's** unless [`Self::email_confirmed`]: check
+	/// that before you decide anything by it, such as who belongs to a company.
 	#[must_use]
 	pub fn email(&self) -> Option<&str> {
 		self.email.as_deref()
+	}
+
+	/// Whether the user has proved that the address is theirs.
+	#[must_use]
+	pub fn email_confirmed(&self) -> bool {
+		self.email_confirmed
+	}
+
+	/// Whether signing in takes a second factor. Whether this session had one says
+	/// [`SessionInfo::methods`].
+	#[must_use]
+	pub fn two_factor_enabled(&self) -> bool {
+		self.two_factor_enabled
 	}
 
 	/// The names of the user's roles.
@@ -146,8 +165,22 @@ impl<TId: 'static> Policy<TId> {
 		})
 	}
 
-	/// Allows users who proved who they are at most `limit` ago. A session that does not say when is
-	/// refused.
+	/// Allows users who proved who they are at most `limit` ago, with a second factor if they have one.
+	/// The same as `SignInManager::find_recently_authenticated_user`, for a whole route. A session that
+	/// does not say when or how is refused.
+	#[must_use]
+	pub fn recently_authenticated(limit: Duration) -> Self {
+		Self::new(move |user| {
+			user.session()
+				.is_some_and(|session| session.is_fresh_proof(user.two_factor_enabled, limit))
+		})
+	}
+
+	/// Allows users who proved who they are at most `limit` ago, in whatever way. A session that does not
+	/// say when is refused.
+	///
+	/// **The password alone is enough here, also for a user with two-factor on.** Before something
+	/// sensitive, use [`Self::recently_authenticated`].
 	#[must_use]
 	pub fn authenticated_within(limit: Duration) -> Self {
 		Self::new(move |user| {

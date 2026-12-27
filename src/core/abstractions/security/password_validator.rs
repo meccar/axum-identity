@@ -2,7 +2,7 @@ use crate::core::config::PasswordOptions;
 
 /// Validates a new password. [`DefaultPasswordValidator`] applies [`PasswordOptions`], and
 /// [`IdentityManager::with_password_validator`](crate::IdentityManager::with_password_validator)
-/// adds one of your own.
+/// adds your own, one or more.
 ///
 /// It runs on the calling thread, so it must answer quickly: look into a list in memory, not into a
 /// file or a remote service.
@@ -26,17 +26,18 @@ pub struct DefaultPasswordValidator;
 impl PasswordValidator for DefaultPasswordValidator {
 	fn validate(&self, password: &str, options: &PasswordOptions) -> Vec<String> {
 		let mut failures = Vec::new();
+		// Not the rest as well: it would take long for a very long one.
+		if options.is_too_long(password) {
+			return vec![format!(
+				"password must contain at most {} characters",
+				options.max_length
+			)];
+		}
 		let length = password.chars().count();
 		if length < options.required_length {
 			failures.push(format!(
 				"password must contain at least {} characters",
 				options.required_length
-			));
-		}
-		if length > options.max_length {
-			failures.push(format!(
-				"password must contain at most {} characters",
-				options.max_length
 			));
 		}
 		if options.require_digit && !password.chars().any(char::is_numeric) {

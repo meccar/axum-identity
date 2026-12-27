@@ -136,8 +136,14 @@ async fn logout(
 	State(state): State<AppState>,
 	BearerToken(token): BearerToken,
 ) -> Result<StatusCode, Error> {
-	state.sign_in.revoke_session(token.expose()).await?;
-	Ok(StatusCode::NO_CONTENT)
+	let ended = state.sign_in.revoke_session(token.expose()).await?;
+	// `false`: it was over already, or somebody goes on with it under another token. So it is not
+	// reported as a success.
+	Ok(if ended {
+		StatusCode::NO_CONTENT
+	} else {
+		StatusCode::UNAUTHORIZED
+	})
 }
 
 /// The extractor protects the route: without a valid session the handler does not run.

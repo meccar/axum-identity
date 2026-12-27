@@ -1,6 +1,8 @@
 //! Sessions issued by the crate: when they start, and everything that ends them.
 
+use axum_identity::core::abstractions::authorization_store::AuthorizationStore;
 use axum_identity::core::abstractions::repository::Repository;
+use axum_identity::core::abstractions::session_store::SessionStore;
 use axum_identity::core::abstractions::user_account_store::UserAccountStore;
 use axum_identity::infra::stores::role_store::SqlRoleStore;
 use axum_identity::infra::stores::{SqlUserClaimStore, SqlUserRoleStore};
@@ -26,10 +28,14 @@ async fn session(sign_in: &SignIn, user: &UserAccount<String>) -> String {
 	token.expose().to_owned()
 }
 
-/// The ID of the user the token signs in.
+/// The ID of the user the token signs in. A request reads the session together with the roles and
+/// claims, in a statement of its own that has to refuse the same tokens.
 async fn owner(sign_in: &SignIn, token: &str) -> Option<String> {
 	let user = sign_in.find_session_user(token).await.unwrap();
-	user.map(|user| user.id)
+	let id = user.map(|user| user.id);
+	let principal = sign_in.authenticate_session(token).await.unwrap();
+	assert_eq!(principal.map(|user| user.id().clone()), id);
+	id
 }
 
 async fn run(db: &TestDb, sql: &'static str) {
@@ -280,6 +286,88 @@ async fn the_principal_holds_the_current_roles_and_claims_of_that_user() {
 	let user = sign_in.authenticate_session(&token).await.unwrap().unwrap();
 	assert!(!user.has_role("editor"));
 	assert_eq!(sign_in.authenticate_session("alice").await.unwrap(), None);
+}
+
+/// A request reads the session, roles and claims in one statement. It has to find what the separate
+/// queries find.
+#[tokio::test]
+async fn one_statement_finds_what_the_separate_queries_find() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let users = sign_in.identity_manager();
+	let store = users.manager().store();
+	let roles = SqlRoleStore::<_, String>::new(db.pool.clone());
+	let members = SqlUserRoleStore::<_, String>::new(db.pool.clone());
+	let claims = SqlUserClaimStore::<_, String>::new(db.pool.clone());
+	register(&sign_in, "plain").await;
+	register(&sign_in, "zoe").await;
+	let zoe = users.find_by_name("zoe").await.unwrap().unwrap();
+	for name in ["admin", "Jäger", "editor"] {
+		let role = Role::<String>::create(name);
+		roles.create(&role).await.unwrap();
+		let member = UserRole::create(zoe.id.clone(), role.id);
+		members.create(&member).await.unwrap();
+	}
+	// The same name as another role, but not the normalized name that belongs to it.
+	let mut twin = Role::<String>::create("twin");
+	twin.name = Some("admin".into());
+	roles.create(&twin).await.unwrap();
+	let member = UserRole::create(zoe.id.clone(), twin.id);
+	members.create(&member).await.unwrap();
+	for (claim_type, value) in [
+		(Some("städte"), Some("Zürich")),
+		(Some("empty"), Some("")),
+		(Some("no value"), None),
+		(None, Some("no type")),
+		(None, None),
+	] {
+		let mut claim = UserClaim::create(zoe.id.clone());
+		claim.claim_type = claim_type.map(Into::into);
+		claim.claim_value = value.map(Into::into);
+		claims.create(&claim).await.unwrap();
+	}
+
+	let now = i64::try_from(
+		std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.unwrap()
+			.as_secs(),
+	)
+	.unwrap();
+	for (name, role_count, claim_count) in [("plain", 0, 0), ("zoe", 3, 5)] {
+		let user = users.find_by_name(name).await.unwrap().unwrap();
+		session(&sign_in, &user).await;
+		let sql = "SELECT token_hash FROM security_tokens";
+		let hashes: Vec<String> = sqlx::query_scalar(sql).fetch_all(&db.pool).await.unwrap();
+		let mut found = None;
+		for hash in &hashes {
+			let one = store.find_authorized_session(hash, now).await.unwrap();
+			let one = one.unwrap();
+			if one.session.user.id == user.id {
+				found = Some((hash, one));
+			}
+		}
+		let (hash, mut found) = found.unwrap();
+		let session = store.find_session(hash, now).await.unwrap().unwrap();
+		assert_eq!(found.session, session);
+		let mut names = store.find_role_names(&user.id).await.unwrap();
+		let mut separate = store.find_claims(&user.id).await.unwrap();
+		assert_eq!((names.len(), separate.len()), (role_count, claim_count));
+		names.sort();
+		found.role_names.sort();
+		separate.sort_by(|a, b| a.id.cmp(&b.id));
+		found.claims.sort_by(|a, b| a.id.cmp(&b.id));
+		assert_eq!(found.role_names, names);
+		assert_eq!(found.claims, separate);
+		let expired = store.find_authorized_session(hash, i64::MAX).await;
+		assert_eq!(expired.unwrap(), None);
+		// The manager checks this too, so only here can it be seen that the statement does.
+		let locked = "UPDATE user_accounts SET lockout_end = 9999999999";
+		run(&db, locked).await;
+		let refused = store.find_authorized_session(hash, now).await;
+		assert_eq!(refused.unwrap(), None);
+		run(&db, "UPDATE user_accounts SET lockout_end = NULL").await;
+	}
 }
 
 /// If the roles or the session cannot be read, the user must not count as signed in.

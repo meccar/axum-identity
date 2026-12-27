@@ -17,6 +17,7 @@ use crate::infra::stores::session_store::{
 	insert_session, push_current_user, push_session_of, select_session, update_session,
 	update_user_and_session,
 };
+use crate::infra::stores::transaction::{QueryAsOn, QueryOn, TransactionConnection};
 
 const CHALLENGE: TokenPurpose = TokenPurpose::TwoFactor;
 
@@ -136,7 +137,7 @@ where
 {
 	async fn issue_challenge(&self, challenge: NewSession<'_, TId>) -> Result<bool, sqlx::Error> {
 		let mut q = insert_session::<DB, TId>(&challenge, CHALLENGE);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -146,7 +147,7 @@ where
 		now: i64,
 	) -> Result<Option<StoredSession<TId>>, sqlx::Error> {
 		let mut q = select_session::<DB, TId>(token_hash, CHALLENGE, now);
-		q.build_query_as().fetch_optional(self.pool()).await
+		q.build_query_as().fetch_optional_on(self.pool()).await
 	}
 
 	async fn count_challenge_attempt(
@@ -159,7 +160,7 @@ where
 		q.push("attempts = t.attempts + 1 WHERE t.attempts < ")
 			.push_bind(max_attempts);
 		push_token(&mut q, token_hash, CHALLENGE, now);
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -216,16 +217,19 @@ where
 			 previous_failures, window_failures, retry_after FROM user_totp WHERE user_id = ",
 		);
 		q.push_bind(user_id.clone());
-		q.build_query_as().fetch_optional(self.pool()).await
+		q.build_query_as().fetch_optional_on(self.pool()).await
 	}
 
 	async fn set_pending_secret(
 		&self,
 		pending: PendingSecret<'_, TId>,
 	) -> Result<bool, sqlx::Error> {
-		let mut tx = self.pool().begin().await?;
+		let mut connection = TransactionConnection::acquire(self.pool()).await?;
+		let mut tx = connection.begin().await?;
 		let mut q = lock_user::<DB, TId>(pending.user_id, pending.security_stamp, pending.now);
 		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
 			return Ok(false);
 		}
 		// Nobody else can insert or delete it meanwhile, because the user is locked. Not an `UPDATE`
@@ -254,6 +258,7 @@ where
 			q.build().execute(&mut *tx).await?;
 		}
 		tx.commit().await?;
+		connection.release();
 		Ok(true)
 	}
 
@@ -263,7 +268,8 @@ where
 	) -> Result<bool, sqlx::Error> {
 		let (user_id, now) = (confirmation.user_id, confirmation.now);
 		// Dropping the transaction without a commit undoes it.
-		let mut tx = self.pool().begin().await?;
+		let mut connection = TransactionConnection::acquire(self.pool()).await?;
+		let mut tx = connection.begin().await?;
 		let mut user = QueryBuilder::<DB>::new(
 			"UPDATE user_accounts AS u SET two_factor_enabled = TRUE, security_stamp = ",
 		);
@@ -301,11 +307,14 @@ where
 		);
 		for q in [&mut user, &mut secret, &mut done, &mut session] {
 			if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+				drop(tx);
+				connection.release();
 				return Ok(false);
 			}
 		}
 		replace_codes::<DB, TId>(&mut tx, user_id, confirmation.recovery_code_hashes, now).await?;
 		tx.commit().await?;
+		connection.release();
 		Ok(true)
 	}
 
@@ -345,7 +354,7 @@ where
 			.push(" AND (retry_after IS NULL OR retry_after <= ")
 			.push_bind(now)
 			.push(")");
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -364,7 +373,7 @@ where
 			.push(" AND (last_used_step IS NULL OR last_used_step < ")
 			.push_bind(code.step)
 			.push(")");
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -381,7 +390,7 @@ where
 			.push(" AND code_hash = ")
 			.push_bind(code_hash)
 			.push(" AND used_at IS NULL");
-		let result = q.build().execute(self.pool()).await?;
+		let result = q.build().execute_on(self.pool()).await?;
 		Ok(result.rows_affected() > 0)
 	}
 
@@ -390,7 +399,7 @@ where
 			"SELECT COUNT(*) FROM user_recovery_codes WHERE used_at IS NULL AND user_id = ",
 		);
 		q.push_bind(user_id.clone());
-		let (count,): (i64,) = q.build_query_as().fetch_one(self.pool()).await?;
+		let (count,): (i64,) = q.build_query_as().fetch_one_on(self.pool()).await?;
 		Ok(count)
 	}
 
@@ -398,17 +407,21 @@ where
 		&self,
 		codes: NewRecoveryCodes<'_, TId>,
 	) -> Result<bool, sqlx::Error> {
-		let mut tx = self.pool().begin().await?;
+		let mut connection = TransactionConnection::acquire(self.pool()).await?;
+		let mut tx = connection.begin().await?;
 		let mut q = lock_user::<DB, TId>(codes.user_id, codes.security_stamp, codes.now);
 		q.push(
 			" AND u.two_factor_enabled = TRUE \
 			 AND EXISTS (SELECT 1 FROM user_totp a WHERE a.secret IS NOT NULL AND a.user_id = u.id)",
 		);
 		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
 			return Ok(false);
 		}
 		replace_codes::<DB, TId>(&mut tx, codes.user_id, codes.code_hashes, codes.now).await?;
 		tx.commit().await?;
+		connection.release();
 		Ok(true)
 	}
 
@@ -417,7 +430,8 @@ where
 		removal: TwoFactorRemoval<'_, TId>,
 	) -> Result<bool, sqlx::Error> {
 		let (user_id, now) = (removal.user_id, removal.now);
-		let mut tx = self.pool().begin().await?;
+		let mut connection = TransactionConnection::acquire(self.pool()).await?;
+		let mut tx = connection.begin().await?;
 		let mut q = QueryBuilder::<DB>::new(
 			"UPDATE user_accounts AS u SET two_factor_enabled = FALSE, security_stamp = ",
 		);
@@ -433,6 +447,8 @@ where
 				.push_bind(removal.old_security_stamp);
 		}
 		if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+			drop(tx);
+			connection.release();
 			return Ok(false);
 		}
 		let mut q = QueryBuilder::<DB>::new("DELETE FROM user_totp WHERE user_id = ");
@@ -447,11 +463,14 @@ where
 				now,
 			);
 			if q.build().execute(&mut *tx).await?.rows_affected() == 0 {
+				drop(tx);
+				connection.release();
 				return Ok(false);
 			}
 		}
 		replace_codes::<DB, TId>(&mut tx, user_id, &[], now).await?;
 		tx.commit().await?;
+		connection.release();
 		Ok(true)
 	}
 }

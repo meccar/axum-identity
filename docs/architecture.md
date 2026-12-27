@@ -55,7 +55,7 @@ flowchart TD
 
 **IDs.** `IdentityId` is implemented for `String` (ULID). A type of the host works if it is stored as text of at most 36 characters. `DbId<DB>` adds the SQLx bounds.
 
-**Dialects.** `Dialect` supplies identifier quoting. Its `placeholder` and `SUPPORTS_RETURNING` members are never used. Upsert syntax and bind limits are chosen by matching on `DB::NAME`.
+**Dialects.** `Dialect` supplies identifier quoting. Upsert syntax and bind limits are chosen by matching on `DB::NAME`.
 
 **Errors.** `IdentityError<E>` wraps the store error. `web/error.rs` maps it to generic messages and never exposes store or hashing detail.
 
@@ -63,12 +63,11 @@ flowchart TD
 
 ### Create user (`IdentityManager::create`)
 
-1. Validate the user name and check for a duplicate normalized name.
-2. If an email is set, validate it, and check for a duplicate if `require_unique_email` is on.
-3. Validate and hash the password.
-4. Set normalized values, security stamp and concurrency stamp, turn lockout on unless the options say otherwise, then insert.
+1. Validate the user name, the email address if there is one, and the password, and hash the password.
+2. Check for a user with the same normalized name or address.
+3. Set normalized values, security stamp and concurrency stamp, turn lockout on unless the options say otherwise, then insert.
 
-The duplicate checks are separate queries, so a concurrent insert is caught by the unique index and surfaces as `IdentityError::Store` (HTTP 500), not `DuplicateUserName` (409).
+The duplicate checks are separate queries, so a concurrent insert is caught by the unique index. It gives `DuplicateUserName` or `DuplicateEmail` (HTTP 409) too.
 
 ### Password sign-in (`SignInManager::authenticate`)
 
@@ -103,7 +102,7 @@ sequenceDiagram
 
 1. `create_session_with(&user, start)` checks the user again and stores the hash of a new random token, when and how the user signed in, and an idle limit if there is one. `create_session` leaves the time and methods unknown.
 2. `find_session_user` accepts a token only if it has passed neither of its limits, was issued under the user's current security stamp, and no administrator has locked the user.
-3. `authenticate` looks up the user on every request that carries a token: three queries. With an idle limit, a write is added at most once per tenth of it. This is the price of revocations and role changes that apply at once; nothing is cached.
+3. `authenticate` looks up the user on every request that carries a token: one statement (`AuthorizationStore::find_authorized_session`), which reads the session, the user, the roles and the claims as of the same moment. A custom store that does not override it takes three. With an idle limit, a write is added at most once per tenth of it. This is the price of revocations and role changes that apply at once; nothing is cached.
 4. `authenticate_with` also takes the token from a cookie. Before it asks the database, it refuses unsafe requests from other origins with 403, signed in or not. If the host wants a CSRF token too, it is checked once the session is known to be valid.
 5. Neither refuses a request for a bad token. `AuthenticatedUser` and `authorize` do. A database error is a 500, and the route does not run.
 
@@ -118,12 +117,14 @@ sequenceDiagram
 
 ### Proving one's identity again
 
-`confirm_password` and `change_password` of `SignInManager` work inside a session. So do `change_email`, which needs a fresh proof, and `confirm_identity` of `TwoFactorManager`, which takes a code as well.
+`confirm_password` and `change_password` of `SignInManager` work inside a session. So do `change_email` and `generate_email_change_token`, which need a fresh proof, and `confirm_identity` of `TwoFactorManager`, which takes a code as well. With two-factor on, `change_password` needs a fresh proof before anything else.
 
 1. Read the live session and its user, and take a place in the hashing queue. A full queue ends it here, uncounted.
 2. Count the attempt in the session, in one statement that refuses the sixth. Only then check the password.
 3. Wrong: the fifth deletes the session. A hasher that fails gives back this one attempt.
 4. One transaction locks or changes the user first and then gives the session a new token and a count of zero, on the condition that both are as they were. The new security stamp ends all other sessions.
+
+`confirm_email_change` takes no password but the token that was sent to the new address. The statement that changes the user in step 4 also checks that this token is live. It changes the security stamp, so of several requests only one can win. The token also names the session that asked for it. The store looks that session up by its ID first, and the same transaction checks by its token hash that it is live.
 
 ### Rate limits
 
@@ -150,12 +151,12 @@ Instances may call it at the same time. SQLite takes the write lock when a migra
 | To customize | Implement | Limits |
 | --- | --- | --- |
 | Password hashing | `PasswordHasher` | Synchronous. The managers call it on blocking threads, so it may take its time, and must not need the async runtime |
-| Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset), `SessionStore` (sessions), `AuthorizationStore` (roles in the principal) and `TwoFactorStore` | All nine `Repository` methods are required |
+| Persistence | `Repository<E>` plus the entity's store trait. For users also `SecurityTokenStore` (reset), `SessionStore` (sessions), `AuthorizationStore` (roles in the principal; override `find_authorized_session` if one query can do it) and `TwoFactorStore` | All nine `Repository` methods are required |
 | Authorization rule | `Policy::new` | Synchronous; sees only the principal |
 | Session check for Axum | `SessionAuthenticator` | One per application |
 | ID type | `IdentityId` (and `DbId<DB>` for the SQL stores) | Text of at most 36 characters |
 | Password validation | `PasswordValidator` | In addition to the options. Must not wait for anything |
-| Normalization | None yet | `LookupNormalizer` exists, but no manager takes one |
+| Normalization | None yet | The rules are fixed: `core::normalization` |
 
 ## API findings
 
@@ -166,7 +167,7 @@ From building a small register and login app against the crate. It type-checks, 
 | API-1 | High | Generic code cannot tell a duplicate from an outage for roles, claims and logins: both are store errors. Fixed for users. The error chain is lost because `Store` has no source |
 | API-2 | High | `UserAccountManager` looks like the main entry point but skips every rule. |
 | API-3 | High | Each `T*` manager trait has one implementation, must be imported to call anything, cannot be used as `dyn`, and makes each new method a breaking change |
-| API-4 | High | `IdentityBuilder` does not build managers and drops the options given to it. `with_key::<i64>()` compiles but can never work |
+| API-4 | High | `IdentityBuilder` does not build managers |
 | API-5 | High | Policy failures are English strings that the HTTP layer discards, and two types are named `IdentityError` |
 | API-6 | High | Internal modules are public, while `SqlUserAccountStore`, `PasswordHasher`, `IdentityId` and `UserAccountStore` are missing from the root. `use axum_identity::*` shadows the standard `core` |
 | API-7 | Medium | A custom user store needs 17 methods, 4 of which (`bulk_*`) no manager calls. `FailedAccess` and `SignInCompletion` have no constructor, so it cannot be tested alone |
@@ -182,16 +183,7 @@ Worth keeping: static `impl Future + Send` traits, managers that are cheap to cl
 
 | Item | Status |
 | --- | --- |
-| `IdentityOptions::auto_migrate` | Never read; `IdentityBuilder` does not migrate by itself |
-| `IdentityBuilder::options`, `with_key` | Stored only. The builder does not construct managers |
-| `IdentityConfig`, `DatabaseProvider`, `IdentityIdType` | Not used by any behaviour. `IdentityIdType::Int64` has no `IdentityId` implementation |
-| `LookupNormalizer` and its default | No manager takes one |
-| `is_persistent` of `TSignInManager::sign_in` | Ignored |
-| `Dialect::placeholder`, `Dialect::SUPPORTS_RETURNING` | Not used |
 | `Role::concurrency_stamp` | Stored, never compared |
-| `IdentityResult`, `IdentityErrorDescription` | Never produced |
-| `generate_random_bytes` | Not used |
-| `infra/helpers/table_entity.rs` | Not declared as a module, so not compiled |
 
 ## Testing and CI
 
@@ -204,5 +196,4 @@ Worth keeping: static `impl Future + Send` traits, managers that are cheap to cl
 
 ## Repository housekeeping
 
-- `LICENSE-MIT` and `LICENSE-APACHE` are linked from the README but missing.
 - `identity.db` and `rust-analyzer.check.command/` are committed, empty, and not ignored.

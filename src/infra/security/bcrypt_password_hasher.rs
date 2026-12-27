@@ -13,23 +13,53 @@ pub struct BcryptPasswordHasher {
 }
 
 impl BcryptPasswordHasher {
+	/// The highest cost of [`Self::new`], and of a stored hash.
+	const MAX_COST: u32 = 16;
+
 	/// The cost of [`Self::default`].
 	pub const DEFAULT_COST: u32 = 12;
 
 	/// Creates a hasher. Each step of `cost` doubles the time. At the next sign-in, hashes with a lower
-	/// cost are replaced, and those with a higher one stay.
+	/// cost are replaced, and those with a higher one stay. A stored hash with a cost over 16 is an error:
+	/// one guess would keep a processor busy for many seconds.
 	///
 	/// # Errors
 	/// Returns an error unless `cost` is from 10, the least that OWASP accepts, to 16, which takes
 	/// several seconds.
 	pub fn new(cost: u32) -> Result<Self, String> {
-		if (10..=16).contains(&cost) {
+		if (10..=Self::MAX_COST).contains(&cost) {
 			Ok(Self { cost })
 		} else {
 			Err(format!(
 				"bcrypt cost is {cost}, but has to be from 10 to 16"
 			))
 		}
+	}
+}
+
+#[cfg(feature = "bcrypt")]
+impl BcryptPasswordHasher {
+	/// The cost of a stored hash, unless it is over the limit.
+	fn cost_of(password_hash: &str) -> Result<u32, String> {
+		let parts: bcrypt::HashParts = password_hash
+			.parse()
+			.map_err(|error: bcrypt::BcryptError| error.to_string())?;
+		let cost = parts.get_cost();
+		if cost > Self::MAX_COST {
+			return Err(format!(
+				"bcrypt cost of the stored hash is {cost}, but may be at most {}",
+				Self::MAX_COST
+			));
+		}
+		Ok(cost)
+	}
+
+	/// Checks a password against a stored hash, and returns its cost if it is right. Computes nothing
+	/// for a hash over the limit.
+	pub(super) fn verify(password: &str, password_hash: &str) -> Result<Option<u32>, String> {
+		let cost = Self::cost_of(password_hash)?;
+		let matches = bcrypt::verify(password, password_hash).map_err(|error| error.to_string())?;
+		Ok(matches.then_some(cost))
 	}
 }
 
@@ -64,12 +94,10 @@ impl PasswordHasher for BcryptPasswordHasher {
 		password: &str,
 		password_hash: &str,
 	) -> Result<PasswordVerificationResult, String> {
-		let parts: bcrypt::HashParts = password_hash
-			.parse()
-			.map_err(|error: bcrypt::BcryptError| error.to_string())?;
-		if !bcrypt::verify(password, password_hash).map_err(|error| error.to_string())? {
-			Ok(PasswordVerificationResult::Failed)
-		} else if parts.get_cost() < self.cost && self.check_input(password).is_ok() {
+		let Some(cost) = Self::verify(password, password_hash)? else {
+			return Ok(PasswordVerificationResult::Failed);
+		};
+		if cost < self.cost && self.check_input(password).is_ok() {
 			Ok(PasswordVerificationResult::SuccessRehashNeeded)
 		} else {
 			Ok(PasswordVerificationResult::Success)
@@ -125,6 +153,21 @@ mod tests {
 		}
 		for cost in 10..=16 {
 			assert_eq!(BcryptPasswordHasher::new(cost).expect("valid").cost, cost);
+		}
+	}
+
+	/// The highest one of `new` has to work. It is not computed here, because it takes long.
+	#[test]
+	fn a_stored_hash_over_the_limit_is_an_error_and_not_computed() {
+		let hash = bcrypt::hash(PASSWORD, 4).expect("hash");
+		let with = |cost| hash.replace("$04$", cost);
+		assert_eq!(BcryptPasswordHasher::cost_of(&with("$16$")), Ok(16));
+		let hasher = BcryptPasswordHasher { cost: 4 };
+		for cost in ["$17$", "$31$"] {
+			let error = hasher.verify_password(PASSWORD, &with(cost));
+			assert!(error.expect_err(cost).contains("at most 16"));
+			let error = crate::Argon2PasswordHasher::default().verify_password("a", &with(cost));
+			assert!(error.expect_err(cost).contains("at most 16"));
 		}
 	}
 

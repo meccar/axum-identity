@@ -35,7 +35,9 @@ pub trait PasswordHasher: Send + Sync {
 	/// Verifies a plaintext password against a stored password hash.
 	///
 	/// # Errors
-	/// Returns an error if the stored hash is invalid or verification cannot run.
+	/// Returns an error if the stored hash is damaged or has a format that this hasher does not
+	/// support, or if verification cannot run. Never put the hash or password in it. It may come at
+	/// once: a sign-in hides it, and makes up for the time.
 	fn verify_password(
 		&self,
 		password: &str,

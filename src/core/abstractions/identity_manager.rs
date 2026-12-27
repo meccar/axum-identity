@@ -76,9 +76,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 
 	/// Creates a new user account.
 	///
-	/// Sets `lockout_enabled`, whatever its value in `user`, unless
-	/// `LockoutOptions::allowed_for_new_users` is false. To exempt one user, call
-	/// [`Self::set_lockout_enabled`] afterwards.
+	/// Sets `lockout_enabled` to `LockoutOptions::allowed_for_new_users`, whatever its value in `user`.
+	/// To decide otherwise for one user, call [`Self::set_lockout_enabled`] afterwards.
 	///
 	/// The names and the password are checked, and the password is hashed, before anyone looks whether
 	/// the name or address is taken. So a taken one is not answered faster, and cannot be found out
@@ -123,7 +122,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	/// [`IdentityError::LockedOut`] if an administrator locked the user, or the errors of
 	/// [`Self::update`]. An automatic lockout does not stop the change, and a wrong password here is
 	/// not counted. For a signed-in user, prefer
-	/// [`SignInManager::change_password`](crate::SignInManager::change_password), which limits them.
+	/// [`SignInManager::change_password`](crate::SignInManager::change_password), which limits them, and
+	/// asks a user with two-factor on for the second factor.
 	fn change_password(
 		&self,
 		user: &mut UserAccount<TId>,
@@ -311,7 +311,8 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	///
 	/// # Errors
 	///
-	/// Returns an error if setting the phone number fails.
+	/// Returns [`IdentityError::InvalidPhoneNumber`] if it has control characters or line breaks, or more
+	/// than 256 characters, or an error if saving it fails. No format is demanded.
 	fn set_phone_number(
 		&self,
 		user: &mut UserAccount<TId>,

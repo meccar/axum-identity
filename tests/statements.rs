@@ -1,5 +1,5 @@
 //! Counts the SQL statements of refused sign-ins: each one more is time a stranger can measure
-//! (SEC-3). A program of its own, because `SQLx` reports statements to one logger per process.
+//! (SEC-3). And those of a request with a session, the most frequent operation. A program of its own, because `SQLx` reports statements to one logger per process.
 #![cfg(feature = "sqlite")]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::{
-	Argon2PasswordHasher, IdentityOptions, SignInFailure, SignInManager, SignInResult,
-	TIdentityManager, UserAccount, UserAccountManager,
+	Argon2PasswordHasher, IdentityOptions, SessionAuthenticator, SignInFailure, SignInManager,
+	SignInResult, TIdentityManager, UserAccount, UserAccountManager,
 };
 use sqlx::sqlite::SqlitePoolOptions;
 use sqlx::{Sqlite, SqlitePool};
@@ -60,6 +60,7 @@ impl PasswordHasher for MeddlingHasher {
 	}
 }
 
+#[allow(clippy::too_many_lines)]
 #[tokio::test]
 async fn every_refusal_takes_the_same_number_of_statements() {
 	log::set_logger(&Counter).unwrap();
@@ -90,6 +91,14 @@ async fn every_refusal_takes_the_same_number_of_statements() {
 			SignInFailure::DamagedHash,
 		),
 		(
+			"password_hash = '$pbkdf2$1$abc'",
+			SignInFailure::DamagedHash,
+		),
+		(
+			"password_hash = '$argon2id$v=19$m=2097152,t=9,p=1$c2FsdHNhbHQ$aGFzaGhhc2hoYXNoaGFzaA'",
+			SignInFailure::DamagedHash,
+		),
+		(
 			"phone_number_confirmed = FALSE",
 			SignInFailure::WrongPassword,
 		),
@@ -99,6 +108,9 @@ async fn every_refusal_takes_the_same_number_of_statements() {
 		cases.push((state, None, "alice", "wrong", failure));
 	}
 	cases.push(("", None, "nobody", "wrong", SignInFailure::UnknownUser));
+	let endless = "x".repeat(100_000);
+	cases.push(("", None, "alice", &endless, SignInFailure::WrongPassword));
+	cases.push(("", None, "nobody", &endless, SignInFailure::UnknownUser));
 	let locked = "lockout_end = 9999999999";
 	cases.push((locked, None, "alice", PASSWORD, SignInFailure::LockedOut));
 	// The user changes during the attempt. The right password must not take longer then either.
@@ -119,7 +131,7 @@ async fn every_refusal_takes_the_same_number_of_statements() {
 	}
 
 	for (state, change, name, password, failure) in cases {
-		let what = format!("{state} {change:?} {name} {password}");
+		let what = format!("{state} {change:?} {name} {password:.20}");
 		sqlx::raw_sql("DELETE FROM user_accounts")
 			.execute(&pool)
 			.await
@@ -144,5 +156,19 @@ async fn every_refusal_takes_the_same_number_of_statements() {
 		assert_eq!(attempt.failure, Some(failure), "{what}");
 		// Read the user, count the failure, and read the user again.
 		assert_eq!(statements, 3, "{what}");
+	}
+
+	// Every request with a session pays for this.
+	let mut bob = UserAccount::<String>::create("bob");
+	bob.phone_number = Some("555-0101".into());
+	users.create(&mut bob, PASSWORD).await.unwrap();
+	let confirmed = users.confirm_phone_number_without_proof(&mut bob).await;
+	confirmed.unwrap();
+	let token = sign_in.create_session(&bob).await.unwrap();
+	for (token, valid) in [(token.expose(), true), ("unknown", false)] {
+		STATEMENTS.store(0, Ordering::SeqCst);
+		let user = sign_in.authenticate_session(token).await.unwrap();
+		assert_eq!(user.is_some(), valid);
+		assert_eq!(STATEMENTS.load(Ordering::SeqCst), 1, "{token}");
 	}
 }

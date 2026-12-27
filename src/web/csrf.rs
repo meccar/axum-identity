@@ -4,6 +4,7 @@
 //! It is part of [`authenticate_with`](crate::web::auth::authenticate_with), because a cookie is not
 //! safe without it.
 
+use axum::RequestExt;
 use axum::body::{Body, Bytes, to_bytes};
 use axum::extract::Request;
 use axum::http::header::{CONTENT_TYPE, HeaderName, ORIGIN, UPGRADE};
@@ -23,7 +24,8 @@ pub const CSRF_HEADER: &str = "x-csrf-token";
 /// [`csrf_token`].
 pub const CSRF_FIELD: &str = "csrf_token";
 
-/// The largest form that is searched for [`CSRF_FIELD`]. The same as Axum's limit for a body.
+/// The largest form that is searched for [`CSRF_FIELD`], also if the host allows larger bodies. The
+/// same as Axum's own limit.
 const MAX_FORM: usize = 2 * 1024 * 1024;
 
 const FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
@@ -36,6 +38,13 @@ const FETCH_SITE: HeaderName = HeaderName::from_static("sec-fetch-site");
 /// count.
 ///
 /// This does not help if a `GET` changes something, or if someone can run scripts in your pages.
+///
+/// - Middleware that changes the method of a request, such as one that reads `_method` or
+///   `X-HTTP-Method-Override`, has to run **before** this check, so that a `GET` cannot become a
+///   `POST` after it. Better do without.
+/// - A request with an `Authorization: Bearer` header is not checked, because no form or link of
+///   another site can add one. A script there can, if your CORS settings allow this header for its
+///   origin, so never allow it for origins that you do not trust.
 #[derive(Debug, Clone)]
 pub struct CookieSessions {
 	pub(crate) cookie: SessionCookieOptions,
@@ -94,6 +103,10 @@ impl CookieSessions {
 	/// Also asks for the token of [`csrf_token`] in each `POST`, `PUT` and so on of a signed-in user, in
 	/// [`CSRF_HEADER`] or [`CSRF_FIELD`]. A second layer, off by default.
 	///
+	/// To find the field, the whole form is read before the handler runs: up to 2 MiB, or less if a
+	/// smaller `DefaultBodyLimit` is known by then. **Add that layer after `authenticate_with`**, so that
+	/// it is outside. One on the route itself comes too late.
+	///
 	/// A sign-in form has no session to take it from, and a browser cannot add it to a WebSocket. For
 	/// those, the origin decides alone.
 	#[must_use]
@@ -106,7 +119,9 @@ impl CookieSessions {
 	/// have neither a session cookie nor a `Bearer` token, for example to register. Current browsers
 	/// always say it.
 	///
-	/// Such a request cannot obtain a session cookie: a response that sets one becomes a 403.
+	/// Such a request cannot obtain a session cookie: a response that sets one becomes a 403. **That
+	/// holds for this cookie only.** One of your own, such as the challenge of a two-factor sign-in,
+	/// gets through.
 	#[must_use]
 	pub fn allow_clients_without_origin(mut self) -> Self {
 		self.allows_unknown_origin = true;
@@ -285,7 +300,8 @@ pub(crate) async fn check_token(
 	if !is_form {
 		return Err(refusal());
 	}
-	let (parts, body) = request.into_parts();
+	// The limit of the host, if there is one, and Axum's own otherwise.
+	let (parts, body) = request.with_limited_body().into_parts();
 	let Ok(body) = to_bytes(body, MAX_FORM).await else {
 		return Err(StatusCode::PAYLOAD_TOO_LARGE.into_response());
 	};

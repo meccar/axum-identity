@@ -854,3 +854,22 @@ async fn of_parallel_renewals_exactly_one_wins() {
 		assert_eq!(info(&sign_in, &token).await, None);
 	}
 }
+
+/// RT-209: a clock that was ahead for a moment must not make a proof last for days.
+#[tokio::test]
+async fn a_proof_from_the_future_is_not_recent() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let alice = register(&sign_in, "alice").await;
+	let start = SessionStart::new([AuthMethod::Password]);
+	let token = sign_in.create_session_with(&alice, start).await.unwrap();
+	for (ahead, recent) in [(30, true), (600, false), (i64::MAX / 2, false)] {
+		let sql = format!("UPDATE security_tokens SET authenticated_at = created_at + {ahead}");
+		sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+			.execute(&db.pool)
+			.await
+			.unwrap();
+		let found = sign_in.find_recently_authenticated_user(token.expose());
+		assert_eq!(found.await.is_ok(), recent, "{ahead}");
+	}
+}

@@ -193,7 +193,7 @@ async fn a_damaged_hash_looks_like_a_wrong_password() {
 	let db = db!(migrated());
 	register(&db, "alice").await;
 	let sign_in = manager(&db, fast_hasher(), IdentityOptions::default());
-	for hash in ["$argon2id$v=19$broken", "$argon2id$", "$2y$10$short", ""] {
+	for hash in ["$argon2id$v=19$broken", "$2y$10$short", "$pbkdf2$1$abc", ""] {
 		let users = sign_in.identity_manager();
 		let mut alice = users.find_by_name("alice").await.unwrap().unwrap();
 		alice.password_hash = Some(hash.into());
@@ -201,13 +201,99 @@ async fn a_damaged_hash_looks_like_a_wrong_password() {
 		users.update(&mut alice).await.unwrap();
 		let attempt = guess(&sign_in, PASSWORD).await;
 		assert_eq!(attempt.result, SignInResult::InvalidCredentials, "{hash}");
-		if hash.starts_with("$argon2id$") {
-			assert_eq!(attempt.failure, Some(SignInFailure::DamagedHash), "{hash}");
-		}
+		assert_eq!(attempt.failure, Some(SignInFailure::DamagedHash), "{hash}");
 	}
 	// They count, like any other failure.
 	let last = guess(&sign_in, PASSWORD).await;
 	assert_eq!(last.failure, Some(SignInFailure::LockedOut));
+}
+
+/// Counts the hashes that the manager asks for. The check itself is not counted: with a hash that
+/// cannot be read it is over at once.
+#[derive(Clone)]
+struct NewHashes(FastHasher, Arc<AtomicUsize>);
+
+impl PasswordHasher for NewHashes {
+	fn hash_password(&self, password: &str) -> Result<String, String> {
+		self.1.fetch_add(1, Ordering::SeqCst);
+		self.0.hash_password(password)
+	}
+
+	fn verify_password(
+		&self,
+		password: &str,
+		password_hash: &str,
+	) -> Result<PasswordVerificationResult, String> {
+		self.0.verify_password(password, password_hash)
+	}
+}
+
+/// The refusal must not come sooner than for someone who does not exist, and only the host learns
+/// what is wrong (IMP-5).
+#[tokio::test]
+async fn an_unsupported_hash_is_hidden_from_strangers_and_an_error_for_the_host() {
+	let db = db!(migrated());
+	register(&db, "alice").await;
+	let calls = Arc::new(AtomicUsize::new(0));
+	let hasher = NewHashes(fast_hasher(), calls.clone());
+	let sign_in = manager(&db, hasher, IdentityOptions::default());
+	let users = sign_in.identity_manager();
+	let session = {
+		let alice = users.find_by_name("alice").await.unwrap().unwrap();
+		sign_in.create_session(&alice).await.unwrap()
+	};
+	for hash in ["$pbkdf2$1$abc", "$argon2i$v=19$m=16,t=1,p=1$YQ$YQ", "plain"] {
+		// Not through the manager, which would end the session.
+		sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+			"UPDATE user_accounts SET password_hash = '{hash}'"
+		)))
+		.execute(&db.pool)
+		.await
+		.unwrap();
+		for (name, failure) in [
+			("alice", SignInFailure::DamagedHash),
+			("nobody", SignInFailure::UnknownUser),
+		] {
+			calls.store(0, Ordering::SeqCst);
+			let attempt = sign_in.authenticate(name, PASSWORD, false).await.unwrap();
+			assert_eq!(attempt.result, SignInResult::InvalidCredentials, "{hash}");
+			assert_eq!(attempt.failure, Some(failure), "{hash}");
+			assert_eq!(calls.load(Ordering::SeqCst), 1, "{name} {hash}");
+		}
+
+		let mut alice = users.find_by_name("alice").await.unwrap().unwrap();
+		let errors = [
+			users.verify_password_async(PASSWORD, hash).await.err(),
+			users.check_password_async(&alice, PASSWORD).await.err(),
+			users
+				.change_password(&mut alice, PASSWORD, OTHER_PASSWORD)
+				.await
+				.err(),
+		];
+		for error in errors {
+			let Some(IdentityError::PasswordHash(reason)) = error else {
+				panic!("{hash}: {error:?}");
+			};
+			assert!(!reason.contains(hash), "the hash is secret: {reason}");
+		}
+		// It is not the fault of the user, so no attempt is used up and the session goes on.
+		for _ in 0..6 {
+			let error = sign_in.confirm_password(session.expose(), PASSWORD).await;
+			assert!(
+				matches!(error, Err(IdentityError::PasswordHash(_))),
+				"{error:?}"
+			);
+		}
+	}
+
+	let mut alice = users.find_by_name("alice").await.unwrap().unwrap();
+	let token = users.generate_password_reset_token(&alice).await.unwrap();
+	users
+		.reset_password(&mut alice, token.expose(), OTHER_PASSWORD)
+		.await
+		.unwrap();
+	let result = sign_in.password_sign_in("alice", OTHER_PASSWORD, true);
+	assert_eq!(result.await.unwrap(), SignInResult::Success);
 }
 
 /// Fails at everything, like a hashing service that is down.

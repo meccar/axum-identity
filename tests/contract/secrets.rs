@@ -156,7 +156,9 @@ async fn two_factor_secrets_do_not_reach_debug_output_or_logs() {
 	let enabled = two_factor.confirm_enrollment(first.expose(), &code).await;
 	let enabled = enabled.unwrap();
 	let attempt = sign_in.authenticate("alice", PASSWORD, true).await.unwrap();
-	let challenge = two_factor.start_challenge(&attempt.user.unwrap()).await;
+	let challenge = two_factor
+		.start_challenge(&attempt.needs_second_factor.unwrap())
+		.await;
 	let challenge = challenge.unwrap();
 	let recovery = enabled.recovery_codes[0].expose();
 	let factor = SecondFactor::RecoveryCode(recovery);

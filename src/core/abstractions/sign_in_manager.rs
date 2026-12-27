@@ -55,8 +55,7 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 
 	/// Checks whether a user may sign in without a password, for example after an external login.
 	///
-	/// Decides on the stored user, not on `user`. This starts no session, and `is_persistent` has no
-	/// effect: use `SessionStart::persistent`.
+	/// Decides on the stored user, not on `user`. This starts no session.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::UserNotFound`] if the user is gone,
@@ -64,7 +63,6 @@ pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 	fn sign_in(
 		&self,
 		user: &UserAccount<TId>,
-		is_persistent: bool,
 	) -> impl std::future::Future<Output = Result<SignInResult, IdentityError<Self::Error>>> + Send;
 
 	/// Checks whether confirmation policies allow the user to sign in.

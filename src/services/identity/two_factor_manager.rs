@@ -88,16 +88,20 @@ pub struct TwoFactorAttempt<TId> {
 	pub session: Option<SecretToken>,
 	/// Why there is none, for logs and messages to the user's address. Answer every refusal alike.
 	pub failure: Option<TwoFactorFailure>,
-	/// The user whose challenge it was, **also after a refusal**. Only `session` says who is signed in.
+	/// The user who is signed in now. Present only together with `session`.
 	pub user: Option<UserAccount<TId>>,
+	/// After a refusal, the user whose challenge it was, if that is known: to write to them, not to
+	/// sign them in.
+	pub refused_user: Option<UserAccount<TId>>,
 }
 
 impl<TId: fmt::Debug> fmt::Debug for TwoFactorAttempt<TId> {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let user = self.user.as_ref().or(self.refused_user.as_ref());
 		f.debug_struct("TwoFactorAttempt")
 			.field("signed_in", &self.session.is_some())
 			.field("failure", &self.failure)
-			.field("user_id", &self.user.as_ref().map(|user| &user.id))
+			.field("user_id", &user.map(|user| &user.id))
 			.finish_non_exhaustive()
 	}
 }
@@ -141,7 +145,7 @@ pub struct TwoFactorStatus {
 ///
 /// # Signing in
 /// When [`SignInManager::authenticate`] returns
-/// [`RequiresTwoFactor`](crate::SignInResult::RequiresTwoFactor), pass its user to
+/// [`RequiresTwoFactor`](crate::SignInResult::RequiresTwoFactor), pass its `needs_second_factor` to
 /// [`Self::start_challenge`] and give the client the token. The client sends it back with a code, for
 /// [`Self::complete_sign_in`]. No other way leads to a session while two-factor is on.
 ///
@@ -198,9 +202,9 @@ where
 	/// Starts the second step, for a user whose password has just been accepted. Returns the token of a
 	/// challenge, which lasts 5 minutes and allows five codes.
 	///
-	/// Pass the user returned by [`SignInManager::authenticate`]. Never one found by name alone: a code
-	/// would then be enough. The token is no session, and says nothing about the user. Give it to the
-	/// client that sent the password; for browsers, in a cookie of its own.
+	/// Pass `needs_second_factor` from [`SignInManager::authenticate`]. Never one found by name alone: a
+	/// code would then be enough. The token is no session, and says nothing about the user. Give it to
+	/// the client that sent the password; for browsers, in a cookie of its own.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::TwoFactorNotSetUp`] if two-factor is off, or on without an
@@ -258,7 +262,8 @@ where
 		let refused = |failure, user| TwoFactorAttempt {
 			session: None,
 			failure: Some(failure),
-			user,
+			user: None,
+			refused_user: user,
 		};
 		let challenge_hash = hash_token(TokenPurpose::TwoFactor, challenge);
 		let found = self.store().find_challenge(&challenge_hash, Self::now());
@@ -276,7 +281,7 @@ where
 		let checked = self.check_factor(&user.id, factor, Some(&challenge_hash));
 		let methods = match checked.await {
 			Ok(Ok(methods)) => methods,
-			Ok(Err(failure)) => return Ok(refused(failure, Some(user))),
+			Ok(Err(refusal)) => return Ok(refused(refusal.failure, Some(user))),
 			Err(error) if is_changed_user(&error) => {
 				return Ok(refused(TwoFactorFailure::InvalidChallenge, None));
 			}
@@ -302,6 +307,7 @@ where
 				session: Some(token),
 				failure: None,
 				user: Some(user),
+				refused_user: None,
 			}
 		} else {
 			refused(TwoFactorFailure::InvalidChallenge, Some(user))
@@ -312,7 +318,15 @@ where
 	/// Like [`SignInManager::confirm_password`], which is not enough for a user with two-factor on.
 	/// Returns a new token for the same session.
 	///
-	/// Five wrong attempts, at either, end the session.
+	/// Five wrong attempts, at either, end the session. [`SignInManager::confirm_password`] with the
+	/// right password starts that count again, so someone who knows it can try more codes in one session.
+	/// The limits of the authenticator go on counting.
+	///
+	/// While the authenticator is paused or disabled, **every code gets
+	/// [`IdentityError::InvalidCode`], the right one too**, and such an attempt with the right password
+	/// does not count in the session. Someone who knows the password can cause this. So look at
+	/// [`Self::status`] after that error, and offer a recovery code, which works all the time, or a
+	/// password reset by mail: `SignInManager::change_password` needs this proof.
 	///
 	/// # Errors
 	/// The same as [`SignInManager::confirm_password`]. Also [`IdentityError::InvalidCode`],
@@ -337,9 +351,18 @@ where
 				return Err(error);
 			}
 		};
-		let Ok(methods) = methods else {
-			self.sign_in.end_exhausted_session(&old_token_hash).await?;
-			return Err(IdentityError::InvalidCode);
+		let methods = match methods {
+			Ok(methods) => methods,
+			Err(refusal) => {
+				if refusal.checked {
+					self.sign_in.end_exhausted_session(&old_token_hash).await?;
+				} else {
+					// Only this attempt, whose password was right, so nobody gets to guess one. The answer
+					// does not depend on the code either.
+					let _ = self.store().uncount_session_attempt(&old_token_hash).await;
+				}
+				return Err(IdentityError::InvalidCode);
+			}
 		};
 		let token = SecretToken::generate();
 		let renewal = SessionRenewal {
@@ -359,14 +382,16 @@ where
 	}
 
 	/// Creates a secret for an authenticator app. Nothing changes until
-	/// [`Self::confirm_enrollment`] gets a code from it, within 10 minutes. A second call replaces the
-	/// first.
+	/// [`Self::confirm_enrollment`] gets a code from it, within 10 minutes and **in the same session**. A
+	/// second call replaces the first. Whatever ends the session ends the enrollment, and so does a new
+	/// password, also one that is set in this session.
 	///
 	/// To change to another device, a user with two-factor on also gives `current`: a code from the old
 	/// device, or a recovery code.
 	///
 	/// # Errors
-	/// Returns [`IdentityError::InvalidToken`] if the session is not valid,
+	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or has no ID because an old
+	/// version started it: the user signs in again;
 	/// [`IdentityError::ProofRequired`] if the user proved who they are too long ago, or two-factor is on
 	/// and `current` is missing; [`IdentityError::InvalidCode`]; [`IdentityError::TwoFactorNotSetUp`]
 	/// if two-factor is on without an authenticator;
@@ -376,13 +401,17 @@ where
 		session: &str,
 		current: Option<SecondFactor<'_>>,
 	) -> Result<Enrollment, TId, TStore> {
-		let user = self.sign_in.recent_session(session).await?.user;
+		let session = self.sign_in.recent_session(session).await?;
+		// Before a code is used up.
+		let binding = enrollment_binding(&session).ok_or(IdentityError::InvalidToken)?;
+		let user = &session.user;
 		if user.two_factor_enabled {
 			let current = current.ok_or(IdentityError::ProofRequired)?;
 			self.require_factor(&user.id, current).await?;
 		}
 		let secret = totp::generate_secret();
-		let stored = self.protect(&user.id, &secret).await?;
+		let bound = [&binding[..], &secret].concat();
+		let stored = self.protect(&user.id, &bound).await?;
 		let now = Self::now();
 		let pending = PendingSecret {
 			user_id: &user.id,
@@ -410,16 +439,19 @@ where
 	/// Five wrong codes end the session.
 	///
 	/// # Errors
-	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or another request changed
-	/// the user or the secret meanwhile; [`IdentityError::ProofRequired`];
-	/// [`IdentityError::TwoFactorNotSetUp`] if no secret is waiting; [`IdentityError::InvalidCode`];
+	/// Returns [`IdentityError::InvalidToken`] if the session is not valid or has no ID, or another
+	/// request changed the user or the secret meanwhile; [`IdentityError::ProofRequired`];
+	/// [`IdentityError::TwoFactorNotSetUp`] if no secret is waiting, or it was made in another session;
+	/// [`IdentityError::InvalidCode`];
 	/// [`IdentityError::SecretProtection`]; or a store error.
 	pub async fn confirm_enrollment(
 		&self,
 		session: &str,
 		code: &str,
 	) -> Result<TwoFactorEnabled, TId, TStore> {
-		let user = self.sign_in.recent_session(session).await?.user;
+		let found = self.sign_in.recent_session(session).await?;
+		let binding = enrollment_binding(&found).ok_or(IdentityError::InvalidToken)?;
+		let user = &found.user;
 		let now = Self::now();
 		let authenticator = self.find_authenticator(&user.id).await?;
 		let waiting = authenticator
@@ -427,7 +459,10 @@ where
 			.is_some_and(|end| end > now);
 		let pending = authenticator.pending_secret.filter(|_| waiting);
 		let pending = pending.ok_or(IdentityError::TwoFactorNotSetUp)?;
-		let secret = self.unprotect(&user.id, &pending).await?;
+		let bound = self.unprotect(&user.id, &pending).await?;
+		// Someone who was signed out must not leave a device behind for a later session.
+		let secret = bound.strip_prefix(&binding[..]);
+		let secret = secret.ok_or(IdentityError::TwoFactorNotSetUp)?;
 		// Counted before the check. Whoever has stolen the session must not be able to guess.
 		let old_token_hash = hash_token(TokenPurpose::Session, session);
 		let counted = self
@@ -438,7 +473,7 @@ where
 			self.sign_in.end_exhausted_session(&old_token_hash).await?;
 			return Err(IdentityError::InvalidToken);
 		}
-		let Some(step) = totp::matching_step(&secret, code, now) else {
+		let Some(step) = totp::matching_step(secret, code, now) else {
 			self.sign_in.end_exhausted_session(&old_token_hash).await?;
 			return Err(IdentityError::InvalidCode);
 		};
@@ -594,14 +629,14 @@ where
 		user_id: &TId,
 		factor: SecondFactor<'_>,
 		challenge: Option<&str>,
-	) -> Result<std::result::Result<String, TwoFactorFailure>, TId, TStore> {
+	) -> Result<std::result::Result<String, Refusal>, TId, TStore> {
 		let authenticator = self.find_authenticator(user_id).await?;
 		let Some(stored) = authenticator.secret.as_deref() else {
 			return Err(IdentityError::TwoFactorNotSetUp);
 		};
 		// Before anything is counted: if the key is missing, that is not the user's fault.
 		let secret = match factor {
-			SecondFactor::Code(_) => self.unprotect(user_id, stored).await?,
+			SecondFactor::Code(_) => totp::without_prefix(self.unprotect(user_id, stored).await?),
 			SecondFactor::RecoveryCode(_) => Vec::new(),
 		};
 		let now = Self::now();
@@ -611,7 +646,10 @@ where
 				.count_challenge_attempt(challenge, now, MAX_CHALLENGE_ATTEMPTS)
 				.await;
 			if !counted.map_err(IdentityError::Store)? {
-				return Ok(Err(TwoFactorFailure::InvalidChallenge));
+				return Ok(Err(Refusal {
+					failure: TwoFactorFailure::InvalidChallenge,
+					checked: false,
+				}));
 			}
 		}
 		let code = match factor {
@@ -622,15 +660,17 @@ where
 				return Ok(if used.map_err(IdentityError::Store)? {
 					Ok(proof(&[AuthMethod::RecoveryCode]))
 				} else {
-					Err(TwoFactorFailure::WrongCode)
+					Err(Refusal {
+						failure: TwoFactorFailure::WrongCode,
+						checked: true,
+					})
 				});
 			}
 		};
 		// Before the check, so that guesses sent at the same moment all count.
 		let counted = self.store().count_code_attempt(user_id, now, LIMITS).await;
-		if counted.map_err(IdentityError::Store)?
-			&& let Some(step) = totp::matching_step(&secret, code, now)
-		{
+		let checked = counted.map_err(IdentityError::Store)?;
+		if checked && let Some(step) = totp::matching_step(&secret, code, now) {
 			let new_secret = if self.protector.is_outdated(stored) {
 				// The old value still works, so a failure can wait for the next code.
 				self.protect(user_id, &secret).await.ok()
@@ -650,13 +690,14 @@ where
 			}
 		}
 		let authenticator = self.find_authenticator(user_id).await?;
-		Ok(Err(if is_disabled(&authenticator) {
+		let failure = if is_disabled(&authenticator) {
 			TwoFactorFailure::AuthenticatorDisabled
 		} else if authenticator.retry_after.is_some_and(|end| end > now) {
 			TwoFactorFailure::Paused
 		} else {
 			TwoFactorFailure::WrongCode
-		}))
+		};
+		Ok(Err(Refusal { failure, checked }))
 	}
 
 	async fn protect(&self, user_id: &TId, secret: &[u8]) -> Result<String, TId, TStore> {
@@ -668,6 +709,13 @@ where
 		let secret = self.protector.unprotect(&context(user_id), stored).await;
 		secret.map_err(|error| IdentityError::SecretProtection(error.to_string()))
 	}
+}
+
+/// Why [`TwoFactorManager::check_factor`] did not accept a factor.
+struct Refusal {
+	failure: TwoFactorFailure,
+	/// Whether it was looked at. A code is not while the authenticator is paused or disabled.
+	checked: bool,
 }
 
 /// The user was changed, locked or deleted after the challenge was found, which ends it.
@@ -684,6 +732,20 @@ const fn is_changed_user<E>(error: &IdentityError<E>) -> bool {
 /// Ties an encrypted secret to its use and its owner. Never change it.
 fn context(user_id: &impl fmt::Display) -> Vec<u8> {
 	format!("axum-identity totp {user_id}").into_bytes()
+}
+
+/// Stands in front of the secret of a new authenticator, in the encrypted value. It ties the
+/// enrollment to the session and the security stamp with which it was begun. Afterwards it means
+/// nothing, and stays until the value is encrypted again.
+///
+/// `None` for a session from a version without IDs: it cannot be told from another one like that.
+fn enrollment_binding<TId>(session: &StoredSession<TId>) -> Option<[u8; totp::PREFIX_LEN]> {
+	let mut hasher = Sha256::new();
+	hasher.update(b"enrollment\0");
+	hasher.update(session.session_id.as_deref()?);
+	hasher.update([0]);
+	hasher.update(session.user.security_stamp.as_deref().unwrap_or_default());
+	Some(hasher.finalize().into())
 }
 
 fn is_disabled(authenticator: &StoredAuthenticator) -> bool {

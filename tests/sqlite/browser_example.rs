@@ -320,3 +320,196 @@ async fn two_factor_can_be_set_up_used_and_turned_off() {
 	assert_eq!(laptop.load().await.0, 401);
 	assert_eq!(laptop.login(password).await, 204);
 }
+
+/// RT-206: the database fails after the change was stored. The answer must still carry the new
+/// cookie, and the recovery codes, which nobody sees again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failing_database_does_not_cost_the_session_or_the_recovery_codes() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let (first, second) = ("correct horse battery", "another horse battery");
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, first).await.unwrap();
+	let app = browser_app::app(sign_in, CookieSessions::new(ORIGIN).unwrap(), keys());
+	// Runs once the change is stored: from then on, the start of a session cannot be read.
+	let break_after = async |column: &str| {
+		let sql = format!(
+			"DROP TRIGGER IF EXISTS failure; CREATE TRIGGER failure AFTER UPDATE OF {column} \
+			 ON user_accounts BEGIN UPDATE security_tokens SET created_at = 'unreadable'; END"
+		);
+		sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	};
+	let repair = async || {
+		sqlx::raw_sql("DROP TRIGGER failure; UPDATE security_tokens SET created_at = 1")
+			.execute(&db.pool)
+			.await
+			.unwrap();
+	};
+	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(browser.login(first).await, 204);
+
+	break_after("password_hash").await;
+	let change = json!({"current": first, "new": second});
+	let (status, _) = browser.call("POST", "/password/change", change).await;
+	assert_eq!(status, 204);
+	repair().await;
+	assert_eq!(browser.load().await.0, 200);
+
+	let none = json!({"code": null});
+	let (status, enrollment) = browser.call("POST", "/two-factor/enroll", none).await;
+	assert_eq!(status, 200);
+	break_after("two_factor_enabled").await;
+	let code = json!({"code": code(enrollment["secret"].as_str().unwrap())});
+	let (status, codes) = browser.call("POST", "/two-factor/confirm", code).await;
+	assert_eq!(status, 200);
+	assert_eq!(codes.as_array().unwrap().len(), 10);
+	repair().await;
+	assert_eq!(browser.load().await.0, 200);
+}
+
+/// RT-201, in the order in which the page asks.
+#[tokio::test]
+async fn a_new_password_takes_a_code_with_two_factor_on() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let (old, new) = ("correct horse battery", "another horse battery");
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, old).await.unwrap();
+	let browsers = CookieSessions::new(ORIGIN).unwrap().require_csrf_token();
+	let app = browser_app::app(sign_in, browsers, keys());
+	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(browser.login(old).await, 204);
+	let none = json!({"code": null});
+	let (_, enrollment) = browser.call("POST", "/two-factor/enroll", none).await;
+	let secret = enrollment["secret"].as_str().unwrap();
+	let first = json!({"code": code(secret)});
+	let confirmed = browser.call("POST", "/two-factor/confirm", first).await;
+	assert_eq!(confirmed.0, 200);
+	browser.load().await;
+
+	let change = json!({"current": old, "new": new});
+	let proof = json!({"password": old});
+	assert_eq!(
+		browser.call("POST", "/password/confirm", proof).await.0,
+		204
+	);
+	browser.load().await;
+	let refused = browser
+		.call("POST", "/password/change", change.clone())
+		.await;
+	assert_eq!(refused.0, 403);
+	sqlx::raw_sql("UPDATE user_totp SET last_used_step = NULL")
+		.execute(&db.pool)
+		.await
+		.unwrap();
+	let proof = json!({"password": old, "code": code(secret)});
+	assert_eq!(
+		browser.call("POST", "/password/confirm", proof).await.0,
+		204
+	);
+	browser.load().await;
+	assert_eq!(
+		browser.call("POST", "/password/change", change).await.0,
+		204
+	);
+	assert_eq!(browser.load().await.0, 200);
+	assert_eq!(browser.login(new).await, 202);
+}
+
+/// RT-606: someone has the cookie and the password, and gives the session a new token before the owner
+/// signs out.
+#[tokio::test]
+async fn signing_out_with_an_outdated_token_is_not_called_a_success() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let browsers = CookieSessions::new(ORIGIN).unwrap().require_csrf_token();
+	let app = browser_app::app(sign_in, browsers, keys());
+	let mut owner = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(owner.login(password).await, 204);
+	let mut thief = Browser::new(&app, [192, 0, 2, 9]);
+	thief.cookie.clone_from(&owner.cookie);
+	thief.load().await;
+	let proof = json!({"password": password});
+	assert_eq!(thief.call("POST", "/password/confirm", proof).await.0, 204);
+
+	let (status, message) = owner.call("POST", "/logout", Value::Null).await;
+	assert_eq!(status, 401);
+	assert!(message.as_str().unwrap().contains("look at your sessions"));
+	assert_eq!(owner.cookie, None);
+	assert_eq!(thief.load().await.0, 200);
+	// What the message says helps.
+	assert_eq!(owner.login(password).await, 204);
+	let sessions = owner.sessions().await;
+	let other = sessions.iter().find(|session| session["current"] == false);
+	let path = format!("/sessions/{}", other.unwrap()["id"].as_str().unwrap());
+	assert_eq!(owner.call("DELETE", &path, Value::Null).await.0, 204);
+	assert_eq!(thief.load().await.0, 401);
+	assert_eq!(owner.call("POST", "/logout", Value::Null).await.0, 204);
+}
+
+/// RT-651: whoever else is at the same address, or a foreign site, cannot use up the limits.
+#[tokio::test]
+async fn strangers_do_not_stop_a_new_password_or_address() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let app = browser_app::app(sign_in, CookieSessions::new(ORIGIN).unwrap(), keys());
+	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(browser.login(password).await, 204);
+	let mut stranger = Browser::new(&app, [192, 0, 2, 1]);
+	let email = json!({"email": "new@example.com"});
+	let change = json!({"current": password, "new": password});
+	for _ in 0..70 {
+		for (path, body) in [("/password/change", &change), ("/email/change", &email)] {
+			assert_eq!(stranger.call("POST", path, body.clone()).await.0, 401);
+		}
+	}
+	assert_eq!(browser.call("POST", "/email/change", email).await.0, 204);
+	// The user's own limit does stop someone who goes on and on.
+	for i in 0..12 {
+		let (status, _) = browser
+			.call("POST", "/password/change", change.clone())
+			.await;
+		assert_eq!(status, if i < 10 { 204 } else { 429 }, "{i}");
+	}
+}
+
+/// RT-720: someone with a stolen session, but without the password, sends new passwords that are
+/// refused. That must not use up the attempts of the owner, who signs in again.
+#[tokio::test]
+async fn a_stolen_session_does_not_use_up_the_password_changes_of_the_owner() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let app = browser_app::app(sign_in, CookieSessions::new(ORIGIN).unwrap(), keys());
+	let mut thief = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(thief.login(password).await, 204);
+	let refused = json!({"current": "unknown", "new": ""});
+	let mut last = 0;
+	for _ in 0..12 {
+		last = thief
+			.call("POST", "/password/change", refused.clone())
+			.await
+			.0;
+	}
+	assert_eq!(last, 429);
+	let mut owner = Browser::new(&app, [192, 0, 2, 2]);
+	assert_eq!(owner.login(password).await, 204);
+	let change = json!({"current": password, "new": "another good password"});
+	assert_eq!(owner.call("POST", "/password/change", change).await.0, 204);
+}

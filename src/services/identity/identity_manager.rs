@@ -44,8 +44,15 @@ pub struct IdentityManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 	manager: UserAccountManager<TId, TStore>,
 	hashing: HashingPool<H>,
 	options: IdentityOptions,
-	validator: Option<Validator>,
+	validators: Vec<Validator>,
 }
+
+/// No longer password is hashed to check it, in bytes, unless `PasswordOptions::max_length` allows new
+/// ones that are longer. Far more than anybody types, but copies of megabytes would wait in the queue.
+const LONGEST_PASSWORD: usize = 64 * 1024;
+
+/// What is hashed instead of a password that cannot be used, only to take the usual time.
+const STAND_IN: &str = "any password that will do";
 
 #[derive(Clone)]
 struct Validator(Arc<dyn PasswordValidator>);
@@ -104,7 +111,11 @@ where
 	/// A new identity manager initialized with the provided password hasher and options.
 	///
 	/// Its clones share the limit in `options.hashing`; another manager has a limit of its own. So
-	/// create one when the application starts, and clone it.
+	/// create one when the application starts, and clone it. To sign users in with the same rules and
+	/// the same limit, pass a clone to
+	/// [`SignInManager::from_identity_manager`](crate::SignInManager::from_identity_manager).
+	///
+	/// This does not check the options. Call [`IdentityOptions::validate`] when the application starts.
 	pub fn with_options(
 		manager: UserAccountManager<TId, TStore>,
 		hasher: H,
@@ -118,13 +129,17 @@ where
 				options.hashing.max_waiting,
 			),
 			options,
-			validator: None,
+			validators: Vec::new(),
 		}
 	}
 
 	/// Adds a check of new passwords, for example against a list of common ones. It applies
 	/// wherever `IdentityOptions::password` does, and in addition to it: registration, a changed, set
 	/// or added password, and a reset. It never applies to signing in.
+	///
+	/// Call it again to add another one: all of them apply. A password over
+	/// `PasswordOptions::max_length` is refused before any of them sees it. Only this manager and later
+	/// clones have the check, not a `SignInManager` that was made separately.
 	///
 	/// ```
 	/// use axum_identity::core::abstractions::security::PasswordValidator;
@@ -148,7 +163,7 @@ where
 	/// To ask a remote service, do so in your handler, before you call the manager.
 	#[must_use]
 	pub fn with_password_validator(mut self, validator: impl PasswordValidator + 'static) -> Self {
-		self.validator = Some(Validator(Arc::new(validator)));
+		self.validators.push(Validator(Arc::new(validator)));
 		self
 	}
 
@@ -215,6 +230,18 @@ where
 		};
 		let address = address.as_deref().filter(|text| !text.trim().is_empty());
 		address.ok_or(missing)
+	}
+
+	/// Refuses what no message can be sent to and the database would not take. Which numbers there are
+	/// is for the host to know.
+	fn validate_phone_number(number: &str) -> Result<(), IdentityError<TStore::Error>> {
+		// A line break could add headers to a message. Unicode has two that are no control characters.
+		let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+		if number.contains(breaks) || !TextLimit::NAME.allows(number) {
+			Err(IdentityError::InvalidPhoneNumber)
+		} else {
+			Ok(())
+		}
 	}
 
 	/// Marks the user's email address as confirmed **without any proof**.
@@ -308,6 +335,9 @@ where
 			user.email_confirmed = false;
 		}
 		if new_phone {
+			if let Some(number) = &user.phone_number {
+				Self::validate_phone_number(number)?;
+			}
 			user.phone_number_confirmed = false;
 		}
 		let new_name = user.user_name != stored.user_name;
@@ -399,9 +429,21 @@ where
 	fn imitate(hasher: &H, password: &str) -> Result<(), String> {
 		let password = match hasher.check_input(password) {
 			Ok(()) => password,
-			Err(_) => "any password that will do",
+			Err(_) => STAND_IN,
 		};
 		hasher.hash_password(password).map(drop)
+	}
+
+	/// The password to check, and whether it can be right. One that is too long cannot, but takes the
+	/// time of any other all the same, with something short in its place.
+	fn bounded<'a>(&self, password: &'a str) -> (&'a str, bool) {
+		// Four bytes are the most that a character takes.
+		let own = self.options.password.max_length.saturating_mul(4);
+		if password.len() > LONGEST_PASSWORD.max(own) {
+			(STAND_IN, false)
+		} else {
+			(password, true)
+		}
 	}
 
 	/// Takes as long as checking a password, for a user who does not exist or has none.
@@ -410,7 +452,7 @@ where
 		place: Place,
 		password: &str,
 	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
-		let password = password.to_owned();
+		let password = self.bounded(password).0.to_owned();
 		self.hashing
 			.run_at(place, move |hasher| Self::imitate(hasher, &password))
 			.await
@@ -431,10 +473,12 @@ where
 		Option<PasswordVerificationResult>,
 		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
 	> {
+		let (password, possible) = self.bounded(password);
 		let (password, password_hash) = (password.to_owned(), password_hash.to_owned());
 		self.hashing
 			.run_at(place, move |hasher| {
 				match hasher.verify_password(&password, &password_hash) {
+					Ok(_) if !possible => Ok(Some(PasswordVerificationResult::Failed)),
 					Ok(result) => Ok(Some(result)),
 					Err(_) => Self::imitate(hasher, &password).map(|()| None),
 				}
@@ -451,7 +495,8 @@ where
 	}
 
 	/// Checks a password against a hash, without blocking the async runtime, and within the limit of
-	/// `HashingOptions::max_concurrent`.
+	/// `HashingOptions::max_concurrent`. A password of more than 64 KiB is wrong, unless
+	/// `PasswordOptions::max_length` allows so many characters.
 	///
 	/// # Errors
 	/// Returns [`IdentityError::PasswordHash`] if the check cannot be made, or
@@ -478,13 +523,17 @@ where
 		PasswordVerificationResult,
 		IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>,
 	> {
+		let (password, possible) = self.bounded(password);
 		let (password, password_hash) = (password.to_owned(), password_hash.to_owned());
-		self.hashing
-			.run_at(place, move |hasher| {
-				hasher.verify_password(&password, &password_hash)
-			})
-			.await
-			.map_err(Self::hashing_error)
+		let result = self.hashing.run_at(place, move |hasher| {
+			hasher.verify_password(&password, &password_hash)
+		});
+		let result = result.await.map_err(Self::hashing_error)?;
+		Ok(if possible {
+			result
+		} else {
+			PasswordVerificationResult::Failed
+		})
 	}
 
 	/// Whether this is the password of the user, without blocking the async runtime, and within the
@@ -623,7 +672,19 @@ where
 		about: Option<&str>,
 		lifetime_secs: u64,
 	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
-		let token = SecretToken::generate();
+		self.store_token(SecretToken::generate(), user, purpose, about, lifetime_secs)
+			.await
+	}
+
+	/// [`Self::issue_token`] for a token that was just made.
+	pub(super) async fn store_token(
+		&self,
+		token: SecretToken,
+		user: &UserAccount<TId>,
+		purpose: TokenPurpose,
+		about: Option<&str>,
+		lifetime_secs: u64,
+	) -> Result<SecretToken, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
 		let token_hash = match about {
 			Some(address) => hash_token_about(purpose, address, token.expose()),
 			None => hash_token(purpose, token.expose()),
@@ -971,7 +1032,10 @@ where
 	fn validate_password(&self, password: &str) -> Result<(), IdentityError<Self::StoreError>> {
 		let options = &self.options.password;
 		let mut failures = DefaultPasswordValidator.validate(password, options);
-		if let Some(Validator(validator)) = &self.validator {
+		if options.is_too_long(password) {
+			return Err(IdentityError::PasswordValidation(failures));
+		}
+		for Validator(validator) in &self.validators {
 			failures.extend(validator.validate(password, options));
 		}
 		failures.extend(self.hasher().check_input(password).err());
@@ -983,11 +1047,12 @@ where
 	}
 
 	fn validate_user_name(&self, user_name: &str) -> Result<(), IdentityError<Self::StoreError>> {
+		// The length first: the rest takes longer for longer names.
 		if user_name.is_empty()
+			|| !TextLimit::NAME.allows(user_name)
 			|| !user_name
 				.chars()
 				.all(|c| self.options.user.allowed_user_name_characters.contains(c))
-			|| !TextLimit::NAME.allows(user_name)
 			|| !TextLimit::NAME.allows(&self.normalize_user_name(user_name))
 		{
 			Err(IdentityError::InvalidUserName)
@@ -1003,7 +1068,9 @@ where
 			&& !email.ends_with('@')
 			&& email.split('@').count() == 2
 			// A line break could add headers to a mail sent to this address.
-			&& !email.contains(|c: char| c.is_whitespace() || c.is_control());
+			&& !email.contains(|c: char| c.is_whitespace() || c.is_control())
+			// Whoever mails to this text would read a list, or another address, unless it is quoted.
+			&& !email.contains(['"', '(', ')', ',', ':', ';', '<', '>', '[', '\\', ']']);
 		if valid {
 			Ok(())
 		} else {
@@ -1031,6 +1098,9 @@ where
 		if let Some(email) = &user.email {
 			self.validate_email(email)?;
 		}
+		if let Some(number) = &user.phone_number {
+			Self::validate_phone_number(number)?;
+		}
 		// Before looking who exists: see the documentation of the trait.
 		let password_hash = self.hash_password_async(password).await?;
 		let normalized_name = self.normalize_user_name(&user_name);
@@ -1041,11 +1111,9 @@ where
 		}
 		if let Some(email) = &user.email {
 			let normalized_email = self.normalize_email(email);
-			if self.options.user.require_unique_email {
-				let found = store.find_by_email(&normalized_email).await;
-				if found.map_err(Self::store_error)?.is_some() {
-					return Err(IdentityError::DuplicateEmail);
-				}
+			let found = store.find_by_email(&normalized_email).await;
+			if found.map_err(Self::store_error)?.is_some() {
+				return Err(IdentityError::DuplicateEmail);
 			}
 			user.normalized_email = Some(normalized_email);
 		}
@@ -1053,9 +1121,7 @@ where
 		user.password_hash = Some(password_hash);
 		user.security_stamp = Some(Ulid::generate().to_string());
 		user.concurrency_stamp = Some(Ulid::generate().to_string());
-		if self.options.lockout.allowed_for_new_users {
-			user.lockout_enabled = true;
-		}
+		user.lockout_enabled = self.options.lockout.allowed_for_new_users;
 		match self.manager.store().create(user).await {
 			Ok(()) => Ok(()),
 			Err(error) => Err(self.duplicate_or(user, error).await),
@@ -1224,14 +1290,12 @@ where
 			Some(email) => {
 				self.validate_email(email)?;
 				let normalized = self.normalize_email(email);
-				if self.options.user.require_unique_email {
-					let found = self.manager.store().find_by_email(&normalized).await;
-					if found
-						.map_err(Self::store_error)?
-						.is_some_and(|other| other.id != user.id)
-					{
-						return Err(IdentityError::DuplicateEmail);
-					}
+				let found = self.manager.store().find_by_email(&normalized).await;
+				if found
+					.map_err(Self::store_error)?
+					.is_some_and(|other| other.id != user.id)
+				{
+					return Err(IdentityError::DuplicateEmail);
 				}
 				Some(normalized)
 			}

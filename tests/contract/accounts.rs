@@ -155,7 +155,7 @@ async fn confirmation_and_two_factor_change_the_verdict() {
 		SignInResult::Success
 	);
 	assert_eq!(
-		sign_in.sign_in(&alice, false).await.unwrap(),
+		sign_in.sign_in(&alice).await.unwrap(),
 		SignInResult::Success
 	);
 	set_two_factor(&db.pool, &mut alice, true).await;
@@ -164,7 +164,7 @@ async fn confirmation_and_two_factor_change_the_verdict() {
 		SignInResult::RequiresTwoFactor
 	);
 	assert_eq!(
-		sign_in.sign_in(&alice, false).await.unwrap(),
+		sign_in.sign_in(&alice).await.unwrap(),
 		SignInResult::RequiresTwoFactor
 	);
 	users

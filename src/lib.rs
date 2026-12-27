@@ -16,14 +16,14 @@ pub use crate::core::abstractions::user_role_manager::TUserRoleManager;
 pub use crate::core::abstractions::user_token_manager::TUserTokenManager;
 pub use crate::core::authorization::{Policy, Principal};
 pub use crate::core::config::{
-	DatabaseProvider, HashingOptions, IdentityConfig, IdentityIdType, IdentityOptions,
-	LockoutOptions, PasswordOptions, SignInOptions, TokenOptions, UserOptions,
+	HashingOptions, IdentityOptions, LockoutOptions, PasswordOptions, SignInOptions, TokenOptions,
+	UserOptions,
 };
 pub use crate::core::entities::{
 	Role, UserAccount, UserClaim, UserLogin, UserLoginKey, UserProfile, UserRole, UserRoleKey,
 	UserToken, UserTokenKey, normalize_role_name,
 };
-pub use crate::core::errors::{IdentityError, IdentityErrorDescription, IdentityResult};
+pub use crate::core::errors::IdentityError;
 pub use crate::core::rate_limit::{
 	ActionLimits, Decision, InMemoryRateLimiter, LimitKey, LimitedAction, Quota, RateLimiter,
 };

@@ -119,6 +119,8 @@ The managers refuse names and addresses that are too long before that, with `Inv
 | External logins, names, emails and tokens match exactly | ✅ | ✅ | ✅ |
 | IDs match exactly | ✅ | ✅ | ✅ |
 | The same limits for text, and no null characters | ✅ | ✅ | ✅ |
+| A transaction of the crate whose request is given up leaves nothing behind | ✅ | ✅ | ✅ (DB-18) |
+| Any other statement of the crate whose request is given up leaves the pool its connection | ✅ | ✅ | ✅ (DB-19) |
 | Batches larger than a MySQL packet | ✅ | ✅ | ✅ |
 | One of several simultaneous registrations wins, the others get `Duplicate…` | ✅ | ✅ | ✅ |
 | One of several simultaneous links of an external login wins | ✅ | ✅ | ✅ |
@@ -241,6 +243,42 @@ Exported files run by the host's own migrator are recorded in the host's history
 **Fix:** every ID column of the crate is `utf8mb4_0900_bin`. This is written into the first migrations, because nothing has been released. MySQL cannot change these columns while foreign keys use them, and the crate cannot drop those of host tables. Test: `limits::ids_match_exactly`.
 
 **An existing MySQL database is refused by `migrate()`, and nothing in it changes.** [How to move its data](upgrading.md#ids-on-mysql).
+
+### DB-18: On MySQL, a cancelled request left its transaction open (fixed, was high)
+
+**Cause:** Axum drops the handler when a client hangs up, at whatever it is waiting for. `sqlx-mysql` 0.9.1 notes a transaction only after the answer to `BEGIN`. If the future was dropped before that, nobody ended the transaction, and the pool gave the connection to the next request. That one accepted revoked sessions, lost writes that were reported as stored, and held locks. A second defect of the driver was hidden behind it: when a transaction was given up while a statement was being prepared, the pool waited for that connection forever.
+
+**Fix:** every transaction of the stores starts with `TransactionConnection` (`src/infra/stores/transaction.rs`). On MySQL it closes the connection unless the transaction was committed, or undone while no statement was running, and the server undoes the rest. So a request that is given up, or a database error inside a transaction, costs a new connection. A refused change does not, and nothing costs an extra round trip.
+
+PostgreSQL and SQLite end such a transaction by themselves. `tests/contract/cancellation.rs` gives up every kind of change at each point where it waits, on all three, and `tests/mysql.rs` lets a lock time out inside a transaction.
+
+**Your own transactions and statements on a MySQL pool have the same problems**, and the next user of the connection may be this crate. The crate cannot guard them, because the pool is yours. Set it up like this. It costs one round trip each time a connection goes back, after the answer to the request:
+
+```rust
+MySqlPoolOptions::new().after_release(|connection, _| {
+    Box::pin(async move {
+        let undo = sqlx::raw_sql("ROLLBACK").execute(connection);
+        let undone = tokio::time::timeout(Duration::from_secs(1), undo).await;
+        Ok(matches!(undone, Ok(Ok(_)))) // anything else closes the connection
+    })
+})
+```
+
+For a transaction, it also helps to run it in a task of its own (`tokio::spawn`), which goes on when the request ends.
+
+**On every database:** if you give up starting a transaction *inside* another one (`tx.begin()` in a `select!` or `timeout`), SQLx can undo the outer one, and what you do with it afterwards is stored at once, without a commit. Drop the outer transaction as well.
+
+### DB-19: MySQL could lose the connection of a request that was given up (fixed, was medium)
+
+**Cause:** the second defect above, outside a transaction. If a request was given up while its statement was being prepared, and only part of the answer had arrived, the pool waited for that connection forever, and had one less for everybody else. No account was needed, because looking up an unknown session or user was enough.
+
+It needs an answer that arrives in pieces: seen with pieces of 1,400 bytes, the size of a network packet, without TLS. With TLS, the driver sees the whole answer or nothing, and it did not happen. Each connection prepares a statement only the first time.
+
+**Fix:** the stores run every single statement with `execute_on`, `fetch_all_on` and the like, in `src/infra/stores/transaction.rs`. On MySQL they close the connection of a statement that did not come to an end. An error of the database, such as a name that is taken, does not cost the connection. The number of statements is the same. A test reads the source, and fails if something runs directly on the pool, or takes a connection or starts a transaction without `TransactionConnection`. Only `migrate` may.
+
+**The price:** on MySQL, a client that hangs up during a statement costs a new connection. With 500 requests a second given up at random moments, 5% of other session checks took over 6 ms instead of 2 ms, and the median stayed the same. With 2,000 a second a pool of ten was overrun, and it was before this change too, because SQLx itself drops a connection that is given up while it is being opened or tested. Limit requests before they reach the application.
+
+**Your own statements** on the same pool still have the defect, and need the pool setting from DB-18, or TLS to the server (`ssl-mode=REQUIRED`).
 
 ## Performance
 

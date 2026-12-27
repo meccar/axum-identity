@@ -4,6 +4,7 @@ pub mod db_id;
 pub mod role_store;
 pub mod security_token_store;
 pub mod session_store;
+mod transaction;
 pub mod two_factor_store;
 pub mod user_account_store;
 pub mod user_claim_store;

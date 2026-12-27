@@ -3,8 +3,8 @@
 
 use axum_identity::core::abstractions::session_store::{SessionEmailChange, SessionStore};
 use axum_identity::{
-	AuthMethod, IdentityError, IdentityOptions, SecretToken, SessionStart, TIdentityManager,
-	UserAccount,
+	AuthMethod, IdentityError, IdentityOptions, SecretToken, SessionAuthenticator, SessionStart,
+	TIdentityManager, UserAccount,
 };
 use tokio::task::JoinSet;
 
@@ -302,24 +302,40 @@ async fn changing_the_email_address_keeps_only_this_session() {
 	assert_eq!(ids(&sign_in, &changed).await.len(), 1);
 }
 
-/// Without the check beforehand, as when someone takes the address right after it.
-#[tokio::test]
+/// Both find the address free, and then the unique index decides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_address_taken_meanwhile_is_reported_as_taken() {
 	let db = db!(migrated());
-	let mut options = IdentityOptions::default();
-	options.user.require_unique_email = false;
-	let sign_in = sign_in_with(&db.pool, options);
-	let alice = register(&sign_in, "alice").await;
-	register(&sign_in, "bob").await;
-	let token = start(&sign_in, &alice).await;
-	let error = sign_in
-		.change_email(token.expose(), "bob@example.com")
-		.await;
-	assert!(
-		matches!(error, Err(IdentityError::DuplicateEmail)),
-		"{error:?}"
-	);
-	assert!(is_live(&sign_in, &token).await);
+	let sign_in = sign_in(&db.pool);
+	for round in 0..10 {
+		let mut tasks = tokio::task::JoinSet::new();
+		let mut sessions = Vec::new();
+		let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
+		for name in ["alice", "bob"] {
+			let user = register(&sign_in, &format!("{name}{round}")).await;
+			let token = start(&sign_in, &user).await;
+			let (sign_in, barrier) = (sign_in.clone(), barrier.clone());
+			let session = token.expose().to_owned();
+			tasks.spawn(async move {
+				barrier.wait().await;
+				let email = format!("same{round}@example.com");
+				sign_in.change_email(&session, &email).await
+			});
+			sessions.push(token);
+		}
+		let results = tasks.join_all().await;
+		let lost: Vec<_> = results.into_iter().filter_map(Result::err).collect();
+		assert!(
+			matches!(lost[..], [IdentityError::DuplicateEmail]),
+			"{lost:?}"
+		);
+		// The loser keeps the session, the winner has a new token.
+		let live = [
+			is_live(&sign_in, &sessions[0]).await,
+			is_live(&sign_in, &sessions[1]).await,
+		];
+		assert!(live[0] != live[1], "{live:?}");
+	}
 }
 
 /// What the store has to refuse by itself, because the manager checked it earlier.
@@ -414,4 +430,48 @@ async fn of_parallel_email_changes_exactly_one_wins() {
 		alice = users.find_by_id(&alice.id).await.unwrap().unwrap();
 		assert_eq!(ids(&sign_in, &alice).await.len(), 1);
 	}
+}
+
+/// RT-202: the option promises that whoever is signed in has a confirmed address.
+#[tokio::test]
+async fn an_unproved_address_does_not_get_around_the_demand_for_a_confirmed_one() {
+	let db = db!(migrated());
+	let mut options = IdentityOptions::default();
+	options.sign_in.require_confirmed_email = true;
+	let sign_in = sign_in_with(&db.pool, options);
+	let mut mallory = register(&sign_in, "mallory").await;
+	let users = sign_in.identity_manager();
+	users
+		.confirm_email_without_proof(&mut mallory)
+		.await
+		.unwrap();
+	let token = start(&sign_in, &mallory).await;
+	let error = sign_in
+		.change_email(token.expose(), "boss@victim.example")
+		.await;
+	assert!(matches!(error, Err(IdentityError::NotAllowed)), "{error:?}");
+	let user = sign_in.find_session_user(token.expose()).await.unwrap();
+	let user = user.unwrap();
+	assert!(user.email_confirmed);
+	assert_eq!(user.email.as_deref(), Some("mallory@example.com"));
+}
+
+/// RT-208: signing out with a token that has just been replaced ends nothing, and says so. The ID
+/// of the session still finds it.
+#[tokio::test]
+async fn signing_out_by_id_also_ends_a_session_with_a_newer_token() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let alice = register(&sign_in, "alice").await;
+	let old = start(&sign_in, &alice).await;
+	let principal = sign_in.authenticate_session(old.expose()).await.unwrap();
+	let principal = principal.unwrap();
+	let new = sign_in.confirm_password(old.expose(), PASSWORD).await;
+	let new = new.unwrap();
+	assert!(!sign_in.revoke_session(old.expose()).await.unwrap());
+	assert!(is_live(&sign_in, &new).await);
+	let id = principal.session().unwrap().id().unwrap();
+	let ended = sign_in.revoke_session_by_id(principal.id(), id).await;
+	assert!(ended.unwrap());
+	assert!(!is_live(&sign_in, &new).await);
 }

@@ -69,8 +69,12 @@ pub enum LimitedAction {
 	EmailConfirmation,
 	PasswordResetRequest,
 	PasswordResetUse,
+	/// For signed-in users: limit it by session ID ([`SessionInfo::id`](crate::SessionInfo::id)), after
+	/// the session was checked. By address, others there could use it up, and by user ID a thief with a
+	/// stolen session.
 	PasswordChange,
-	/// The answer tells whether someone else has the address.
+	/// The answer tells whether someone else has the address. Limit it by user ID, so
+	/// that signing in again gives no more answers.
 	EmailChange,
 	/// Codes for a second factor. The exact limits are in the database: this one saves work.
 	SecondFactor,
@@ -194,32 +198,31 @@ pub struct ActionLimits {
 
 impl ActionLimits {
 	/// Values to start with. No standard prescribes them, so adjust them to your traffic. Many people
-	/// can share one address, in an office or a mobile network.
+	/// can share one address, in an office or a mobile network. There is always one for the address, so
+	/// that `web::limit::AddressLimit::suggested` never lets everything through.
 	#[must_use]
 	pub const fn suggested(action: LimitedAction) -> Self {
 		let (address, address_and_account, account) = match action {
 			LimitedAction::SignIn => (
-				Some(Quota::new(60, Duration::from_secs(300))),
+				Quota::new(60, Duration::from_secs(300)),
 				Some(Quota::per_hour(10)),
 				Some(Quota::per_hour(50)),
 			),
-			LimitedAction::Registration => (Some(Quota::per_hour(10)), None, None),
-			LimitedAction::SecondFactor => {
-				(Some(Quota::new(30, Duration::from_secs(300))), None, None)
-			}
+			LimitedAction::Registration => (Quota::per_hour(10), None, None),
+			LimitedAction::SecondFactor => (Quota::new(30, Duration::from_secs(300)), None, None),
 			LimitedAction::PasswordResetRequest => {
-				(Some(Quota::per_hour(20)), None, Some(Quota::per_hour(3)))
+				(Quota::per_hour(20), None, Some(Quota::per_hour(3)))
 			}
 			LimitedAction::EmailConfirmation | LimitedAction::PasswordResetUse => {
-				(Some(Quota::per_hour(20)), None, None)
+				(Quota::per_hour(20), None, None)
 			}
-			// By user ID.
+			// By session or user ID, and for everyone signed in at the address together.
 			LimitedAction::PasswordChange | LimitedAction::EmailChange => {
-				(None, None, Some(Quota::per_hour(10)))
+				(Quota::per_hour(60), None, Some(Quota::per_hour(10)))
 			}
 		};
 		Self {
-			address,
+			address: Some(address),
 			address_and_account,
 			account,
 		}

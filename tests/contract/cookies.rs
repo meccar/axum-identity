@@ -600,3 +600,115 @@ async fn a_limited_sign_in_asks_no_database_and_tells_nothing() {
 		assert_eq!(answer, (500, "internal server error".into()));
 	}
 }
+
+/// The search for the CSRF token reads the body before the handler and its limit.
+#[tokio::test]
+async fn a_form_is_not_read_beyond_the_limit_of_the_host() {
+	use axum::extract::DefaultBodyLimit;
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (alice, _) = register(&sign_in, "alice").await;
+	let options = browsers().require_csrf_token();
+	let (app, _) = app(&sign_in, SessionTransport::Cookie, options);
+	let session = sign_in.create_session(&alice).await.unwrap();
+	let alices = cookie(session.expose());
+	let headers = [
+		("cookie", alices.as_str()),
+		("origin", ORIGIN),
+		("content-type", "application/x-www-form-urlencoded"),
+	];
+	let post = async |app: &Router, body: &str| {
+		text(send(app, "POST", "/form", &headers, body).await).await
+	};
+	// Without a token, a form that was read to its end gives 403.
+	let form = |length| "x".repeat(length);
+	let small = app.clone().layer(DefaultBodyLimit::max(8 * 1024));
+	assert_eq!(post(&small, &form(8 * 1024)).await.0, 403);
+	assert_eq!(post(&small, &form(8 * 1024 + 1)).await.0, 413);
+	// If the host has none, or lifts it, there still is one here.
+	let most = 2 * 1024 * 1024;
+	for app in [app.clone(), app.layer(DefaultBodyLimit::disable())] {
+		assert_eq!(post(&app, &form(most)).await.0, 403);
+		assert_eq!(post(&app, &form(most + 1)).await.0, 413);
+	}
+	// One that fits still arrives.
+	let body = format!("csrf_token={}&text=hello", csrf_token(&session));
+	let answer = post(&small, &body).await;
+	assert_eq!(answer, (200, format!("{}hello", alice.id.len())));
+}
+
+/// A route with the suggested limit by address, for requests that all come from one.
+fn one_address(sign_in: &SignIn, action: LimitedAction, limit_inside: bool) -> Router {
+	let limit = AddressLimit::suggested(InMemoryRateLimiter::default(), action);
+	let limit = from_fn_with_state(limit, limit_address::<InMemoryRateLimiter>);
+	let state = (sign_in.clone(), SessionTransport::Cookie(browsers()));
+	let sessions = from_fn_with_state(state, authenticate_with::<SignIn>);
+	let routes = Router::new().route("/", post(async || "done"));
+	let routes = if limit_inside {
+		routes.route_layer(limit).layer(sessions)
+	} else {
+		routes.layer(sessions).layer(limit)
+	};
+	routes
+		.layer(from_fn_with_state(TrustedProxies::none(), client_address))
+		.layer(MockConnectInfo(SocketAddr::from(([192, 0, 2, 1], 4711))))
+}
+
+/// RT-651: strangers in the same office, or a foreign site in the user's browser.
+#[tokio::test]
+async fn only_requests_with_a_session_use_up_the_limit_for_password_and_email_changes() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (_, token) = register(&sign_in, "alice").await;
+	let alices = cookie(&token);
+	let wrong = cookie("wrong");
+	let own = [("cookie", alices.as_str()), ("origin", ORIGIN)];
+	for action in [LimitedAction::PasswordChange, LimitedAction::EmailChange] {
+		let app = one_address(&sign_in, action, true);
+		for _ in 0..70 {
+			for (headers, status) in [
+				(&[("origin", ORIGIN)][..], 401),
+				(&[("origin", ORIGIN), ("cookie", &wrong)], 401),
+				(
+					&[("origin", "https://evil.example"), ("cookie", &alices)],
+					403,
+				),
+			] {
+				assert_eq!(call(&app, "POST", "/", headers).await.0, status);
+			}
+		}
+		assert_eq!(call(&app, "POST", "/", &own).await.0, 200, "{action:?}");
+		// In the wrong order it does not work at all, so nobody runs it like that.
+		let app = one_address(&sign_in, action, false);
+		assert_eq!(call(&app, "POST", "/", &own).await.0, 401, "{action:?}");
+	}
+	// Whoever is not signed in yet still counts for the others.
+	let app = one_address(&sign_in, LimitedAction::SignIn, false);
+	assert_eq!(call(&app, "POST", "/", &own).await.0, 200);
+}
+
+#[tokio::test]
+async fn the_suggested_address_limit_limits_every_action() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (_, token) = register(&sign_in, "alice").await;
+	let session = cookie(&token);
+	for action in [
+		LimitedAction::SignIn,
+		LimitedAction::Registration,
+		LimitedAction::EmailConfirmation,
+		LimitedAction::PasswordResetRequest,
+		LimitedAction::PasswordResetUse,
+		LimitedAction::PasswordChange,
+		LimitedAction::EmailChange,
+		LimitedAction::SecondFactor,
+	] {
+		let app = one_address(&sign_in, action, true);
+		let headers = [("cookie", session.as_str()), ("origin", ORIGIN)];
+		let mut allowed = 0;
+		for _ in 0..200 {
+			allowed += u32::from(call(&app, "POST", "/", &headers).await.0 == 200);
+		}
+		assert!((1..=60).contains(&allowed), "{action:?}: {allowed}");
+	}
+}
