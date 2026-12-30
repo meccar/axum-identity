@@ -85,15 +85,11 @@ async fn existing_users_are_brought_up_to_date_once() {
 		mike
 	);
 	// Nobody is signed out, and nothing else changes.
-	assert_eq!(
-		after,
-		UserAccount {
-			normalized_user_name: after.normalized_user_name.clone(),
-			normalized_email: after.normalized_email.clone(),
-			concurrency_stamp: after.concurrency_stamp.clone(),
-			..before
-		}
-	);
+	let mut expected = before;
+	expected.normalized_user_name = after.normalized_user_name.clone();
+	expected.normalized_email = after.normalized_email.clone();
+	expected.concurrency_stamp = after.concurrency_stamp.clone();
+	assert_eq!(after, expected);
 	let found = users.find_by_email("anna@x.com").await.unwrap().unwrap();
 	assert_eq!(found.id, anna);
 	assert_eq!(found.concurrency_stamp.as_deref(), Some("concurrency"));

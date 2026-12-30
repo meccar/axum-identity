@@ -134,6 +134,7 @@ where
 	};
 }
 
+/// The SQL store for users, their sessions and tokens.
 pub type SqlUserAccountStore<DB, TId> = BaseStore<DB, UserAccount<TId>>;
 
 impl<DB, TId> UserAccountStore<TId> for BaseStore<DB, UserAccount<TId>>

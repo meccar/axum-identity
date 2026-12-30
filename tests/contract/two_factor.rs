@@ -2,8 +2,16 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use axum_identity::core::abstractions::security_token_store::{
+	Contact, ContactConfirmation, SecurityTokenStore,
+};
+use axum_identity::core::abstractions::session_store::{
+	IdleExtension, NewSession, SessionEmailChange, SessionPasswordChange, SessionRenewal,
+	SessionStore,
+};
 use axum_identity::core::abstractions::two_factor_store::{
-	AuthenticatorConfirmation, CodeLimits, SessionChange, TwoFactorStore,
+	AcceptedCode, AuthenticatorConfirmation, ChallengeCompletion, CodeLimits, NewRecoveryCodes,
+	PendingSecret, SessionChange, TwoFactorRemoval, TwoFactorStore,
 };
 use axum_identity::infra::security::totp::{code_at, step_at};
 use axum_identity::{
@@ -561,12 +569,7 @@ async fn a_hundred_wrong_codes_in_a_row_are_the_end_also_in_parallel() {
 	let store = sign_in.identity_manager().manager().store();
 	let alice = sign_in.identity_manager().find_by_name("alice").await;
 	let alice = alice.unwrap().unwrap().id;
-	let limits = CodeLimits {
-		max_failures: 100,
-		window_secs: 1000,
-		pause_after: 1000,
-		pause_secs: 1,
-	};
+	let limits = CodeLimits::new(100, 1000, 1000, 1);
 	let mut attempts = JoinSet::new();
 	for _ in 0..20 {
 		let (store, alice) = (store.clone(), alice.clone());
@@ -586,12 +589,7 @@ async fn failures_of_the_window_before_count_too() {
 	let sign_in = sign_in(&db.pool);
 	let (alice, ..) = enroll(&db, &sign_in, "alice").await;
 	let store = sign_in.identity_manager().manager().store();
-	let limits = CodeLimits {
-		max_failures: 10,
-		window_secs: 100,
-		pause_after: 1000,
-		pause_secs: 1,
-	};
+	let limits = CodeLimits::new(10, 100, 1000, 1);
 	let state = async || {
 		let stored = store.find_authenticator(&alice.id).await.unwrap().unwrap();
 		(stored.previous_failures, stored.window_failures)
@@ -1184,25 +1182,82 @@ async fn a_secret_replaced_during_its_confirmation_is_not_activated() {
 		.await
 		.unwrap();
 	for (secret, accepted) in [(&checked, false), (&latest, true)] {
-		let confirmation = AuthenticatorConfirmation {
-			user_id: &alice.id,
-			old_security_stamp: alice.security_stamp.as_deref().unwrap(),
-			now: now(),
-			pending_secret: secret,
-			step: 1,
-			recovery_code_hashes: &["hash".to_owned()],
-			security_stamp: "new",
-			concurrency_stamp: "new",
-			session: SessionChange {
-				old_token_hash: &old_token_hash,
-				new_token_hash: "new",
-				auth_methods: "pwd mfa",
-			},
-		};
+		let codes = ["hash".to_owned()];
+		let session = SessionChange::new(&old_token_hash, "new", "pwd mfa");
+		let mut confirmation = AuthenticatorConfirmation::new(&alice.id, now(), session);
+		confirmation.old_security_stamp = alice.security_stamp.as_deref().unwrap();
+		confirmation.pending_secret = secret;
+		confirmation.step = 1;
+		confirmation.recovery_code_hashes = &codes;
+		confirmation.security_stamp = "new";
+		confirmation.concurrency_stamp = "new";
 		let confirmed = store.confirm_authenticator(confirmation).await.unwrap();
 		assert_eq!(confirmed, accepted);
 		assert_eq!(reload(&sign_in, &alice).await.two_factor_enabled, accepted);
 	}
+}
+
+/// What `new` leaves empty must match nothing, so that a forgotten field changes nothing.
+#[tokio::test]
+async fn the_store_refuses_a_change_with_nothing_but_the_user() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool);
+	let (alice, _, session) = enroll(&db, &sign_in, "alice").await;
+	let store = sign_in.identity_manager().manager().store();
+	let waiting = challenge(&sign_in, "alice").await;
+	let before = store.find_authenticator(&alice.id).await.unwrap();
+	let (id, now, later) = (&alice.id, now(), now() + 1000);
+	let codes = ["hash".to_owned()];
+	let of_session = SessionChange::new("", "new", "pwd mfa");
+	let results = [
+		store.issue_session(NewSession::new(id, now, later)).await,
+		store.issue_challenge(NewSession::new(id, now, later)).await,
+		store
+			.complete_challenge(ChallengeCompletion::new(id, now, later))
+			.await,
+		store.renew_session(SessionRenewal::new(id, now)).await,
+		store
+			.change_password_in_session(SessionPasswordChange::new(id, now))
+			.await,
+		store
+			.change_email_in_session(SessionEmailChange::new(id, now))
+			.await,
+		store
+			.confirm_contact(ContactConfirmation::new(Contact::Email, id, now))
+			.await,
+		store
+			.extend_session("", IdleExtension::new(now, later))
+			.await,
+		store
+			.set_pending_secret(PendingSecret::new(id, now, later))
+			.await,
+		store
+			.confirm_authenticator(AuthenticatorConfirmation::new(id, now, of_session))
+			.await,
+		store
+			.accept_code(AcceptedCode::new(id, now, i64::MAX))
+			.await,
+		store
+			.replace_recovery_codes(NewRecoveryCodes::new(id, now, &codes))
+			.await,
+		store
+			.remove_two_factor(TwoFactorRemoval::new(id, now))
+			.await,
+	];
+	for (change, result) in results.into_iter().enumerate() {
+		assert!(!result.unwrap(), "change {change}");
+	}
+	assert_eq!(reload(&sign_in, &alice).await, alice);
+	assert_eq!(store.find_authenticator(id).await.unwrap(), before);
+	assert_eq!(store.count_recovery_codes(id).await.unwrap(), 10);
+	let user = sign_in.find_session_user(session.expose()).await.unwrap();
+	assert_eq!(user.map(|user| user.id), Some(alice.id.clone()));
+	let tokens = "SELECT COUNT(*) FROM security_tokens";
+	let tokens: i64 = sqlx::query_scalar(tokens)
+		.fetch_one(&db.pool)
+		.await
+		.unwrap();
+	assert_eq!(tokens, 2, "the session and the challenge {waiting:?}");
 }
 
 /// On `MySQL`, a statement that finds no row locks the gap, for other users too.

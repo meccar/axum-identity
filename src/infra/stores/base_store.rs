@@ -221,6 +221,7 @@ fn check_distinct<DB: Dialect, E: SqlEntity<DB>>(
 	Ok(())
 }
 
+/// The SQL that all entities share. The stores for users, roles and so on are built on it.
 #[derive(Debug)]
 pub struct BaseStore<DB: Dialect, E> {
 	pool: Pool<DB>,

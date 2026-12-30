@@ -9,7 +9,8 @@ use crate::core::abstractions::identity_manager::TIdentityManager;
 use crate::core::abstractions::internal::PageRequest;
 use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::security::{
-	DefaultPasswordValidator, PasswordHasher, PasswordValidator, PasswordVerificationResult,
+	DefaultPasswordValidator, PasswordHasher, PasswordOwner, PasswordValidator,
+	PasswordVerificationResult,
 };
 use crate::core::abstractions::security_token_store::{
 	Contact, ContactConfirmation, NewSecurityToken, PasswordReset, SecurityTokenStore,
@@ -159,6 +160,9 @@ where
 	///     }
 	/// }
 	/// ```
+	///
+	/// A check that needs the user name or email address implements
+	/// [`PasswordValidator::validate_for`] as well.
 	///
 	/// To ask a remote service, do so in your handler, before you call the manager.
 	#[must_use]
@@ -400,6 +404,9 @@ where
 	/// Checks a new password against the policy and hashes it, on a blocking thread and within the
 	/// limit of `HashingOptions::max_concurrent`.
 	///
+	/// It does not know the user, so it accepts a password that is the user name or email address.
+	/// Methods that take the user refuse that.
+	///
 	/// # Errors
 	/// Returns [`IdentityError::PasswordValidation`] if the password is refused,
 	/// [`IdentityError::PasswordHash`] if hashing fails, or [`IdentityError::Busy`] if too many
@@ -410,6 +417,52 @@ where
 	) -> Result<String, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
 		self.validate_password(password)?;
 		self.hash_unchecked(password).await
+	}
+
+	async fn hash_password_of(
+		&self,
+		user: &UserAccount<TId>,
+		password: &str,
+	) -> Result<String, IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.validate_password_of(user, password)?;
+		self.hash_unchecked(password).await
+	}
+
+	/// Like `validate_password`, and refuses the user's own name and address. Only for a caller who may
+	/// know them: the answer tells whether they were guessed.
+	pub(super) fn validate_password_of(
+		&self,
+		user: &UserAccount<TId>,
+		password: &str,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		self.validate_password_for(
+			password,
+			PasswordOwner {
+				user_name: user.user_name.as_deref(),
+				email: user.email.as_deref(),
+			},
+		)
+	}
+
+	fn validate_password_for(
+		&self,
+		password: &str,
+		owner: PasswordOwner<'_>,
+	) -> Result<(), IdentityError<<TStore as Repository<UserAccount<TId>>>::Error>> {
+		let options = &self.options.password;
+		let mut failures = DefaultPasswordValidator.validate_for(password, options, owner);
+		if options.is_too_long(password) {
+			return Err(IdentityError::PasswordValidation(failures));
+		}
+		for Validator(validator) in &self.validators {
+			failures.extend(validator.validate_for(password, options, owner));
+		}
+		failures.extend(self.hasher().check_input(password).err());
+		if failures.is_empty() {
+			Ok(())
+		} else {
+			Err(IdentityError::PasswordValidation(failures))
+		}
 	}
 
 	/// Hashes without applying the password policy.
@@ -783,7 +836,7 @@ where
 		let Some(owner) = owner.filter(|owner| owner.id == user.id) else {
 			return Err(IdentityError::InvalidToken);
 		};
-		let password_hash = self.hash_password_async(new_password).await?;
+		let password_hash = self.hash_password_of(&owner, new_password).await?;
 		let security_stamp = Ulid::generate().to_string();
 		let concurrency_stamp = Ulid::generate().to_string();
 		let reset = PasswordReset {
@@ -1030,20 +1083,7 @@ where
 	type StoreError = <TStore as Repository<UserAccount<TId>>>::Error;
 
 	fn validate_password(&self, password: &str) -> Result<(), IdentityError<Self::StoreError>> {
-		let options = &self.options.password;
-		let mut failures = DefaultPasswordValidator.validate(password, options);
-		if options.is_too_long(password) {
-			return Err(IdentityError::PasswordValidation(failures));
-		}
-		for Validator(validator) in &self.validators {
-			failures.extend(validator.validate(password, options));
-		}
-		failures.extend(self.hasher().check_input(password).err());
-		if failures.is_empty() {
-			Ok(())
-		} else {
-			Err(IdentityError::PasswordValidation(failures))
-		}
+		self.validate_password_for(password, PasswordOwner::default())
 	}
 
 	fn validate_user_name(&self, user_name: &str) -> Result<(), IdentityError<Self::StoreError>> {
@@ -1102,7 +1142,7 @@ where
 			Self::validate_phone_number(number)?;
 		}
 		// Before looking who exists: see the documentation of the trait.
-		let password_hash = self.hash_password_async(password).await?;
+		let password_hash = self.hash_password_of(user, password).await?;
 		let normalized_name = self.normalize_user_name(&user_name);
 		let store = self.manager.store();
 		let found = store.find_by_name(&normalized_name).await;
@@ -1197,7 +1237,7 @@ where
 		user: &mut UserAccount<TId>,
 		password: &str,
 	) -> Result<(), IdentityError<Self::StoreError>> {
-		let hash = self.hash_password_async(password).await?;
+		let hash = self.hash_password_of(user, password).await?;
 		self.change(user, |user| {
 			user.password_hash = Some(hash);
 			user.security_stamp = Some(Ulid::generate().to_string());

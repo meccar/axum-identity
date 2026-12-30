@@ -70,6 +70,7 @@ where
 	}
 }
 
+/// The SQL store for external logins.
 pub type SqlUserLoginStore<DB, TId> = BaseStore<DB, UserLogin<TId>>;
 
 impl<DB, TId> UserLoginStore<TId> for BaseStore<DB, UserLogin<TId>>

@@ -33,8 +33,8 @@ const ENROLLMENT_SECS: i64 = 600;
 const RECOVERY_CODES: usize = 10;
 
 /// NIST SP 800-63B allows 100 wrong codes in a row. A code has 6 digits and three are valid at a time,
-/// so that alone would still let someone who knows the password through in time: see
-/// `docs/mfa-design.md`.
+/// so that alone would still let someone who knows the password through in time. The same number
+/// therefore also holds for any 30 days, whether or not right codes come in between.
 const LIMITS: CodeLimits = CodeLimits {
 	max_failures: 100,
 	window_secs: 30 * 24 * 3600,

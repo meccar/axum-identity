@@ -48,6 +48,7 @@ where
 	}
 }
 
+/// The SQL store for claims.
 pub type SqlUserClaimStore<DB, TId> = BaseStore<DB, UserClaim<TId>>;
 
 impl<DB, TId> UserClaimStore<TId> for BaseStore<DB, UserClaim<TId>>

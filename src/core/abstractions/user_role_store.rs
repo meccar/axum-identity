@@ -2,6 +2,7 @@ use crate::UserRole;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 
+/// Stores which user has which role.
 pub trait UserRoleStore<TId: IdentityId>: Repository<UserRole<TId>> {
 	fn add_to_role(
 		&self,

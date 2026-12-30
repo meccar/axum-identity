@@ -2,12 +2,14 @@ use std::error::Error;
 
 use crate::core::abstractions::internal::{Page, PageRequest};
 
+/// Something that is stored, with its whole key.
 pub trait Entity {
 	/// Everything that identifies one row: the ID, or all the parts of a composite key.
 	type Id;
 	fn id(&self) -> Self::Id;
 }
 
+/// Reads and writes one kind of entity. Every store starts with it.
 pub trait Repository<E: Entity>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 

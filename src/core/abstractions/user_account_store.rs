@@ -2,6 +2,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 use crate::core::entities::UserAccount;
 
+/// Stores users, and counts their failed sign-ins.
 pub trait UserAccountStore<TId: IdentityId>: Repository<UserAccount<TId>> {
 	fn find_by_email(
 		&self,

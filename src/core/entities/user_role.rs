@@ -4,7 +4,9 @@ use sqlx::FromRow;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Entity;
 
+/// Says that a user has a role.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
+#[non_exhaustive]
 pub struct UserRole<TId> {
 	pub user_id: TId,
 	pub role_id: TId,

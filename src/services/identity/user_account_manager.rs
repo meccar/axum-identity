@@ -4,6 +4,7 @@ use crate::core::abstractions::user_account_manager::TUserAccountManager;
 use crate::core::abstractions::user_account_store::UserAccountStore;
 use crate::core::entities::UserAccount;
 
+/// Stores users **as given**, without checks. Applications use [`IdentityManager`](crate::IdentityManager).
 #[derive(Debug, Clone)]
 pub struct UserAccountManager<TId: IdentityId, TStore> {
 	store: TStore,

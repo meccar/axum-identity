@@ -2,6 +2,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 use crate::core::entities::Role;
 
+/// Stores roles.
 pub trait RoleStore<TId: IdentityId>: Repository<Role<TId>> {
 	/// Finds the role whose `normalized_name` is `name`. Expects a name that went through
 	/// [`normalize_role_name`](crate::normalize_role_name).

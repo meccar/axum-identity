@@ -50,6 +50,7 @@ where
 	}
 }
 
+/// The SQL store for role assignments.
 pub type SqlUserRoleStore<DB, TId> = BaseStore<DB, UserRole<TId>>;
 
 impl<DB, TId> UserRoleStore<TId> for BaseStore<DB, UserRole<TId>>

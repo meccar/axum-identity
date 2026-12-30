@@ -1,4 +1,4 @@
-//! See `docs/performance-benchmarks.md`.
+//! See `docs/performance-benchmarks.md` on the branch `develop`.
 //!
 //! ```text
 //! cargo run --release -- [--label NAME] [--seconds N] [--rounds N] [--only TEXT]... [--hashes N]

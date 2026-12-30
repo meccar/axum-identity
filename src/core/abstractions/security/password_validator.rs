@@ -1,4 +1,16 @@
 use crate::core::config::PasswordOptions;
+use crate::core::normalization::normalize;
+
+/// What a [`PasswordValidator`] may know about the user who gets the password.
+///
+/// A name or address is `None` if the user has none, or if nobody said whose password it is, as in
+/// [`TIdentityManager::validate_password`](crate::TIdentityManager::validate_password).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct PasswordOwner<'a> {
+	pub user_name: Option<&'a str>,
+	pub email: Option<&'a str>,
+}
 
 /// Validates a new password. [`DefaultPasswordValidator`] applies [`PasswordOptions`], and
 /// [`IdentityManager::with_password_validator`](crate::IdentityManager::with_password_validator)
@@ -17,9 +29,21 @@ use crate::core::config::PasswordOptions;
 pub trait PasswordValidator: Send + Sync {
 	/// Returns policy errors for a plaintext password.
 	fn validate(&self, password: &str, options: &PasswordOptions) -> Vec<String>;
+
+	/// Like [`Self::validate`], for a check that needs to know the user. **The managers call only this
+	/// one.** Unless you write your own, it calls [`Self::validate`]; if you do, call that yourself.
+	fn validate_for(
+		&self,
+		password: &str,
+		options: &PasswordOptions,
+		_owner: PasswordOwner<'_>,
+	) -> Vec<String> {
+		self.validate(password, options)
+	}
 }
 
-/// The default password policy validator.
+/// The default password policy validator. [`PasswordValidator::validate_for`] also refuses the user's
+/// own name and email address, in upper or lower case.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct DefaultPasswordValidator;
 
@@ -68,6 +92,24 @@ impl PasswordValidator for DefaultPasswordValidator {
 		}
 		failures
 	}
+
+	fn validate_for(
+		&self,
+		password: &str,
+		options: &PasswordOptions,
+		owner: PasswordOwner<'_>,
+	) -> Vec<String> {
+		let mut failures = self.validate(password, options);
+		// One that is too long would take long to compare.
+		if !options.is_too_long(password) {
+			let password = normalize(password);
+			let is_password = |text: Option<&str>| text.is_some_and(|t| normalize(t) == password);
+			if is_password(owner.user_name) || is_password(owner.email) {
+				failures.push("password must not be the user name or email address".to_owned());
+			}
+		}
+		failures
+	}
 }
 
 #[cfg(test)]
@@ -96,6 +138,40 @@ mod tests {
 				"{bad}"
 			);
 		}
+	}
+
+	#[test]
+	fn the_name_and_address_of_the_user_are_refused() {
+		let options = PasswordOptions::default();
+		let owner = PasswordOwner {
+			user_name: Some("alice-in-wonderland"),
+			email: Some("alice.liddell@example.com"),
+		};
+		let refused = |password, owner| {
+			let failures = DefaultPasswordValidator.validate_for(password, &options, owner);
+			assert!(failures.len() <= 1, "{failures:?}");
+			!failures.is_empty()
+		};
+		for bad in [
+			"alice-in-wonderland",
+			"Alice-In-WONDERLAND",
+			" alice-in-wonderland ",
+			"alice.liddell@example.com",
+			"ALICE.LIDDELL@example.com",
+		] {
+			assert!(refused(bad, owner), "{bad}");
+			assert!(!refused(bad, PasswordOwner::default()), "{bad}");
+		}
+		assert!(!refused("alice-in-wonderland 2", owner));
+		// The reason is the length, not the name.
+		let long = "a".repeat(200);
+		let owner = PasswordOwner {
+			user_name: Some(&long),
+			email: None,
+		};
+		let failures = DefaultPasswordValidator.validate_for(&long, &options, owner);
+		assert_eq!(failures.len(), 1);
+		assert!(failures[0].contains("at most"), "{failures:?}");
 	}
 
 	#[test]

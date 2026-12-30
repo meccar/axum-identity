@@ -705,10 +705,13 @@ async fn the_suggested_address_limit_limits_every_action() {
 	] {
 		let app = one_address(&sign_in, action, true);
 		let headers = [("cookie", session.as_str()), ("origin", ORIGIN)];
+		let start = std::time::Instant::now();
 		let mut allowed = 0;
 		for _ in 0..200 {
-			allowed += u32::from(call(&app, "POST", "/", &headers).await.0 == 200);
+			allowed += u64::from(call(&app, "POST", "/", &headers).await.0 == 200);
 		}
-		assert!((1..=60).contains(&allowed), "{action:?}: {allowed}");
+		// On a slow machine some come back meanwhile: at most one in 5 seconds.
+		let limit = 60 + start.elapsed().as_secs() / 5;
+		assert!((1..=limit).contains(&allowed), "{action:?}: {allowed}");
 	}
 }

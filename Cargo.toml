@@ -1,6 +1,6 @@
 [package]
 name = "axum-identity"
-version = "0.1.0"
+version = "0.1.0-rc.1"
 edition = "2024"
 rust-version = "1.94"
 description = "Identity-style membership and authentication for Axum"
@@ -17,6 +17,8 @@ include = [
 	"/examples",
 	"/build.rs",
 	"/README.md",
+	"/CHANGELOG.md",
+	"/SECURITY.md",
 	"/LICENSE-*",
 ]
 

@@ -25,13 +25,9 @@ async fn manager_creates_finds_updates_and_deletes() {
 	);
 	admin.name = Some("owner".into());
 	roles.update(&admin).await.unwrap();
-	assert_eq!(
-		roles.find_by_id(&admin.id).await.unwrap(),
-		Some(Role {
-			normalized_name: Some("OWNER".into()),
-			..admin.clone()
-		})
-	);
+	let mut stored = admin.clone();
+	stored.normalized_name = Some("OWNER".into());
+	assert_eq!(roles.find_by_id(&admin.id).await.unwrap(), Some(stored));
 	assert_eq!(roles.find_by_name("admin").await.unwrap(), None);
 	assert!(roles.delete(&admin.id).await.unwrap());
 	assert_eq!(roles.find_by_id(&admin.id).await.unwrap(), None);

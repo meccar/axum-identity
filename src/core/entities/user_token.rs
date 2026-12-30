@@ -25,6 +25,7 @@ use super::redacted;
 /// receive::<axum_identity::UserToken<String>>();
 /// ```
 #[derive(Clone, PartialEq, Eq, FromRow)]
+#[non_exhaustive]
 pub struct UserToken<TId> {
 	pub user_id: TId,
 	pub login_provider: String,

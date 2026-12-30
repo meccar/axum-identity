@@ -352,36 +352,23 @@ async fn the_store_checks_everything_about_an_email_change() {
 		.await
 		.unwrap();
 	let stamp = alice.security_stamp.clone().unwrap();
-	let change = || SessionEmailChange {
-		user_id: &alice.id,
-		old_security_stamp: &stamp,
-		old_token_hash: &hash,
-		now: 0,
-		new_token_hash: "new",
-		email: "new@example.com",
-		normalized_email: "NEW@EXAMPLE.COM",
-		security_stamp: "s",
-		concurrency_stamp: "c",
+	let change = || {
+		let mut change = SessionEmailChange::new(&alice.id, 0);
+		change.old_security_stamp = &stamp;
+		change.old_token_hash = &hash;
+		change.new_token_hash = "new";
+		change.email = "new@example.com";
+		change.normalized_email = "NEW@EXAMPLE.COM";
+		change.security_stamp = "s";
+		change.concurrency_stamp = "c";
+		change
 	};
-	let forever = i64::MAX;
-	for wrong in [
-		SessionEmailChange {
-			user_id: &bob.id,
-			..change()
-		},
-		SessionEmailChange {
-			old_security_stamp: "x",
-			..change()
-		},
-		SessionEmailChange {
-			old_token_hash: "x",
-			..change()
-		},
-		SessionEmailChange {
-			now: forever,
-			..change()
-		},
-	] {
+	let mut wrong = [change(), change(), change(), change()];
+	wrong[0].user_id = &bob.id;
+	wrong[1].old_security_stamp = "x";
+	wrong[2].old_token_hash = "x";
+	wrong[3].now = i64::MAX;
+	for wrong in wrong {
 		assert!(!store.change_email_in_session(wrong).await.unwrap());
 		assert!(is_live(&sign_in, &token).await);
 	}
@@ -389,10 +376,8 @@ async fn the_store_checks_everything_about_an_email_change() {
 	assert!(!store.change_email_in_session(change()).await.unwrap());
 	run(&db, "UPDATE user_accounts SET lockout_end = NULL").await;
 	// The unique index has the last word, and neither half of the change stays.
-	let duplicate = SessionEmailChange {
-		normalized_email: "BOB@EXAMPLE.COM",
-		..change()
-	};
+	let mut duplicate = change();
+	duplicate.normalized_email = "BOB@EXAMPLE.COM";
 	assert!(store.change_email_in_session(duplicate).await.is_err());
 	assert!(is_live(&sign_in, &token).await);
 	assert!(store.change_email_in_session(change()).await.unwrap());

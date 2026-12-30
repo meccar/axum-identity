@@ -26,6 +26,7 @@ use super::redacted;
 /// ```
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, PartialEq, Eq, FromRow)]
+#[non_exhaustive]
 pub struct UserAccount<TId> {
 	pub id: TId,
 	pub user_name: Option<String>,

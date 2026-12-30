@@ -4,11 +4,10 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use axum_identity::core::abstractions::security::PasswordValidator;
-use axum_identity::core::abstractions::{PasswordHasher, PasswordVerificationResult};
 use axum_identity::{
-	Argon2Options, Argon2PasswordHasher, IdentityError, IdentityOptions, PasswordOptions,
-	SignInManager, SignInResult, TIdentityManager, TSignInManager, UserAccount, UserAccountManager,
+	Argon2Options, Argon2PasswordHasher, IdentityError, IdentityOptions, PasswordHasher,
+	PasswordOptions, PasswordOwner, PasswordValidator, PasswordVerificationResult, SignInManager,
+	SignInResult, TIdentityManager, TSignInManager, UserAccount, UserAccountManager,
 };
 
 use crate::common::{
@@ -25,6 +24,107 @@ impl PasswordValidator for NoCompanyName {
 			Vec::new()
 		}
 	}
+}
+
+/// Refuses a password with the first part of the user's address in it.
+struct NoPartOfTheAddress;
+
+impl PasswordValidator for NoPartOfTheAddress {
+	fn validate(&self, _: &str, _: &PasswordOptions) -> Vec<String> {
+		Vec::new()
+	}
+
+	fn validate_for(
+		&self,
+		password: &str,
+		_: &PasswordOptions,
+		owner: PasswordOwner<'_>,
+	) -> Vec<String> {
+		let name = owner.email.and_then(|email| email.split('@').next());
+		if name.is_some_and(|name| password.contains(name)) {
+			vec!["password must not contain the address".into()]
+		} else {
+			Vec::new()
+		}
+	}
+}
+
+/// RT-108. A check of the host sees the user too.
+#[tokio::test]
+async fn nobody_gets_their_own_name_or_address_as_a_password() {
+	let db = db!(migrated());
+	let sign_in = sign_in(&db.pool).with_password_validator(NoPartOfTheAddress);
+	let users = sign_in.identity_manager();
+	let named = || {
+		let mut user = UserAccount::<String>::create("alice-in-wonderland");
+		user.email = Some("liddell.a@example.com".into());
+		user
+	};
+	let mut alice = named();
+	users.create(&mut alice, PASSWORD).await.unwrap();
+	let mut without = UserAccount::<String>::create("without-a-password");
+	without.email = Some("liddell.b@example.com".into());
+	users.create(&mut without, PASSWORD).await.unwrap();
+	users.remove_password(&mut without).await.unwrap();
+	let session = sign_in.create_session(&alice).await.unwrap();
+	let session = session.expose();
+	let reset = users.generate_password_reset_token(&alice).await.unwrap();
+	for (bad, others, reason) in [
+		(
+			"Alice-in-Wonderland",
+			"WITHOUT-a-password",
+			"user name or email address",
+		),
+		(
+			"LIDDELL.A@example.com",
+			"LIDDELL.B@example.com",
+			"user name or email address",
+		),
+		(
+			"it is liddell.a, really",
+			"it is liddell.b, really",
+			"must not contain the address",
+		),
+	] {
+		let (mut copy, mut other) = (alice.clone(), without.clone());
+		let results = [
+			users.create(&mut named(), bad).await,
+			users.set_password(&mut copy, bad).await,
+			users.change_password(&mut copy, PASSWORD, bad).await,
+			users.reset_password(&mut copy, reset.expose(), bad).await,
+			users.add_password(&mut other, others).await,
+			sign_in
+				.change_password(session, PASSWORD, bad)
+				.await
+				.map(drop),
+		];
+		for (way, result) in results.into_iter().enumerate() {
+			match result {
+				Err(IdentityError::PasswordValidation(why)) => {
+					assert_eq!(why.len(), 1, "{bad}, {way}: {why:?}");
+					assert!(why[0].contains(reason), "{bad}, {way}: {why:?}");
+				}
+				other => panic!("{bad}, {way}: {other:?}"),
+			}
+		}
+		// Without a valid token, the answer must not tell that this is the name of the user.
+		let guess = users.reset_password(&mut copy, "wrong", bad).await;
+		assert!(matches!(guess, Err(IdentityError::InvalidToken)), "{bad}");
+		assert_eq!(copy, alice);
+		// Nobody said whose password it is, and someone else may have it.
+		users.validate_password(bad).unwrap();
+		users.set_password(&mut other, bad).await.unwrap();
+		without = other;
+		users.remove_password(&mut without).await.unwrap();
+	}
+	let stored = users.find_by_id(&alice.id).await.unwrap().unwrap();
+	assert_eq!(stored, alice);
+	// The refusals used up neither the session nor the token.
+	assert!(sign_in.find_session_user(session).await.unwrap().is_some());
+	users
+		.reset_password(&mut alice, reset.expose(), OTHER_PASSWORD)
+		.await
+		.unwrap();
 }
 
 /// Every way to a new password has to apply the same rules, also those of the host and the hasher.

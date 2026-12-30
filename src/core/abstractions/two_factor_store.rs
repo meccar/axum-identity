@@ -154,6 +154,7 @@ redacted!(
 
 /// For [`TwoFactorStore::complete_challenge`]. Times are seconds since the Unix epoch.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct ChallengeCompletion<'a, TId> {
 	pub user_id: &'a TId,
 	pub security_stamp: &'a str,
@@ -163,6 +164,26 @@ pub struct ChallengeCompletion<'a, TId> {
 	pub auth_methods: &'a str,
 	pub expires_at: i64,
 	pub idle_expires_at: Option<i64>,
+}
+
+impl<'a, TId> ChallengeCompletion<'a, TId> {
+	/// A session without an idle limit.
+	///
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64, expires_at: i64) -> Self {
+		Self {
+			user_id,
+			security_stamp: "",
+			challenge_hash: "",
+			session_hash: "",
+			now,
+			auth_methods: "",
+			expires_at,
+			idle_expires_at: None,
+		}
+	}
 }
 
 /// An authenticator as stored. The secrets are encrypted.
@@ -196,6 +217,7 @@ impl fmt::Debug for StoredAuthenticator {
 
 /// For [`TwoFactorStore::set_pending_secret`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct PendingSecret<'a, TId> {
 	pub user_id: &'a TId,
 	pub security_stamp: &'a str,
@@ -204,8 +226,24 @@ pub struct PendingSecret<'a, TId> {
 	pub expires_at: i64,
 }
 
+impl<'a, TId> PendingSecret<'a, TId> {
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64, expires_at: i64) -> Self {
+		Self {
+			user_id,
+			security_stamp: "",
+			secret: "",
+			now,
+			expires_at,
+		}
+	}
+}
+
 /// For [`TwoFactorStore::confirm_authenticator`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct AuthenticatorConfirmation<'a, TId> {
 	pub user_id: &'a TId,
 	pub old_security_stamp: &'a str,
@@ -220,12 +258,46 @@ pub struct AuthenticatorConfirmation<'a, TId> {
 	pub session: SessionChange<'a>,
 }
 
+impl<'a, TId> AuthenticatorConfirmation<'a, TId> {
+	/// Without recovery codes, and with the step 0.
+	///
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64, session: SessionChange<'a>) -> Self {
+		Self {
+			user_id,
+			old_security_stamp: "",
+			now,
+			pending_secret: "",
+			step: 0,
+			recovery_code_hashes: &[],
+			security_stamp: "",
+			concurrency_stamp: "",
+			session,
+		}
+	}
+}
+
 /// A new token and proof for the session in which two-factor changes.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct SessionChange<'a> {
 	pub old_token_hash: &'a str,
 	pub new_token_hash: &'a str,
 	pub auth_methods: &'a str,
+}
+
+impl<'a> SessionChange<'a> {
+	/// The hash that the session has, the one that it gets, and its proof.
+	#[must_use]
+	pub fn new(old_token_hash: &'a str, new_token_hash: &'a str, auth_methods: &'a str) -> Self {
+		Self {
+			old_token_hash,
+			new_token_hash,
+			auth_methods,
+		}
+	}
 }
 
 impl fmt::Debug for SessionChange<'_> {
@@ -238,6 +310,7 @@ impl fmt::Debug for SessionChange<'_> {
 
 /// For [`TwoFactorStore::count_code_attempt`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CodeLimits {
 	/// The most wrong codes, both in a row and in any period of `window_secs`. Then the authenticator
 	/// stays off until it is replaced.
@@ -247,8 +320,23 @@ pub struct CodeLimits {
 	pub pause_secs: i64,
 }
 
+impl CodeLimits {
+	/// At most `max_failures` wrong codes in `window_secs`, and a pause of `pause_secs` after
+	/// `pause_after` of them in a row.
+	#[must_use]
+	pub fn new(max_failures: i32, window_secs: i64, pause_after: i32, pause_secs: i64) -> Self {
+		Self {
+			max_failures,
+			window_secs,
+			pause_after,
+			pause_secs,
+		}
+	}
+}
+
 /// For [`TwoFactorStore::accept_code`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct AcceptedCode<'a, TId> {
 	pub user_id: &'a TId,
 	pub now: i64,
@@ -259,8 +347,24 @@ pub struct AcceptedCode<'a, TId> {
 	pub step: i64,
 }
 
+impl<'a, TId> AcceptedCode<'a, TId> {
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64, step: i64) -> Self {
+		Self {
+			user_id,
+			now,
+			secret: "",
+			new_secret: "",
+			step,
+		}
+	}
+}
+
 /// For [`TwoFactorStore::replace_recovery_codes`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct NewRecoveryCodes<'a, TId> {
 	pub user_id: &'a TId,
 	pub security_stamp: &'a str,
@@ -268,8 +372,22 @@ pub struct NewRecoveryCodes<'a, TId> {
 	pub code_hashes: &'a [String],
 }
 
+impl<'a, TId> NewRecoveryCodes<'a, TId> {
+	/// The stamp is empty, and matches nothing. Set it before use.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64, code_hashes: &'a [String]) -> Self {
+		Self {
+			user_id,
+			security_stamp: "",
+			now,
+			code_hashes,
+		}
+	}
+}
+
 /// For [`TwoFactorStore::remove_two_factor`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct TwoFactorRemoval<'a, TId> {
 	pub user_id: &'a TId,
 	pub old_security_stamp: &'a str,
@@ -277,6 +395,24 @@ pub struct TwoFactorRemoval<'a, TId> {
 	pub security_stamp: &'a str,
 	pub concurrency_stamp: &'a str,
 	pub session: Option<SessionChange<'a>>,
+}
+
+impl<'a, TId> TwoFactorRemoval<'a, TId> {
+	/// Outside a session.
+	///
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64) -> Self {
+		Self {
+			user_id,
+			old_security_stamp: "",
+			now,
+			security_stamp: "",
+			concurrency_stamp: "",
+			session: None,
+		}
+	}
 }
 
 #[cfg(test)]

@@ -66,6 +66,7 @@ struct Presented(SecretToken);
 
 /// Where the session token of a request may be.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum SessionTransport {
 	/// In `Authorization: Bearer <token>`. For clients that are not browsers.
 	Bearer,

@@ -82,15 +82,12 @@ async fn a_refused_change_is_undone_and_keeps_its_connection() {
 	alice.email_confirmed = false;
 	users.create(&alice).await.unwrap();
 	let before = connection().await;
-	let refused = users.confirm_contact(ContactConfirmation {
-		contact: Contact::Email,
-		address: "alice@example.com",
-		token_hash: "unknown",
-		user_id: &alice.id,
-		security_stamp: "security",
-		now: 1,
-		concurrency_stamp: "new",
-	});
+	let mut unknown = ContactConfirmation::new(Contact::Email, &alice.id, 1);
+	unknown.address = "alice@example.com";
+	unknown.token_hash = "unknown";
+	unknown.security_stamp = "security";
+	unknown.concurrency_stamp = "new";
+	let refused = users.confirm_contact(unknown);
 	assert!(!refused.await.unwrap());
 	assert_eq!(connection().await, before);
 	let elsewhere = common::Users::new(db.pool.clone());
@@ -147,14 +144,10 @@ async fn a_lock_timeout_in_a_transaction_ends_it() {
 		let store = here.identity_manager().manager().store();
 		let error = {
 			use axum_identity::core::abstractions::session_store::{SessionRenewal, SessionStore};
-			let renewal = SessionRenewal {
-				user_id: &alice.id,
-				security_stamp: stamp,
-				old_token_hash: &hash,
-				new_token_hash: "new",
-				now: 1,
-				auth_methods: None,
-			};
+			let mut renewal = SessionRenewal::new(&alice.id, 1);
+			renewal.security_stamp = stamp;
+			renewal.old_token_hash = &hash;
+			renewal.new_token_hash = "new";
 			store.renew_session(renewal).await.unwrap_err()
 		};
 		let code = error
@@ -175,7 +168,7 @@ async fn a_lock_timeout_in_a_transaction_ends_it() {
 	pool.close().await;
 }
 
-/// The setting for hosts from `docs/database-design.md`, DB-18: `SQLx` alone leaves the connection in a
+/// The pool setting that the documents recommend to hosts (DB-18): `SQLx` alone leaves the connection in a
 /// transaction, or never gets it back, if a transaction of the host is given up.
 #[tokio::test]
 async fn the_documented_pool_setting_ends_abandoned_transactions_of_the_host() {
@@ -380,4 +373,39 @@ async fn an_error_of_the_database_does_not_cost_a_connection() {
 	);
 	assert_eq!(connection().await, before);
 	pool.close().await;
+}
+
+/// Sessions that started at the same time are neighbours in the index on `session_id`. If that index is
+/// unique, a new token for one of them locks the gap that the other one needs, and two at once deadlock.
+#[tokio::test]
+async fn a_new_token_does_not_lock_the_sessions_of_other_users() {
+	use axum_identity::core::abstractions::repository::Repository;
+	use axum_identity::core::abstractions::session_store::{
+		NewSession, SessionRenewal, SessionStore,
+	};
+
+	let db = common::db!(common::migrated());
+	let users = common::Users::new(db.pool.clone());
+	let (alice, bob) = (common::full_user("alice"), common::full_user("bob"));
+	for (user, token, session) in [(&alice, "m-alice", "1"), (&bob, "m-bob", "2")] {
+		users.create(user).await.unwrap();
+		let mut new = NewSession::new(&user.id, 1, 100);
+		new.token_hash = token;
+		new.security_stamp = "security";
+		new.session_id = session;
+		assert!(users.issue_session(new).await.unwrap());
+	}
+	let mut busy = db.pool.begin().await.unwrap();
+	let renewed = "UPDATE security_tokens SET token_hash = 'n-alice' WHERE token_hash = 'm-alice'";
+	let renewed = sqlx::query(renewed).execute(&mut *busy).await.unwrap();
+	assert_eq!(renewed.rows_affected(), 1);
+	// The new entry of Bob's session comes before the old one, so next to Alice's.
+	let mut renewal = SessionRenewal::new(&bob.id, 1);
+	renewal.security_stamp = "security";
+	renewal.old_token_hash = "m-bob";
+	renewal.new_token_hash = "a-bob";
+	let renewal = users.renew_session(renewal);
+	let renewal = tokio::time::timeout(std::time::Duration::from_secs(10), renewal).await;
+	busy.rollback().await.unwrap();
+	assert!(renewal.expect("waits for a lock of Alice").unwrap());
 }

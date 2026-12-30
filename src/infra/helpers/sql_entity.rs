@@ -21,6 +21,7 @@ enum Mode {
 	},
 }
 
+/// Binds the values of an entity's columns to an `INSERT` or `UPDATE`.
 pub struct ColumnBinder<'qb, DB: Dialect> {
 	qb: &'qb mut QueryBuilder<DB>,
 	mode: Mode,

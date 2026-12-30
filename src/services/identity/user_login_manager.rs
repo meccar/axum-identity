@@ -4,6 +4,7 @@ use crate::core::abstractions::user_login_manager::TUserLoginManager;
 use crate::core::abstractions::user_login_store::UserLoginStore;
 use crate::core::entities::UserLogin;
 
+/// Links users with their identities at other providers. It does not sign anyone in.
 #[derive(Debug, Clone)]
 pub struct UserLoginManager<TId: IdentityId, TStore> {
 	store: TStore,

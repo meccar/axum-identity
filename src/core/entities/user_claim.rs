@@ -4,7 +4,9 @@ use sqlx::FromRow;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Entity;
 
+/// A statement about a user, such as `department` = `sales`. Compared exactly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
+#[non_exhaustive]
 pub struct UserClaim<TId> {
 	pub id: TId,
 	pub user_id: TId,

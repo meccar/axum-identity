@@ -7,11 +7,28 @@ use crate::core::entities::{UserAccount, UserClaim};
 
 /// A live session, and what its owner may do.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct AuthorizedSession<TId> {
 	pub session: StoredSession<TId>,
 	/// As [`AuthorizationStore::find_role_names`] returns them.
 	pub role_names: Vec<String>,
 	pub claims: Vec<UserClaim<TId>>,
+}
+
+impl<TId> AuthorizedSession<TId> {
+	/// For a store of your own.
+	#[must_use]
+	pub fn new(
+		session: StoredSession<TId>,
+		role_names: Vec<String>,
+		claims: Vec<UserClaim<TId>>,
+	) -> Self {
+		Self {
+			session,
+			role_names,
+			claims,
+		}
+	}
 }
 
 /// Reads what a user may do.

@@ -73,6 +73,7 @@ fn is_deadlock(error: &sqlx::Error) -> bool {
 		.is_some_and(|code| code == "40001" || code == "40P01")
 }
 
+/// The SQL store for tokens of other services.
 pub type SqlUserTokenStore<DB, TId> = BaseStore<DB, UserToken<TId>>;
 
 impl<DB, TId> UserTokenStore<TId> for BaseStore<DB, UserToken<TId>>

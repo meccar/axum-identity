@@ -27,6 +27,7 @@ async fn token(sign_in: &SignIn, user: &UserAccount<String>, contact: Contact) -
 	match contact {
 		Contact::Email => users.generate_email_confirmation_token(user).await,
 		Contact::Phone => users.generate_phone_confirmation_token(user).await,
+		_ => unreachable!(),
 	}
 	.unwrap()
 }
@@ -41,6 +42,7 @@ async fn confirm(
 	match contact {
 		Contact::Email => users.confirm_email(user, token).await,
 		Contact::Phone => users.confirm_phone_number(user, token).await,
+		_ => unreachable!(),
 	}
 }
 
@@ -385,6 +387,7 @@ async fn a_new_address_is_never_confirmed_by_a_token_for_the_old_one() {
 					users.set_email(&mut changed, Some(&new)).await
 				}
 				Contact::Phone => users.set_phone_number(&mut changed, Some("555-new")).await,
+				_ => unreachable!(),
 			}
 		};
 		let mut copy = alice.clone();
@@ -423,16 +426,16 @@ async fn the_store_checks_everything_itself() {
 		let address = match contact {
 			Contact::Email => alice.email.as_deref(),
 			Contact::Phone => alice.phone_number.as_deref(),
+			_ => unreachable!(),
 		};
 		let stamp = alice.security_stamp.as_deref().unwrap();
-		let good = || ContactConfirmation {
-			contact,
-			address: address.unwrap(),
-			token_hash: &hash,
-			user_id: &alice.id,
-			security_stamp: stamp,
-			now: 1000,
-			concurrency_stamp: "new",
+		let good = || {
+			let mut good = ContactConfirmation::new(contact, &alice.id, 1000);
+			good.address = address.unwrap();
+			good.token_hash = &hash;
+			good.security_stamp = stamp;
+			good.concurrency_stamp = "new";
+			good
 		};
 		let refused = async |confirmation: ContactConfirmation<'_, String>, why: &str| {
 			let before = store.find_by_id(&alice.id).await.unwrap();
@@ -440,36 +443,19 @@ async fn the_store_checks_everything_itself() {
 			assert_eq!(store.find_by_id(&alice.id).await.unwrap(), before, "{why}");
 			assert_eq!(count(&db).await, 1, "{why}");
 		};
-		refused(
-			ContactConfirmation {
-				address: "other",
-				..good()
-			},
-			"address",
-		)
-		.await;
-		refused(
-			ContactConfirmation {
-				token_hash: "other",
-				..good()
-			},
-			"token",
-		)
-		.await;
-		refused(
-			ContactConfirmation {
-				security_stamp: "other",
-				..good()
-			},
-			"stamp",
-		)
-		.await;
+		let mut wrong = good();
+		wrong.address = "other";
+		refused(wrong, "address").await;
+		let mut wrong = good();
+		wrong.token_hash = "other";
+		refused(wrong, "token").await;
+		let mut wrong = good();
+		wrong.security_stamp = "other";
+		refused(wrong, "stamp").await;
 		let bobs = bob.security_stamp.as_deref().unwrap();
-		let wrong = ContactConfirmation {
-			user_id: &bob.id,
-			security_stamp: bobs,
-			..good()
-		};
+		let mut wrong = good();
+		wrong.user_id = &bob.id;
+		wrong.security_stamp = bobs;
 		refused(wrong, "user").await;
 		let live = [
 			format!("security_tokens SET expires_at = 1001, security_stamp = '{stamp}'"),
