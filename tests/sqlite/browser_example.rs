@@ -165,7 +165,7 @@ async fn the_browser_example_signs_in_works_and_signs_out() {
 	assert_eq!(laptop.load().await.0, 200);
 	assert_eq!(phone.load().await.0, 401);
 
-	let email = json!({"email": "new@example.com"});
+	let email = json!({"email": "new@example.com", "password": second});
 	assert_eq!(
 		laptop.call("POST", "/email/change", email.clone()).await.0,
 		204
@@ -190,7 +190,7 @@ async fn the_browser_example_signs_in_works_and_signs_out() {
 
 	// Someone who tries addresses is stopped.
 	for i in 0..10 {
-		let email = json!({"email": format!("{i}@example.com")});
+		let email = json!({"email": format!("{i}@example.com"), "password": second});
 		let (status, _) = laptop.call("POST", "/email/change", email).await;
 		assert_eq!(status, if i < 7 { 204 } else { 429 }, "{i}");
 		laptop.load().await;
@@ -257,7 +257,7 @@ async fn two_factor_can_be_set_up_used_and_turned_off() {
 	assert_eq!(laptop.login(password).await, 204);
 	assert_eq!(phone.login(password).await, 204);
 
-	let none = json!({"code": null});
+	let none = json!({"password": password, "code": null});
 	let (status, enrollment) = laptop
 		.call("POST", "/two-factor/enroll", none.clone())
 		.await;
@@ -359,7 +359,7 @@ async fn a_failing_database_does_not_cost_the_session_or_the_recovery_codes() {
 	repair().await;
 	assert_eq!(browser.load().await.0, 200);
 
-	let none = json!({"code": null});
+	let none = json!({"password": second, "code": null});
 	let (status, enrollment) = browser.call("POST", "/two-factor/enroll", none).await;
 	assert_eq!(status, 200);
 	break_after("two_factor_enabled").await;
@@ -384,7 +384,7 @@ async fn a_new_password_takes_a_code_with_two_factor_on() {
 	let app = browser_app::app(sign_in, browsers, keys());
 	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
 	assert_eq!(browser.login(old).await, 204);
-	let none = json!({"code": null});
+	let none = json!({"password": old, "code": null});
 	let (_, enrollment) = browser.call("POST", "/two-factor/enroll", none).await;
 	let secret = enrollment["secret"].as_str().unwrap();
 	let first = json!({"code": code(secret)});
@@ -469,7 +469,7 @@ async fn strangers_do_not_stop_a_new_password_or_address() {
 	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
 	assert_eq!(browser.login(password).await, 204);
 	let mut stranger = Browser::new(&app, [192, 0, 2, 1]);
-	let email = json!({"email": "new@example.com"});
+	let email = json!({"email": "new@example.com", "password": password});
 	let change = json!({"current": password, "new": password});
 	for _ in 0..70 {
 		for (path, body) in [("/password/change", &change), ("/email/change", &email)] {

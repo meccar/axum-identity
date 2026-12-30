@@ -389,19 +389,30 @@ where
 	/// To change to another device, a user with two-factor on also gives `current`: a code from the old
 	/// device, or a recovery code.
 	///
+	/// Takes the **current password**: a stolen session alone must not be able to enrol an authenticator
+	/// and lock the owner out. See [`SignInManager::change_password`] for why a fresh sign-in is not
+	/// proof enough. Five wrong passwords end the session, as in `confirm_password`.
+	///
 	/// # Errors
 	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or has no ID because an old
 	/// version started it: the user signs in again;
-	/// [`IdentityError::ProofRequired`] if the user proved who they are too long ago, or two-factor is on
-	/// and `current` is missing; [`IdentityError::InvalidCode`]; [`IdentityError::TwoFactorNotSetUp`]
-	/// if two-factor is on without an authenticator;
-	/// [`IdentityError::SecretProtection`]; or a store error.
+	/// [`IdentityError::PasswordMismatch`] if the password is wrong, or the account has none;
+	/// [`IdentityError::ProofRequired`] if the user signed in too long ago, or two-factor is on and
+	/// `current` is missing;
+	/// [`IdentityError::InvalidCode`]; [`IdentityError::TwoFactorNotSetUp`]
+	/// if two-factor is on without an authenticator; [`IdentityError::Busy`];
+	/// [`IdentityError::SecretProtection`]; or a store or hashing error.
 	pub async fn begin_enrollment(
 		&self,
 		session: &str,
+		password: &str,
 		current: Option<SecondFactor<'_>>,
 	) -> Result<Enrollment, TId, TStore> {
-		let session = self.sign_in.recent_session(session).await?;
+		// A recent sign-in and the password; the old device's factor, if any, is checked just below.
+		let session = self
+			.sign_in
+			.require_proof_and_password(session, password, false)
+			.await?;
 		// Before a code is used up.
 		let binding = enrollment_binding(&session).ok_or(IdentityError::InvalidToken)?;
 		let user = &session.user;

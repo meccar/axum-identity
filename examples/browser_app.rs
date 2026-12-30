@@ -365,9 +365,12 @@ async fn confirm_password(
 #[derive(Deserialize)]
 struct NewEmail {
 	email: String,
+	/// `change_email` takes the current password, so a stolen session cannot repoint the address and
+	/// then reset the password to it.
+	password: String,
 }
 
-/// 403 if the user signed in, or confirmed the password, more than 5 minutes ago.
+/// Takes the current password (and a recent second-factor proof, with two-factor on).
 ///
 /// This example can send no mail, so the address changes at once and is unconfirmed. A real application
 /// calls `generate_email_change_token`, mails the token to the new address and a note to the old one,
@@ -387,7 +390,7 @@ async fn change_email(
 	let cookie = RenewedCookie::prepare(&state, &user).await?;
 	let token = state
 		.sign_in
-		.change_email(session.expose(), &input.email)
+		.change_email(session.expose(), &input.password, &input.email)
 		.await?;
 	let cookie = cookie.with(&token);
 	Ok((cookie, StatusCode::NO_CONTENT).into_response())
@@ -398,16 +401,26 @@ struct Code {
 	code: Option<String>,
 }
 
-/// Returns the secret for a new authenticator. With two-factor on, this takes a code from the old one.
+/// Enrolling takes the current password, like `begin_enrollment` itself: a stolen session alone must
+/// not be able to turn two-factor on and lock the owner out.
+#[derive(Deserialize)]
+struct EnrollInput {
+	password: String,
+	/// With two-factor already on, a code from the old authenticator.
+	code: Option<String>,
+}
+
+/// Returns the secret for a new authenticator. Takes the current password; with two-factor on, also a
+/// code from the old authenticator.
 async fn enroll(
 	State(state): State<AppState>,
 	SessionToken(session): SessionToken,
-	Json(input): Json<Code>,
+	Json(input): Json<EnrollInput>,
 ) -> Result<impl IntoResponse, Error> {
 	let current = input.code.as_deref().map(second_factor);
 	let enrollment = state
 		.two_factor
-		.begin_enrollment(session.expose(), current)
+		.begin_enrollment(session.expose(), &input.password, current)
 		.await?;
 	let body = serde_json::json!({
 		"secret": enrollment.secret.expose(),

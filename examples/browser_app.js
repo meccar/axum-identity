@@ -93,7 +93,8 @@ $("two-factor").onsubmit = async (event) => {
 	let response = await call("POST", "/password/confirm", { password });
 	if (!response.ok) return show(await explain(response));
 	await show();
-	response = await call("POST", `/two-factor/${action}`, { code: code || null });
+	// enroll takes the password itself now; disable and recovery-codes ignore it and use the code.
+	response = await call("POST", `/two-factor/${action}`, { password, code: code || null });
 	if (!response.ok) return show(await explain(response));
 	if (action === "disable") return show("Two-factor sign-in is off.");
 	const result = await response.json();

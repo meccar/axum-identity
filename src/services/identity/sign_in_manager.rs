@@ -709,6 +709,12 @@ where
 	/// Pass the returned user on, for example to [`TIdentityManager::set_user_name`], which refuses it
 	/// if the user has changed since.
 	///
+	/// This is possession of a recently signed-in session, **not** knowledge of the password: a stolen
+	/// fresh session passes it (RT-A10-1). So it is not enough on its own to gate a change that could
+	/// take the account over — the user name or the email address, either of which can draw a password
+	/// reset. For those, take the current password too, as [`Self::change_email`] does. Use this helper
+	/// only where a recent sign-in is the bar.
+	///
 	/// [`Self::confirm_password`] gives a fresh proof, and to a user with two-factor on
 	/// `TwoFactorManager::confirm_identity`.
 	///
@@ -757,6 +763,35 @@ where
 		}
 	}
 
+	/// The proof an account-takeover action needs from a session that it keeps: a recent sign-in **and
+	/// the current password**, and with `second_factor` the second factor too (for a user who has one).
+	/// Used for enrolling an authenticator and for changing the address.
+	///
+	/// A recent sign-in alone is not enough: a stolen session is recently signed in without its thief
+	/// knowing the password. The password is counted exactly as [`Self::confirm_password`] does — five
+	/// wrong ones end the session, a right one is not held against that limit — so a thief cannot guess
+	/// it either. An account that has no password is refused with [`IdentityError::PasswordMismatch`].
+	///
+	/// `second_factor` asks, for a user with two-factor on, that the session already carry a recent
+	/// second-factor proof. Leave it off where the caller checks the factor itself (a code in the call),
+	/// as enrolment does.
+	pub(super) async fn require_proof_and_password(
+		&self,
+		session: &str,
+		password: &str,
+		second_factor: bool,
+	) -> Result<StoredSession<TId>, IdentityError<StoreError<TId, TStore>>> {
+		let found = self.recent_session(session).await?;
+		if second_factor {
+			self.require_fresh_proof(&found)?;
+		}
+		let token_hash = hash_token(TokenPurpose::Session, session);
+		let checked = self.check_password_of(found, &token_hash, password).await?;
+		// The session keeps its token here, so give the attempt back now the password was right.
+		let _ = self.store().uncount_session_attempt(&token_hash).await;
+		Ok(checked)
+	}
+
 	/// Changes the email address of the user who owns a session **at once**, and returns a new token for
 	/// this session. Every other session and pending token of the user stops working, and the address is
 	/// unconfirmed.
@@ -767,8 +802,9 @@ where
 	/// password. So this refuses if `SignInOptions::require_confirmed_email` is on: whoever is signed
 	/// in could otherwise have an address that nobody has proved.
 	///
-	/// Whoever has the address can reset the password, so this needs a fresh proof of identity: see
-	/// [`Self::find_recently_authenticated_user`]. The session keeps everything else that it says.
+	/// Whoever has the address can reset the password, so this needs the **current password**: see
+	/// [`Self::change_password`]. A stolen session is not enough, and with two-factor on the
+	/// session must also carry a recent second-factor proof. The session keeps everything else it says.
 	///
 	/// Tell the old address about it. And limit it by user ID, as
 	/// [`LimitedAction::EmailChange`](crate::LimitedAction::EmailChange): `DuplicateEmail` tells the
@@ -776,19 +812,25 @@ where
 	///
 	/// # Errors
 	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or the user changed
-	/// meanwhile; [`IdentityError::ProofRequired`]; [`IdentityError::NotAllowed`] if the options demand a
-	/// confirmed address; [`IdentityError::InvalidEmail`]; [`IdentityError::DuplicateEmail`]; or a store
-	/// error.
+	/// meanwhile; [`IdentityError::PasswordMismatch`] if the password is wrong, or the account has none;
+	/// [`IdentityError::ProofRequired`] if the user signed in too long ago, or two-factor is on and the
+	/// session has no recent second-factor proof; [`IdentityError::Busy`];
+	/// [`IdentityError::NotAllowed`] if the options demand a confirmed address; [`IdentityError::InvalidEmail`]; [`IdentityError::DuplicateEmail`]; or a store
+	/// or hashing error.
 	pub async fn change_email(
 		&self,
 		session: &str,
+		password: &str,
 		email: &str,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		let user = self.find_recently_authenticated_user(session).await?;
+		// A recent sign-in, the password, and (with two-factor on) a recent second factor.
+		let checked = self
+			.require_proof_and_password(session, password, true)
+			.await?;
 		if self.manager.options().sign_in.require_confirmed_email {
 			return Err(IdentityError::NotAllowed);
 		}
-		self.replace_email(user, session, email, None).await
+		self.replace_email(checked.user, session, email, None).await
 	}
 
 	/// The first step of changing the email address of the user who owns a session: returns a token to
@@ -803,9 +845,11 @@ where
 	/// then. A session can be stolen, and once the user has ended it, nothing that was begun in it may
 	/// go on. A user who signs out before opening the mail asks again.
 	///
-	/// This needs a fresh proof of identity: see [`Self::find_recently_authenticated_user`]. The token
-	/// works once, for this user and address, within `TokenOptions::email_confirmation_lifetime_secs`.
-	/// Another token does not make it useless.
+	/// This needs the **current password**: see [`Self::change_password`]. A stolen session is
+	/// not enough, because a thief could otherwise mail themselves a token for an address of their own
+	/// and reset the password. With two-factor on the session must also carry a recent second-factor
+	/// proof. The token works once, for this user and address, within
+	/// `TokenOptions::email_confirmation_lifetime_secs`. Another token does not make it useless.
 	///
 	/// Tell the old address about it. And limit it by user ID, as
 	/// [`LimitedAction::EmailChange`](crate::LimitedAction::EmailChange): each call sends a mail to an
@@ -813,17 +857,23 @@ where
 	///
 	/// # Errors
 	/// Returns [`IdentityError::InvalidToken`] if the session is not valid, or has no ID because an old
-	/// version started it: the user signs in again; [`IdentityError::ProofRequired`];
+	/// version started it: the user signs in again; [`IdentityError::PasswordMismatch`] if the password
+	/// is wrong, or the account has none; [`IdentityError::ProofRequired`] if the user signed in too long
+	/// ago, or two-factor is on and the session has no recent second-factor proof;
+	/// [`IdentityError::Busy`];
 	/// [`IdentityError::InvalidEmail`]; [`IdentityError::DuplicateEmail`];
 	/// [`IdentityError::SecurityStampMismatch`] if the user changed
-	/// meanwhile; or a store error.
+	/// meanwhile; or a store or hashing error.
 	pub async fn generate_email_change_token(
 		&self,
 		session: &str,
+		password: &str,
 		email: &str,
 	) -> Result<SecretToken, IdentityError<StoreError<TId, TStore>>> {
-		let session = self.recent_session(session).await?;
-		self.require_fresh_proof(&session)?;
+		// A recent sign-in, the password, and (with two-factor on) a recent second factor.
+		let session = self
+			.require_proof_and_password(session, password, true)
+			.await?;
 		let session_id = session.session_id.as_deref();
 		let session_id = session_id.ok_or(IdentityError::InvalidToken)?;
 		let user = &session.user;

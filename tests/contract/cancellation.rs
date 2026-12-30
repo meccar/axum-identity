@@ -132,7 +132,9 @@ async fn a_cancelled_enrollment_leaves_nothing_behind() {
 		async |here, session| {
 			let keys = SecretKeys::new("1", b"0123456789abcdefghijklmnopqrstuv").unwrap();
 			let two_factor = TwoFactorManager::new(here.clone(), keys, "Example");
-			let enrollment = two_factor.begin_enrollment(session.expose(), None).await;
+			let enrollment = two_factor
+				.begin_enrollment(session.expose(), PASSWORD, None)
+				.await;
 			enrollment.unwrap();
 		},
 	)
@@ -230,7 +232,7 @@ async fn a_cancelled_change_of_the_address_leaves_nothing_behind() {
 			let (asking, session) = (start(elsewhere, &user).await, start(elsewhere, &user).await);
 			let email = format!("new-{}", user.email.unwrap());
 			let token = elsewhere
-				.generate_email_change_token(asking.expose(), &email)
+				.generate_email_change_token(asking.expose(), PASSWORD, &email)
 				.await;
 			(session, email, token.unwrap())
 		},
@@ -348,7 +350,9 @@ async fn a_cancelled_change_of_two_factor_leaves_nothing_behind() {
 		async |elsewhere| {
 			let session = start(elsewhere, &someone(elsewhere).await).await;
 			let two_factor = two_factor(elsewhere);
-			let begun = two_factor.begin_enrollment(session.expose(), None).await;
+			let begun = two_factor
+				.begin_enrollment(session.expose(), PASSWORD, None)
+				.await;
 			(session, Device::new(&begun.unwrap()))
 		},
 		async |here, (session, device)| {

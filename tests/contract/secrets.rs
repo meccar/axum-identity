@@ -141,7 +141,9 @@ async fn two_factor_secrets_do_not_reach_debug_output_or_logs() {
 	let two_factor = TwoFactorManager::new(sign_in.clone(), keys, "Example");
 	let start = SessionStart::new([AuthMethod::Password]);
 	let first = sign_in.create_session_with(&alice, start).await.unwrap();
-	let enrollment = two_factor.begin_enrollment(first.expose(), None).await;
+	let enrollment = two_factor
+		.begin_enrollment(first.expose(), PASSWORD, None)
+		.await;
 	let enrollment = enrollment.unwrap();
 	let stored: String = sqlx::query_scalar("SELECT pending_secret FROM user_totp")
 		.fetch_one(&db.pool)
