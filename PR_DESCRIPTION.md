@@ -1,61 +1,54 @@
-# PR: Add automatic identity migrations
+# PR: axum-identity 0.1.0-rc.1
 
-## Task 1 audit
+> **Not ready to publish, and not for production.** The fix of a high finding, RT-A10-1, still has to be attacked by someone independent: see [Open findings](#open-findings).
+>
+> Commit, checksum, test counts and CI runs are only in the [release decision](https://github.com/meccar/axum-identity/blob/docs/docs/PRODUCTION_RELEASE_DECISION.md), so that they cannot disagree.
 
-### SqlEntity schema source of truth
+Users, passwords, sessions, roles and two-factor for Axum, modelled on ASP.NET Core Identity, on SQLite, PostgreSQL and MySQL.
 
-| Entity | TABLE | COLUMNS (in bind order) | ID_COLUMN | Rust field types |
-|---|---|---|---|---|
-| `UserAccount<TId>` | `user_accounts` | `id`, `user_name`, `normalized_user_name`, `email`, `normalized_email`, `email_confirmed`, `password_hash`, `security_stamp`, `concurrency_stamp`, `phone_number`, `phone_number_confirmed`, `two_factor_enabled`, `lockout_end`, `lockout_enabled`, `access_failed_count` | `id` | `TId`; `Option<String>`; `Option<String>`; `Option<String>`; `Option<String>`; `bool`; `Option<String>`; `Option<String>`; `Option<String>`; `Option<String>`; `bool`; `bool`; `Option<String>`; `bool`; `i32` |
-| `Role<TId>` | `roles` | `id`, `name`, `normalized_name`, `concurrency_stamp` | `id` | `TId`; `Option<String>`; `Option<String>`; `Option<String>` |
-| `UserRole<TId>` | `user_roles` | `user_id`, `role_id` | `user_id` (defaulted in `SqlEntity`; composite PK in SQL) | `TId`, `TId` |
-| `UserClaim<TId>` | `user_claims` | `id`, `user_id`, `claim_type`, `claim_value` | `id` | `TId`; `TId`; `Option<String>`; `Option<String>` |
-| `UserLogin<TId>` | `user_logins` | `login_provider`, `provider_key`, `provider_display_name`, `user_id` | `login_provider` (composite PK in SQL; default is not this entity's composite identity) | `String`; `String`; `String`; `TId` |
-| `UserToken<TId>` | `user_tokens` | `user_id`, `login_provider`, `name`, `value` | `user_id` (composite PK in SQL; default is not this entity's composite identity) | `TId`; `String`; `String`; `Option<String>` |
+## What is in it
 
-No `RoleClaim` or role-claim entity exists in the repository.
+- **Sign-in:** one answer for an unknown user, a wrong password and a locked account, after the same hash and statements. Its time still differs a little: see below. Lockout after five failures.
+- **Sessions:** random tokens, stored as hashes, that can be listed and revoked. They end with a changed password, user name, email address, phone number or two-factor setting. In browsers they are in a `__Host-` cookie, and the origin of each request is checked.
+- **Password reset, email and phone confirmation:** tokens that work once and expire.
+- **Two-factor** with an authenticator app and recovery codes (feature `mfa`).
+- **Axum** middleware, extractors, policies and rate limits (feature `web`). The limits are in memory, for one instance.
+- **Data integrity and migrations** tested alike on all three databases.
 
-### Existing SQLite/manual-DDL/concrete-backend audit
+What changed: [changelog](https://github.com/meccar/axum-identity/blob/develop/CHANGELOG.md). Moving an existing database: [upgrading](https://github.com/meccar/axum-identity/blob/docs/docs/upgrading.md).
 
-Before implementation:
+## Password rules
 
-- `README.md`: hard-coded `SqlitePool::connect("sqlite::memory:")`; hand-written `CREATE TABLE user_accounts` through `sqlx::query`; stale SQLite-only setup and migration text.
-- `examples/basic.rs`: already features a backend alias, but did not migrate; no manual DDL. It used concrete SQLx aliases only in existing `#[cfg(feature = ...)]` blocks.
-- `src/infra/stores/base_store.rs`: switches only on `DB::NAME` and names `SQLite`, `PostgreSQL`, and `MySQL` in generic SQL logic.
-- `src/infra/helpers/dialect.rs`: concrete `sqlx::Postgres`, `sqlx::Sqlite`, and `sqlx::MySql` implementations are gated by matching Cargo features.
-- `src/infra/helpers/rows_affected.rs`: concrete SQLx result types are gated by backend features.
-- `src/infra/helpers/table_entity.rs`: concrete SQLite row support is gated.
-- `src/core/config.rs`: enum names `Sqlite` and `Postgres`, but no concrete sqlx backend names.
-- No manual `CREATE TABLE`, `CREATE INDEX`, or `sqlx::query` usage existed under `src/` outside the README before this change.
+For new passwords only. They never affect signing in with an existing one.
 
-### Concrete SQLx backend names outside feature gates
+- 15 to 128 characters, at least 5 of them different. No kinds of characters are demanded. All of this can be configured.
+- Not the user name or email address of the account, in upper or lower case.
+- **Common passwords are allowed unless the application adds a check** with `with_password_validator`.
 
-- The audit found no concrete `sqlx::Sqlite`, `sqlx::Postgres`, or `sqlx::MySql` names outside gated blocks under `src/`; existing concrete references are in feature-gated files or gated example aliases.
-- `README.md` also named SQLite/PostgreSQL/MySQL, as documentation, and is updated to backend-specific setup below.
+## Open findings
 
-## Implementation notes
+| ID | Severity | State |
+| --- | --- | --- |
+| **RT-A10-1** | **High** | **Fixed here, not yet attacked by anyone independent.** With a stolen session in which the owner had just entered the password, a thief could take the account over without knowing it, through two-factor enrollment or a change of the email address. These now take the current password. **This changes the signatures** of `begin_enrollment`, `change_email` and `generate_email_change_token`, and accounts without a password can no longer use them |
+| RT-A10-2 | Low to medium | In the browser example, a thief might keep ending the owner's new sessions. Found by reading, not tested |
+| SEC-3 | Low | A wrong password takes longer than an unknown name, so someone close to the server can find out who has an account, with uncertainty. Accepted for `0.1.0-rc.1` only |
 
-- Migrations use text-like ID storage for the v0.1 key design: `TEXT`/`VARCHAR(36)` IDs and no separate migrations by key type.
-- Supported migration key types: `String`. `Uuid` remains a runtime entity ID implementation, but is not guaranteed by the generated migrations for PostgreSQL/MySQL in this v0.1 implementation. `i64` is not an `IdentityId` and is not supported by the schema or migration API.
-- `lockout_end` is `Option<String>`; there is no chrono/time dependency. PostgreSQL uses `TIMESTAMPTZ`, MySQL uses `DATETIME(6)`, and SQLite uses `TEXT`, preserving the existing String representation.
-- SQLx SQLite 0.9 enables `PRAGMA foreign_keys=ON` by default. The migration still declares foreign keys for all child tables.
-- SQLx 0.9 supports `Migrator::set_ignore_missing(true)` and `dangerous_set_table_name(...)`. The identity migrator uses `_sqlx_identity_migrations`, while unrelated SQLx migrations continue to use `_sqlx_migrations`.
+The other low findings and accepted risks: [release decision](https://github.com/meccar/axum-identity/blob/docs/docs/PRODUCTION_RELEASE_DECISION.md#open-findings-and-accepted-risks).
 
-## Verification
+## Tests and CI
 
-- SQLite migration/store integration test passes, including two migrations and unrelated SQLx migration history.
-- `cargo fmt --check` passes.
-- Clippy passes with SQLite, PostgreSQL, MySQL, and all-feature configurations.
-- PostgreSQL/MySQL container tests are gated and use `TEST_DATABASE_URL`; Docker execution was not available to verify live containers.
+- The tests with all features and with the defaults passed locally, with real PostgreSQL and MySQL servers. CI has not run on the fix yet. Numbers and links: [what was verified](https://github.com/meccar/axum-identity/blob/docs/docs/PRODUCTION_RELEASE_DECISION.md#what-was-verified) and [results](https://github.com/meccar/axum-identity/blob/docs/docs/PRODUCTION_RELEASE_DECISION.md#results).
+- **CI does not run on a push, and a pull request runs only a part:** no feature sets with a single option, no package, no newer dependencies. **A release needs a full run, started by hand on exactly the commit that is released.** It has not taken place yet.
+- Not tested: the package on Linux, real authenticator apps, a real browser and proxy, several instances, MariaDB, Windows. [The full list](https://github.com/meccar/axum-identity/blob/docs/docs/PRODUCTION_RELEASE_DECISION.md#not-tested).
 
-## Breaking changes
+## Before publishing
 
-- No existing public Rust signatures were removed or changed.
-- `IdentityOptions` gained `auto_migrate: bool`, defaulting to `false`; it remains serde-deserializable with `#[serde(default)]`.
-- `DatabaseProvider` gained `MySql` and `IdentityConfig::mysql()`.
+1. Have the fix of RT-A10-1 attacked by someone who did not write it.
+2. Repair the links to `docs/` in the README, `SECURITY.md` and `src/lib.rs`: the folder is on the branch `docs` now.
+3. Switch on private vulnerability reporting on GitHub.
+4. Run all of CI by hand on the release commit.
+5. Make and push the tag `v0.1.0-rc.1` on that commit, and only then publish.
 
-## Unable to verify / remaining uncertainty
+Details: [release plan](https://github.com/meccar/axum-identity/blob/docs/docs/RELEASE_PLAN.md).
 
-- Live PostgreSQL/MySQL testcontainers execution could not be verified in this environment.
-- The migrations are strongest for `String` IDs. UUID SQLx encoding is implemented by the dependency, but not verified against all backends. `i64` was never implemented by `IdentityId` and is unsupported in v0.1.
-- SQLx 0.9.1 was verified locally to support custom migration table names and `set_ignore_missing`; behavior is documented in code and README.
+No review by anyone from outside has taken place. All attackers and reviewers so far were AI agents.
