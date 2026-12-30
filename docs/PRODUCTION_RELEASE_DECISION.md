@@ -155,7 +155,7 @@ It is published as **not for production**, so these are fewer.
 | | Gate | Who |
 | --- | --- | --- |
 | 1 | A verified release commit: all checks here and in CI on the same state. CI passed on `4a205e9`, before the fix | Agent, then owner |
-| 2 | A private way to report a vulnerability. `SECURITY.md` exists, but **GitHub's private reporting was still off on 29 December 2026** | Owner |
+| 2 | A private way to report a vulnerability. `SECURITY.md` exists, and GitHub's private reporting is on since 30 December 2026 (checked through its API). **Missing:** the owner confirms that its notifications arrive | Owner |
 | 3 | The package tested on Linux with all three databases. The CI job is written: it has to pass on GitHub | Owner pushes, and starts CI by hand |
 | 4 | RT-720, RT-721 and the fix of RT-A10-1 attacked by someone who did not write them. **Done in part:** [the attack on the fix](#the-attack-on-the-fix) | Agent, in a new session: the [second attack](security/red-team/A10_NEXT_BRIEF.md) |
 

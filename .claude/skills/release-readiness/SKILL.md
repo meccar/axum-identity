@@ -15,7 +15,7 @@ Target version: $ARGUMENTS (the version in `Cargo.toml` if empty). This skill on
 | MSRV | `cargo +<rust-version> check --all-features --all-targets` | Yes |
 | PostgreSQL and MySQL at run time | `make test-databases` | Yes |
 | Advisories, ignored ones and yanked crates | `make audit`, `.cargo/audit.toml` | Yes, if exploitable |
-| Open critical or high findings | `docs/security-model.md`, `docs/database-design.md`; confirm against the code | Yes |
+| Open critical or high findings | `docs/PRODUCTION_RELEASE_DECISION.md`; confirm against the code | Yes |
 | Docs build without warnings | `cargo doc --no-deps --all-features` | No |
 | README examples compile | Copy them into a temporary crate outside the repository | Yes |
 | README claims match the code | `identity-feature-auditor` | Yes, for security claims |

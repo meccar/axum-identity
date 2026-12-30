@@ -20,7 +20,7 @@ Scope: $ARGUMENTS (everything if empty). This skill edits documentation only, ne
    | Security | `security-auditor` | `docs/security-model.md` |
 
 4. **Confirm.** Check each new critical or high finding yourself in the code. Reproduce it in a temporary crate outside the repository where practical. Mark it as run or as read.
-5. **Update the documents.** Keep existing DB-* and SEC-* numbers, and never reuse one. Remove a finding only after confirming the fix. Update the commit reference, and the known defects in `CLAUDE.md`.
+5. **Update the documents.** Keep existing DB-* and SEC-* numbers, and never reuse one. Remove a finding only after confirming the fix. Update the commit reference. The status of a finding goes into the release decision.
 6. **Check.** `git status` must show changes only to documentation beyond what was there at the start.
 
 Report what changed since the last audit, new and resolved findings, what could not be verified, and the most important next step.

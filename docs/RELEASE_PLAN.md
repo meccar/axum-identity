@@ -163,7 +163,7 @@ Release build, default Argon2 settings, databases on the same machine. 400 attem
 ### For 0.1.0-rc.1
 
 1. **Done, in `ec4d240`:** the README links to documents that are not on `master` (A-01, A-05).
-2. No private way to report a vulnerability (A-07). `SECURITY.md` is written, in `163f3f1`. **You still have to switch on private reporting on GitHub.**
+2. No private way to report a vulnerability (A-07). `SECURITY.md` is written, in `163f3f1`, and private reporting is on since 30 December 2026. **You still have to confirm that you get its notifications.**
 3. **Done, in `ec4d240`:** the README is wrong about three methods, installation and status (A-05).
 4. **Closed on 28 December 2026, in `ec4d240`:** `#[non_exhaustive]` and the additions to the API (A-02, A-03).
 5. **Done, in `ec4d240`:** the version is `0.1.0` (A-04).
@@ -260,7 +260,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **Proposed promise:** "This is a personal project. You get a first answer within 7 days, as far as possible." Change it if that is too much.
 - **Done when:** the file names the supported versions, the way to report and that promise, GitHub's private reporting is on, and you get its notifications.
 - **Proof:** `curl -s https://api.github.com/repos/meccar/axum-identity/private-vulnerability-reporting` answers `"enabled": true`
-- **Written** on 28 December 2026, in `163f3f1`: `SECURITY.md`, linked from the README and included in the package. GitHub shows it as the policy only once it is on `master`. **Not done yet:** private reporting is off (`"enabled": false`), and so the link in the file does not work.
+- **Written** on 28 December 2026, in `163f3f1`: `SECURITY.md`, linked from the README and included in the package. It is on `master`. **Private reporting is on** since 30 December 2026: the proof command answers `"enabled": true`. **Not done yet:** you confirm that you get its notifications.
 
 #### A-08: Correct the release documents
 - **Owner:** AGENT. **Needs:** A-01
