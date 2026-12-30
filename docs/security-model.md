@@ -168,7 +168,9 @@ In the [report of 27 December 2026](security/red-team/RED_TEAM_REPORT.md). Tests
 | RT-721 | Fixed (was low) | `revoke_sessions` could fail with a deadlock on PostgreSQL and MySQL while a session was in use | It tries again by itself |
 | RT-412 | Fixed (was low) | The example of `web::limit` limited nothing | Corrected, and tested |
 | RT-413 | Fixed (was low) | The search for the CSRF token read 2 MiB, whatever the host allowed | A `DefaultBodyLimit` outside `authenticate_with` counts. One on the route itself comes too late |
-| RT-A10-1 | Fixed on `develop` (was high), **not attacked again by anyone independent** | A stolen session with a recent sign-in was enough to turn two-factor on, or to move the address and reset the password | Both take the current password. [Three ways in](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in). Tests: `tests/contract/takeover.rs` |
+| RT-A10-1 | Fixed on `develop` (was high), **still open until a second attack**: [what is missing](PRODUCTION_RELEASE_DECISION.md#the-attack-on-the-fix) | A stolen session with a recent sign-in was enough to turn two-factor on, or to move the address and reset the password | Both take the current password. [Three ways in](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in). Tests: `tests/contract/takeover.rs` |
+| RT-A10-2 | **Open (low to medium)** | In the browser example, a stolen session can keep ending the owner's new ones | Limit the routes that list and end sessions, by user ID. A new password ends the stolen session |
+| RT-A10-3 | **Open (low)** | On MySQL with `READ COMMITTED`, `revoke_sessions` can miss a session that gets a new token at that moment: from `confirm_password`, `change_email`, `confirm_email_change` or turning two-factor on | Leave the default, `REPEATABLE READ`. Calling it again ends the session |
 | RT-X1 | Documented (low) | `find_recently_authenticated_user` accepts such a session as well, and the checklist recommended it for everything sensitive | It says so now, and what else to ask for |
 
 #### Long input

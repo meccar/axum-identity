@@ -2,7 +2,7 @@
 
 **Decision: PRE-RELEASE CANDIDATE.**
 
-30 December 2026, for `0.1.0-rc.1`. **The high finding [RT-A10-1](#rt-a10-1-three-ways-in) is fixed on the local `develop`, but nobody independent has attacked the fix, and CI has not run on it. `0.1.0-rc.1` must not be published before both.** No other critical, high or medium one is known, which does not mean that there is none. It is not "ready for controlled production", because [gates are open](#open-gates).
+30 December 2026, for `0.1.0-rc.1`. **The high finding [RT-A10-1](#rt-a10-1-three-ways-in) is fixed on the local `develop`, but still counts as open: an independent attack on the fix held, with gaps that a second one has to close, and CI has not run on it. `0.1.0-rc.1` must not be published before both.** No other critical, high or medium one is known, which does not mean that there is none. It is not "ready for controlled production", because [gates are open](#open-gates).
 
 ## What was verified
 
@@ -10,7 +10,7 @@
 
 | | |
 | --- | --- |
-| Commit | `cb627ea` on the local `develop`, not pushed. It has the fix of RT-A10-1 |
+| Commit | `cb627ea` on the local `develop`, not pushed, with the fix of RT-A10-1. Later commits change only documents, `CHANGELOG.md` and `CLAUDE.md` |
 | Code checksum | `4e7674a5548c5ac282ac62b3702ff72b6d7e0b4e3885a2fac4790bffe141becc`: sources, tests, examples, migrations, README, build and CI files |
 | CI | **Not run on this commit.** All four jobs passed on `4a205e9`, before the fix, on 30 December 2026 ([run for pull request 8](https://github.com/meccar/axum-identity/actions/runs/52680268900)): Linux, Rust 1.94, the documentation, and on the three databases the tests with all features, the defaults, none, and each database alone. A pull request leaves out the other nine feature sets, the package and newer dependencies. **A run started by hand, which has everything, has not taken place** |
 
@@ -28,16 +28,16 @@ git ls-files -co --exclude-standard -- src tests examples migrations Cargo.toml 
 | --- | --- | --- | --- | --- | --- | --- |
 | **All** | 85 | 344 | 328 | 335 | 1 | 25 + 7 that must not compile |
 | Default | 75 | 290 | | | 1 | 10 + 7 |
-| None (28 December 2026, before the fix) | 52 | | | | | 6 + 7 |
-| Each database alone, and with `web`, `bcrypt` or `mfa` (12 sets) | | | | | | Passed here on 30 December 2026, with real servers, **before the fix**. Not run since |
+| None | 52 | | | | | 6 + 7 |
+| Each database alone, and with `web`, `bcrypt` or `mfa` (12 sets) | 52 to 69 | 266 to 312 | 259 to 305 | 266 to 312 | | |
 
-After these runs, only comments in the code changed. The documentation, its tests and Clippy ran again afterwards.
+**5,849 tests in 15 feature sets, on `cb627ea`.** `make test-databases` was split into two parts at the same time, each with its own servers. `make verify` passed as well.
 
 | Check | Result |
 | --- | --- |
 | Format; Clippy with `pedantic`, warnings as errors | Passed with all feature sets |
 | `cargo doc`, warnings as errors | Passed. docs.rs uses a nightly compiler: **NOT TESTED** |
-| Rust 1.94 | `cargo check` passed, here and in CI. The tests did not run with it |
+| Rust 1.94 | `cargo check` passed here. In CI it passed before the fix. The tests did not run with it |
 | Known vulnerabilities | None, with the list that CI downloaded on 30 December 2026 |
 | `cargo package` | 178 files, and it builds. On 30 December 2026, before the fix, its tests passed on macOS with all features and all three databases. **Not run since.** **On Linux: NOT TESTED** |
 | Migrations from an empty and from older schemas, on each database | Passed, part of the tests |
@@ -58,8 +58,9 @@ A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) attacked the crate. 
 
 | ID | Severity | What is left |
 | --- | --- | --- |
-| **RT-A10-1** | **High. Fixed on the local `develop`, not yet closed** | Someone with a stolen session in which the owner had just entered the password could take the account over **without knowing the password**: [three ways in](#rt-a10-1-three-ways-in). An independent attack on the fix is still missing |
-| RT-A10-2 | Low to medium, by reading only, **not reproduced** | In the browser example, a thief with any stolen session can keep ending the owner's new sessions, because listing and ending sessions has no limit |
+| **RT-A10-1** | **High. Fixed on the local `develop`, still open** | Someone with a stolen session in which the owner had just entered the password could take the account over **without knowing the password**: [three ways in](#rt-a10-1-three-ways-in). What is missing: [below](#the-attack-on-the-fix) |
+| RT-A10-2 | Low to medium, **reproduced** on 30 December 2026 | In the browser example, a thief with any stolen session can keep ending the owner's new sessions, because listing and ending sessions has no limit. A new password ends it. Whether the thief can keep the owner from setting one was **not tested** |
+| RT-A10-3 | Low, reproduced | On MySQL with `READ COMMITTED`, which is not the default and which the documents advise against, `revoke_sessions` can miss a session that gets a new token at that moment. The next call ends it. A new token needs the password, or a code or mail that the owner asked for with it |
 | RT-601 | Low | Someone who knows the password can pause the authenticator. The owner then needs a recovery code or a reset by mail to change the password |
 | RT-202 | Low | Without `require_confirmed_email`, `change_email` still changes an address at once |
 | SEC-3, timing | Low | **A wrong password for an existing user takes longer than an unknown name:** about 0.6 ms on SQLite, 0.8 ms on PostgreSQL and 2.8 ms on MySQL. See [below](#the-timing-difference-in-sign-in). **Accepted by the owner on 28 December 2026 for `0.1.0-rc.1` only.** To be decided again before 0.1.0 |
@@ -81,7 +82,17 @@ What was possible before the fix:
 
 In both email attacks the thief signed in with a new password, and the owner's no longer worked. The same calls in a session without a recent sign-in were refused. A host is exposed to these two if it offers a change of the address and a reset by mail. They were run against the library, not through a web application.
 
-**Fixed in `cb627ea`.** All three calls take the current password as well. Five wrong ones end the session. The five new tests pass on every database, and all fail if the check is taken out. The attack through the browser example is refused too. **Not closed yet:** CI has to pass, and someone who did not write the fix has to attack it. The session that wrote it had an agent do so, which found no way in, but that does not count as independent. **Known effects:** the three methods take a new argument, and an account without a password can no longer use them.
+**Fixed in `cb627ea`.** All three calls take the current password as well. Five wrong ones end the session. The five new tests pass on every database, and all fail if the check is taken out. The attack through the browser example is refused too. **Known effects:** the three methods take a new argument, and an account without a password can no longer use them.
+
+### The attack on the fix
+
+A session that did not write the fix attacked `cb627ea` on 30 December 2026: [report](security/red-team/A10_FIX_REPORT.md). Its attacks were read and repeated here, with the results in the [remediation log](security/red-team/REMEDIATION_LOG.md).
+
+- **Takeover without the password: held** on all three databases, in nine kinds of attack.
+- **`revoke_sessions` against an email confirmation, a password change, two-factor and a sign-in: held** with the default isolation levels. A new sign-in during the call can start a session, as documented. RT-A10-3 is the exception, and **the repetition found it in more requests than the report**.
+- **RT-A10-2: reproduced.** The report says that the thief cannot prevent a new password. **Its test does not show that:** there, the thief does nothing while the owner changes it.
+
+**Why RT-A10-1 stays open:** the attacks on the account ran against the library, not over HTTP, and nobody has gone through every other operation that trusts a recent sign-in. That is the task of a [second attack](security/red-team/A10_NEXT_BRIEF.md). CI has to pass too.
 
 ### The timing difference in sign-in
 
@@ -146,7 +157,7 @@ It is published as **not for production**, so these are fewer.
 | 1 | A verified release commit: all checks here and in CI on the same state. CI passed on `4a205e9`, before the fix | Agent, then owner |
 | 2 | A private way to report a vulnerability. `SECURITY.md` exists, but **GitHub's private reporting was still off on 29 December 2026** | Owner |
 | 3 | The package tested on Linux with all three databases. The CI job is written: it has to pass on GitHub | Owner pushes, and starts CI by hand |
-| 4 | RT-720 and RT-721 attacked by someone who did not fix them. **Done in part on 30 December 2026:** the promise behind RT-720 was broken in another way (RT-A10-1). For RT-721, `revoke_sessions` held in 1,100 races against a password confirmation. Races against an email confirmation, a password change, two-factor and a sign-in were **not** attacked independently | Agent: attack the fix in a new session, with these races and RT-A10-2 |
+| 4 | RT-720, RT-721 and the fix of RT-A10-1 attacked by someone who did not write them. **Done in part:** [the attack on the fix](#the-attack-on-the-fix) | Agent, in a new session: the [second attack](security/red-team/A10_NEXT_BRIEF.md) |
 
 ### Before "ready for controlled production"
 

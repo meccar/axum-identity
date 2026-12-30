@@ -139,3 +139,16 @@ On that branch, the log uses the name RT-A10-2 for the race against `revoke_sess
 **RT-A10-1, later on 30 December 2026: fixed on `develop`, in `cb627ea`, not pushed.** It has the code of `3dbb537`, without the attack files and with corrected comments. `begin_enrollment`, `change_email` and `generate_email_change_token` take the current password on top of a fresh proof, counted like in `confirm_password`. Tests with all features: 344 on SQLite, 328 on PostgreSQL, 335 on MySQL. With the check taken out, all five tests in `tests/contract/takeover.rs` fail. The attack over HTTP, run once against this code, is refused. **Not attacked by anyone independent of the fix, and not run in CI.**
 
 **RT-X1 (low): documented.** `find_recently_authenticated_user` also accepts a stolen session with a recent sign-in. Its documentation, the README and the checklist in the security model now say that the current password is needed as well before a change that could take the account over. The method did not change.
+
+**The fix of RT-A10-1 was attacked, 30 December 2026.** By a session that did not write it, on `cb627ea`: [report](A10_FIX_REPORT.md). Whoever keeps this log read its attacks and repeated them, with 50 rounds for each race instead of 150, and 300 for some.
+
+| Finding | Report | Repeated here |
+| --- | --- | --- |
+| RT-A10-1 | Held | **Held** on SQLite, PostgreSQL and MySQL: 91 calls without the password, none accepted, and never more than 5 passwords compared in one session. **Stays open:** see the [release decision](../../PRODUCTION_RELEASE_DECISION.md#the-attack-on-the-fix) |
+| Races against `revoke_sessions` | Held with the default isolation levels | **The same.** The only sessions left came from a sign-in at that moment, as documented. On MySQL also 300 rounds for each of 9 requests: none left. The control, which deletes sessions one by one, left many |
+| RT-A10-2 | Reproduced, and "the thief cannot prevent" a new password | **Reproduced:** 40 of 40 new sessions ended. **The second part is not shown:** in the test, the thief does nothing while the owner changes the password |
+| RT-A10-3, new, low | On MySQL with `READ COMMITTED`, a session survives if it confirms a new address in a second session at that moment, 4 of 1,440 | **Wider than reported:** 2 of 288 for that case, and also `confirm_password` (1 of 300), `change_email` (1 of 300) and turning two-factor on (1 of 50, then 0 of 300). So it can be any request that gives the session a new token. The second `revoke_sessions` ended it in every case where that was tried |
+
+**Cause of RT-A10-3, as the report explains it:** `revoke_sessions` deletes by user, and the new token moves the row while the `DELETE` runs. With `REPEATABLE READ`, MySQL's default, the locks prevent it. The [checklist](../../security-model.md#checklist-for-host-applications) already says to leave the isolation level. **Open:** nothing was changed.
+
+One test of the attacker failed when run for both isolation levels at once, because it uses the same user names twice. Alone, each level ran. What is still missing is in the [brief for the second attack](A10_NEXT_BRIEF.md).

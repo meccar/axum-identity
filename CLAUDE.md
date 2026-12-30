@@ -76,7 +76,7 @@ CI runs for pull requests, weekly, and when started by hand, **not on a push**. 
 - Never run anything directly on the pool: single statements with `execute_on`, `fetch_*_on`, transactions with `TransactionConnection`. Call its `release` only after a commit, or after dropping a transaction with no statement running: a request can be dropped at any `.await`, and `sqlx-mysql` then leaves its transaction open or loses the connection.
 - A new token changes the primary key of its row, and MySQL then writes every index entry of the row again. In a unique index that locks the gap, and neighbours deadlock: on MySQL, `security_tokens` gets no other unique index.
 - `count_code_attempt` depends on MySQL assigning from left to right: a column is read before it is written.
-- A change that could take over the account needs a fresh proof, checked by the manager (`find_recently_authenticated_user`). With two-factor on, a new password is one. `Policy::recently_authenticated` and the manager share `SessionInfo::is_fresh_proof`.
+- A change that could take over the account needs a fresh proof **and** the current password (`require_proof_and_password`), or a code of the second factor. **A fresh proof alone does not stop a stolen session: whoever stole it shortly after the sign-in has one too** (RT-A10-1), so `find_recently_authenticated_user` is not enough. With two-factor on, a new password is one. `Policy::recently_authenticated` and the manager share `SessionInfo::is_fresh_proof`.
 - `SignInAttempt::user` and `TwoFactorAttempt::user` are set only for a finished sign-in. `needs_second_factor` and `refused_user` are for everything else.
 - A pending authenticator is tied to its session and stamp by a prefix inside the encrypted secret.
 - `tests/sqlite/example.rs` runs `examples/axum_auth.rs`, `browser_example.rs` runs `examples/browser_app.rs`, and README Rust blocks are doctests: keep both on real APIs.
@@ -84,11 +84,11 @@ CI runs for pull requests, weekly, and when started by hand, **not on a push**. 
 
 ## Known critical defects
 
-No critical one known. **One high one is open: RT-A10-1**, a stolen session with a recent proof can turn two-factor on and shut the owner out. What blocks a release is in `docs/PRODUCTION_RELEASE_DECISION.md`. Red-team findings (RT-*) and their fixes are in `docs/security/red-team`: never edit the report, append to `REMEDIATION_LOG.md`.
+No critical one known. **One high one is fixed, but still open: RT-A10-1**, a stolen session with a recent sign-in could take the account over. It is closed only by the owner, after someone who did not write the fix has attacked it: see the release decision. Low and open: RT-A10-2, RT-A10-3. What blocks a release is in `docs/PRODUCTION_RELEASE_DECISION.md`. Red-team findings (RT-*) and their fixes are in `docs/security/red-team`: never edit the report, append to `REMEDIATION_LOG.md`.
 
 ## Documentation
 
-**`docs/` is kept on the branch `develop` only.** Never merge `master` into `develop`: it deletes the folder there. For a release, delete `docs/` and `PR_DESCRIPTION.md` on a branch made from `develop`, and merge that one into `master`. README, code and tests must not link to `docs/` by a relative path: the README uses full addresses with the tag of the version.
+**`docs/` is kept on `develop` and on `master`.** Never delete it on one of them: git takes that for a change, and the next merge deletes the documents on the other branch, most of them without a conflict. Before a merge into `master`, try it in a clone and compare `git ls-tree -r --name-only <branch> -- docs/`. `PR_DESCRIPTION.md` is not on `master`: delete it on `develop` right before the merge, and use its text for the pull request. README, code and tests must not link to `docs/` by a relative path, because the package does not contain it: the README uses full addresses with the tag of the version.
 
 - [docs/architecture.md](docs/architecture.md): layers, request flows, extension points
 - [docs/feature-matrix.md](docs/feature-matrix.md): what exists compared with ASP.NET Core Identity

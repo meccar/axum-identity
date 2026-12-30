@@ -17,7 +17,7 @@ Written on 28 December 2026. Nothing is published. **What has been done since is
 
 | Topic | Your answer | What it means here |
 | --- | --- | --- |
-| Documents | `docs/` stays on `develop` only | A-01 is about links and merges now. The release tag goes on a commit of `develop`, so that the README's links to it find the documents |
+| Documents | `docs/` stays on `develop` only. **Changed on 30 December 2026: on `develop` and `master`** | A-01 is about links and merges now. The release tag goes on a commit of `develop`, so that the README's links to it find the documents |
 | API | It may grow or be fixed, not change. `sqlite` stays a default feature | No renaming, no removal. A-02 and A-03 contain only additions. `#[non_exhaustive]`: **yes** |
 | crates.io | You create the account, with GitHub `meccar` | A-12. There is no second owner, so nobody could step in for you |
 | Security reports | The agent `security-remediation-engineer` | It checks and fixes. **It cannot receive reports or answer by itself**, so GitHub sends them to you, and you start it: A-07 |
@@ -169,7 +169,7 @@ Release build, default Argon2 settings, databases on the same machine. 400 attem
 5. **Done, in `ec4d240`:** the version is `0.1.0` (A-04).
 6. **Done on 29 December 2026, not committed:** the timing difference is not listed as a risk, and the release decision is stale (A-08).
 7. The package has not been tested on Linux, and CI does not cover the default features (A-09). **Default features: closed**, CI passed with them on `4a205e9` on 30 December 2026. **The package on Linux: still open**, because a pull request does not test it. It needs a run started by hand.
-8. RT-720 and RT-721 have not been checked independently (A-10). **Checked in part on 30 December 2026. It found a high defect, RT-A10-1. Fixed in `cb627ea` on the local `develop`. It blocks rc.1 until someone independent has attacked the fix.**
+8. RT-720 and RT-721 have not been checked independently (A-10). **Checked in part on 30 December 2026. It found a high defect, RT-A10-1. Fixed in `cb627ea` on the local `develop`, and an independent attack on the fix held. It blocks rc.1 until a second one has closed the gaps.**
 9. No verified release commit exists, because all of this changes files (A-11).
 10. **Fixed on 28 December 2026, in `163f3f1`:** CI failed on `ec4d240`. On MySQL, different users who signed in at about the same time could deadlock when a session got a new token. Cause, fix and evidence: [remediation log](security/red-team/REMEDIATION_LOG.md), at the end. **Closed:** CI passed on `163f3f1`.
 
@@ -203,17 +203,17 @@ The first way does not hold you up: you can use the crate in your own projects, 
 
 ### Part A: 0.1.0-rc.1
 
-#### A-01: Keep the documents on `develop`, without broken links and lost files
+#### A-01: Keep the documents on `develop` and `master`, without broken links and lost files
 - **Owner:** AGENT; HUMAN merges. **Needs:** nothing
 - **Why:** tried in a copy. If a document is changed on `develop`, merging into `master` ends in a conflict. **And merging `master` back into `develop` deletes all of `docs/` there.**
 - **Files:** comments in `two_factor_manager.rs` and `tests/mysql.rs`, `CLAUDE.md` (a rule for this)
-- **What:** for each release, a branch from `develop`, on which `docs/` and `PR_DESCRIPTION.md` are deleted, and a pull request from it to `master`. Never merge `master` or that branch back into `develop`. This worked without a conflict in a copy, twice in a row. The comments in the code should not name files that a reader of the package does not have.
+- **What:** `docs/` is on both branches. First merge the branch `restore-docs-on-master` into `master`: it reverts `1fb5e2a`, which had deleted the folder. Then delete `PR_DESCRIPTION.md` on `develop`, and merge `develop` into `master`. The comments in the code should not name files that a reader of the package does not have.
 - **Note:** the documents are still public, because `develop` is.
-- **The tag of a version goes on the commit of `develop`** from which the release branch was made. Then one tag has the code and the documents of that version. The package has no documents, so its files are the same as from `master`.
+- **The tag of a version goes on the commit of `develop`** that is merged. Then one tag has the code and the documents of that version. The package has no documents, so its files are the same as from `master`.
 - **Done here** on 28 December 2026, in `ec4d240`: the comments, and the rule in `CLAUDE.md`. The branch and the pull request come with A-11.
-- **Open again since 30 December 2026:** the documents moved to a branch of their own, `docs`, and `d763998` deleted them on `develop`. So a tag on `develop` has no documents, and these links lead nowhere: in the README, 9 at the tag and 1 at `develop`; in `SECURITY.md`, 1 at `develop`; in `src/lib.rs`, 1 at the tag. The rule in `CLAUDE.md` is out of date too. **To decide:** link to the branch `docs`, or put the documents back on `develop`. It has to be done before the tag, because the README of a published version cannot be changed.
-- **Done when:** the pull request has no conflict, and `develop` still has all documents.
-- **Proof:** `git ls-tree -r --name-only origin/develop docs | wc -l` does not shrink, and `git ls-tree origin/master docs` prints nothing
+- **Changed on 30 December 2026.** `1fb5e2a` on `master` and `d763998` on `develop` had deleted the folder, and the newest version was on a branch of its own, `docs`. It is back on `develop`. Tried in a clone: without the revert on `master`, 17 of the 27 documents disappear in the merge without a conflict, and 9 files have one. With it, and without `PR_DESCRIPTION.md`, there is no conflict, and both branches have the same documents. Merging `master` back into `develop` then loses nothing either.
+- **Done when:** the pull request has no conflict, and both branches have the same documents.
+- **Proof:** `git diff --stat origin/develop origin/master -- docs/` prints nothing
 
 #### A-02: Decide about `#[non_exhaustive]`
 - **Owner:** HUMAN. **Needs:** nothing
@@ -301,13 +301,14 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **Ran** on 30 December 2026 on `163f3f1`: [report](security/red-team/A10_REPORT.md). **Not done:** a finding above low stops the release.
   - **Promise 1: broken** (RT-A10-1, high). A stolen session with a recent password proof can turn two-factor on and shut the owner out. Repeated here on all three databases and over HTTP.
   - **Promise 2: held** in 300 races on SQLite, 400 on PostgreSQL and 400 on MySQL, repeated here with the same result. These only raced a password confirmation. The other four actions in the promise were **not tested** independently.
-  - RT-A10-2, low to medium, was found by reading and not reproduced.
+  - RT-A10-2, low to medium, was found by reading then, and reproduced later.
   - `change_email` and the email change by token were a lead of the same kind. Tests on all three databases confirmed both on 30 December 2026: [details](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in).
-  - **Fixed** in `cb627ea`, on the local `develop`. **Next:** attack the fix in a new session, with the missing races and RT-A10-2.
+  - **Fixed** in `cb627ea`, on the local `develop`.
+  - **The fix was attacked** on 30 December 2026 by a session that did not write it: [report](security/red-team/A10_FIX_REPORT.md). It held, and so did the four missing races with the default isolation levels. New: RT-A10-3, low, on MySQL with `READ COMMITTED`. **Next:** a [second attack](security/red-team/A10_NEXT_BRIEF.md), over HTTP and on every other operation that trusts a recent sign-in.
 
 #### A-11: Freeze and verify
 - **Owner:** AGENT; HUMAN commits, merges and pushes. **Needs:** A-01 to A-10
-- **What:** one commit on `develop`, which is the one that is tagged and published. After it, nothing changes, not even the README, or this task starts again. Then the release branch (A-01) brings the same code to `master`.
+- **What:** one commit on `develop`, which is the one that is tagged and published. After it, nothing changes, not even the README, or this task starts again. Then `develop` is merged into `master` (A-01).
 - **First:** put the date of the release into `CHANGELOG.md`.
 - **Done when**, all on that commit:
   - [ ] CI, **started by hand on `develop`**, is green, and the commit that the run names is **exactly** the one to be released. A pull request's run does not count: it leaves out tests, and runs on another commit
@@ -315,7 +316,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
   - [ ] Clippy with `pedantic` as errors in every feature set
   - [ ] `cargo audit` with a fresh list
   - [ ] SQLx: the state of #4428 and #4468 looked up again
-  - [ ] Apart from `docs/` and `PR_DESCRIPTION.md`, `git diff` between it and the merged `master` is empty
+  - [ ] `git diff` between it and the merged `master` is empty
   - [ ] `cargo publish --dry-run --locked` in a fresh clone, and the list of files read
 - **Proof:** the commands above. Record the commit and the SHA-256 of the `.crate` file, which says more than the present checksum: that one leaves out the licences
 
@@ -333,7 +334,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
   - [ ] `git rev-parse HEAD` in the clone shows that commit
   - [ ] **The tag `v0.1.0-rc.1` is made on that commit and pushed, before publishing.** The README on crates.io links to it. Only you make and push it
   - [ ] `git ls-remote https://github.com/meccar/axum-identity.git 'v0.1.0-rc.1^{}'` shows the same commit
-  - [ ] Every link of the README that contains `v0.1.0-rc.1` opens. **Those to `docs/` cannot at present**, because `develop` has no `docs/` since `d763998`: see A-01
+  - [ ] Every link of the README that contains `v0.1.0-rc.1` opens
   - [ ] Only then `cargo publish --locked`
 - **Done when:** the tag is on GitHub at the verified commit, crates.io shows `0.1.0-rc.1`, and its checksum is the recorded one.
 - **Proof:** `curl -s https://index.crates.io/ax/um/axum-identity`
