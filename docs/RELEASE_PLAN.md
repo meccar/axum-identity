@@ -207,7 +207,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **Owner:** AGENT; HUMAN merges. **Needs:** nothing
 - **Why:** tried in a copy. If a document is changed on `develop`, merging into `master` ends in a conflict. **And merging `master` back into `develop` deletes all of `docs/` there.**
 - **Files:** comments in `two_factor_manager.rs` and `tests/mysql.rs`, `CLAUDE.md` (a rule for this)
-- **What:** `docs/` is on both branches. First merge the branch `restore-docs-on-master` into `master`: it reverts `1fb5e2a`, which had deleted the folder. Then delete `PR_DESCRIPTION.md` on `develop`, and merge `develop` into `master`. The comments in the code should not name files that a reader of the package does not have.
+- **What:** `docs/` is on both branches. `develop` contains the revert of `1fb5e2a`, which had deleted the folder on `master`, since the branch `restore-docs-on-master` was merged into it. `PR_DESCRIPTION.md` is deleted on `develop` too. So `develop` can be merged into `master` without a conflict. The comments in the code should not name files that a reader of the package does not have.
 - **Note:** the documents are still public, because `develop` is.
 - **The tag of a version goes on the commit of `develop`** that is merged. Then one tag has the code and the documents of that version. The package has no documents, so its files are the same as from `master`.
 - **Done here** on 28 December 2026, in `ec4d240`: the comments, and the rule in `CLAUDE.md`. The branch and the pull request come with A-11.
