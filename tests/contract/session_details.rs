@@ -237,11 +237,8 @@ async fn the_store_extends_only_a_live_session_with_a_limit_ahead() {
 	sign_in.create_session(&alice).await.unwrap();
 	let store = Users::new(db.pool.clone());
 	let hash = stored_hash(&db).await;
-	let extension = IdleExtension {
-		now: 1000,
-		idle_expires_at: 5000,
-		only_before: 4000,
-	};
+	let mut extension = IdleExtension::new(1000, 5000);
+	extension.only_before = 4000;
 	let good = "purpose = 'session', idle_expires_at = 1001, expires_at = 1001";
 	for (change, why) in [
 		("idle_expires_at = 1000", "the idle limit has passed"),
@@ -282,23 +279,22 @@ async fn the_store_renews_only_a_live_session_of_an_unchanged_user() {
 	let store = Users::new(db.pool.clone());
 	let hash = stored_hash(&db).await;
 	let stamp = alice.security_stamp.as_deref().unwrap();
-	let renewal = || SessionRenewal {
-		user_id: &alice.id,
-		security_stamp: stamp,
-		old_token_hash: &hash,
-		new_token_hash: "new",
-		now: 1000,
-		auth_methods: None,
+	let renewal = || {
+		let mut renewal = SessionRenewal::new(&alice.id, 1000);
+		renewal.security_stamp = stamp;
+		renewal.old_token_hash = &hash;
+		renewal.new_token_hash = "new";
+		renewal
 	};
-	let change = || SessionPasswordChange {
-		user_id: &alice.id,
-		old_security_stamp: stamp,
-		old_token_hash: &hash,
-		now: 1000,
-		new_token_hash: "new",
-		password_hash: "changed",
-		security_stamp: "changed",
-		concurrency_stamp: "changed",
+	let change = || {
+		let mut change = SessionPasswordChange::new(&alice.id, 1000);
+		change.old_security_stamp = stamp;
+		change.old_token_hash = &hash;
+		change.new_token_hash = "new";
+		change.password_hash = "changed";
+		change.security_stamp = "changed";
+		change.concurrency_stamp = "changed";
+		change
 	};
 	let good = [
 		"UPDATE security_tokens SET purpose = 'session', idle_expires_at = 1001, expires_at = 1001"
@@ -354,16 +350,12 @@ async fn the_store_starts_no_session_for_a_user_who_changed() {
 	let db = db!(migrated());
 	let alice = register(&sign_in(&db.pool), "alice").await;
 	let store = Users::new(db.pool.clone());
-	let session = |stamp| NewSession {
-		token_hash: "hash",
-		user_id: &alice.id,
-		security_stamp: stamp,
-		session_id: "id",
-		created_at: 1000,
-		expires_at: 2000,
-		authenticated_at: None,
-		auth_methods: None,
-		idle_expires_at: None,
+	let session = |stamp| {
+		let mut session = NewSession::new(&alice.id, 1000, 2000);
+		session.token_hash = "hash";
+		session.security_stamp = stamp;
+		session.session_id = "id";
+		session
 	};
 	assert!(!store.issue_session(session("old")).await.unwrap());
 	let count = "SELECT COUNT(*) FROM security_tokens";

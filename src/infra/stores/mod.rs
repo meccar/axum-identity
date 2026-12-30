@@ -13,6 +13,8 @@ pub mod user_role_store;
 pub mod user_token_store;
 
 pub use base_store::BaseStore;
+pub use role_store::SqlRoleStore;
+pub use user_account_store::SqlUserAccountStore;
 pub use user_claim_store::SqlUserClaimStore;
 pub use user_login_store::SqlUserLoginStore;
 pub use user_role_store::SqlUserRoleStore;

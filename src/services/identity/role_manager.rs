@@ -5,6 +5,7 @@ use crate::core::abstractions::role_store::RoleStore;
 use crate::core::entities::{Role, normalize_role_name};
 use crate::core::normalization::LONGEST_LOOKUP;
 
+/// Creates, finds, changes and deletes roles.
 #[derive(Debug, Clone)]
 pub struct RoleManager<TId: IdentityId, TStore> {
 	store: TStore,

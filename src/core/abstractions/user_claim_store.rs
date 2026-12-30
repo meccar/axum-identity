@@ -2,6 +2,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 use crate::core::entities::UserClaim;
 
+/// Stores the claims of users.
 pub trait UserClaimStore<TId: IdentityId>: Repository<UserClaim<TId>> {
 	fn add_claim(
 		&self,

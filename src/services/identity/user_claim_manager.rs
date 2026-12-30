@@ -4,6 +4,7 @@ use crate::core::abstractions::user_claim_manager::TUserClaimManager;
 use crate::core::abstractions::user_claim_store::UserClaimStore;
 use crate::core::entities::UserClaim;
 
+/// Adds, lists and removes the claims of a user.
 #[derive(Debug, Clone)]
 pub struct UserClaimManager<TId: IdentityId, TStore> {
 	store: TStore,

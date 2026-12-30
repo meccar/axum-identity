@@ -2,7 +2,7 @@
 
 Membership and authentication for [Axum](https://github.com/tokio-rs/axum), inspired by [ASP.NET Core Identity](https://learn.microsoft.com/aspnet/core/security/authentication/identity).
 
-> **Status: early development (`0.1.0`).** The API is unstable and is not yet recommended for production use: see the [release decision](docs/PRODUCTION_RELEASE_DECISION.md).
+> **Status: release candidate (`0.1.0-rc.1`). Not for production.** Nobody from outside has reviewed its security yet, and all reviews so far were made by AI agents. It is meant for one instance of an application: rate limits are not shared. The API may still change before `0.1.0`. What is tested and what is open: [release decision](https://github.com/meccar/axum-identity/blob/develop/docs/PRODUCTION_RELEASE_DECISION.md).
 
 ## Overview
 
@@ -27,14 +27,16 @@ Goals:
 
 ```toml
 [dependencies]
-axum-identity = { git = "https://github.com/meccar/axum-identity" }
+axum-identity = "=0.1.0-rc.1"
 axum = "0.8"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 serde = { version = "1", features = ["derive"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "sqlite"] }
 ```
 
-Published crates.io releases are not yet available. Rust 1.94+ and edition 2024 are required.
+Name the exact version, because Cargo does not choose a release candidate for `"0.1"`, and the next one may change the API. SQLx has to be 0.9, because its types are part of the API. Rust 1.94 or newer is required.
+
+This is for SQLite. **For PostgreSQL or MySQL, turn the default features off**, as shown below, and give `sqlx` the same database feature.
 
 ### Feature flags
 
@@ -47,17 +49,17 @@ Published crates.io releases are not yet available. Rust 1.94+ and edition 2024 
 | `web`      |     yes | Enables Axum and `axum_identity::web`: middleware, extractors, error responses |
 | `mfa`      |      no | Enables `TwoFactorManager`: authenticator apps and recovery codes  |
 
-Use exactly one database feature when possible:
+Use one database feature. The defaults include `sqlite`, which compiles SQLite from C and can collide with another crate that does the same.
 
 ```toml
 # SQLite
-axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["sqlite", "bcrypt", "web"] }
+axum-identity = { version = "=0.1.0-rc.1", default-features = false, features = ["sqlite", "bcrypt", "web"] }
 
 # PostgreSQL
-axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["postgres", "bcrypt", "web"] }
+axum-identity = { version = "=0.1.0-rc.1", default-features = false, features = ["postgres", "bcrypt", "web"] }
 
 # MySQL
-axum-identity = { git = "https://github.com/meccar/axum-identity", default-features = false, features = ["mysql", "bcrypt", "web"] }
+axum-identity = { version = "=0.1.0-rc.1", default-features = false, features = ["mysql", "bcrypt", "web"] }
 ```
 
 ## Database setup and migrations
@@ -83,7 +85,7 @@ fn export(pool: sqlx::SqlitePool) -> Result<(), Box<dyn std::error::Error>> {
 
 Identity migrations are tracked separately in `_sqlx_identity_migrations`, rather than `_sqlx_migrations`. Use either `migrate` or the exported files on a database, not both.
 
-To upgrade an existing database, follow [docs/upgrading.md](docs/upgrading.md). Stop every old instance first.
+To upgrade an existing database, follow [the upgrade guide](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/upgrading.md). Stop every old instance first.
 
 For an in-memory SQLite database, keep one connection open, because each connection gets a database of its own:
 
@@ -100,7 +102,7 @@ async fn in_memory() -> Result<sqlx::SqlitePool, sqlx::Error> {
 
 ## Quick start
 
-Register, sign in, call a protected route and sign out. For a complete program with password change, password reset and an administrators' route, see [`examples/axum_auth.rs`](examples/axum_auth.rs), which a test runs from start to end.
+Register, sign in, call a protected route and sign out. For a complete program with password change, password reset and an administrators' route, see [`examples/axum_auth.rs`](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/examples/axum_auth.rs), which a test runs from start to end.
 
 ```rust,no_run
 use axum::extract::State;
@@ -109,7 +111,7 @@ use axum::middleware::from_fn_with_state;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
-use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::SqlUserAccountStore;
 use axum_identity::web::auth::{AuthenticatedUser, BearerToken, authenticate};
 use axum_identity::{
     Argon2PasswordHasher, IdentityError, IdentityOptions, SignInManager, SignInResult,
@@ -256,7 +258,7 @@ Some changes need a **fresh proof**: the user has signed in, or called `confirm_
 To change the email address, let the user prove the new one first. Until then, the old address stays the one that can reset the password:
 
 ```rust
-use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::SqlUserAccountStore;
 use axum_identity::{IdentityError, SecretToken, SignInManager};
 
 type SignIn = SignInManager<String, SqlUserAccountStore<sqlx::Sqlite, String>>;
@@ -320,14 +322,14 @@ fn protect<M: SessionAuthenticator>(routes: Router, sign_in: M) -> Router {
 - Requests that are not a plain `GET`, `HEAD` or `OPTIONS` need an `Origin` or `Sec-Fetch-Site` header, which browsers send. For other clients without a `Bearer` token, there is `allow_clients_without_origin`. Such a request cannot get a session cookie, but it can get other cookies that you set.
 - Run middleware that changes the method of a request (`_method`) before this layer, or not at all, and never allow the `Authorization` header in CORS for origins that you do not trust.
 
-[`examples/browser_app.rs`](examples/browser_app.rs) is a small application with a page: `cargo run --example browser_app --features mfa`.
+[`examples/browser_app.rs`](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/examples/browser_app.rs) is a small application with a page: `cargo run --example browser_app --features mfa`.
 
 ### Two-factor sign-in
 
 With the feature `mfa`, users can add an authenticator app (TOTP). They also get ten recovery codes, in case they lose it. Create one `TwoFactorManager` when the application starts:
 
 ```rust
-use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::SqlUserAccountStore;
 use axum_identity::{IdentityError, SecondFactor, SecretKeyError, SecretKeys, SecretToken};
 use axum_identity::{SignInManager, SignInResult, TwoFactorManager};
 
@@ -399,7 +401,7 @@ async fn code(
 | Middleware `limit_address` | One address | A layer around the route |
 | `ActionLimits::acquire_account` | An account, and an account from one address | In the handler, **before** `authenticate` |
 
-`ActionLimits::suggested(LimitedAction::SignIn)` has values to start with. Create one limiter when the application starts and clone it: a new one in each request counts nothing. The [documentation of `web::limit`](src/web/limit.rs) shows the set-up. Serve the application with `into_make_service_with_connect_info::<SocketAddr>()`, and list your proxies in `TrustedProxies`. Each has to add the caller's address to `X-Forwarded-For` or replace the header. Without the first, every request gets 500, and without the second, all users behind the proxy share one limit.
+`ActionLimits::suggested(LimitedAction::SignIn)` has values to start with. Create one limiter when the application starts and clone it: a new one in each request counts nothing. The [documentation of `web::limit`](https://docs.rs/axum-identity/0.1.0-rc.1/axum_identity/web/limit/) shows the set-up. Serve the application with `into_make_service_with_connect_info::<SocketAddr>()`, and list your proxies in `TrustedProxies`. Each has to add the caller's address to `X-Forwarded-For` or replace the header. Without the first, every request gets 500, and without the second, all users behind the proxy share one limit.
 
 For password and email changes, use `acquire_account` in the handler, after `AuthenticatedUser`: with the ID of the session for the password, so that a thief with a stolen session cannot use up the owner's attempts, and with the ID of the user for the address. The limit by address adds up everyone in an office or mobile network. If you want it too, put `limit_address` **inside** `authenticate_with`: for these two actions it answers 401 to requests without a session and counts only the others.
 
@@ -410,7 +412,7 @@ A limit does not replace lockout: it is forgotten at a restart. For several inst
 `IdentityManager::generate_password_reset_token(&user)` returns a random token that works once, for that user, within `token.password_reset_lifetime_secs` (1 hour). Changing the password, user name, email address, phone number or two-factor setting makes it useless, and so does an administrator's lockout. Only its hash is stored.
 
 ```rust
-use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::SqlUserAccountStore;
 use axum_identity::{IdentityError, IdentityManager, TIdentityManager};
 
 type Users = IdentityManager<String, SqlUserAccountStore<sqlx::Sqlite, String>>;
@@ -448,7 +450,7 @@ Expired tokens and sessions are refused, but their rows stay until you call `Ide
 ### Confirming an email address or phone number
 
 ```rust
-use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
+use axum_identity::SqlUserAccountStore;
 use axum_identity::{IdentityError, IdentityManager, TIdentityManager, UserAccount};
 
 type Users = IdentityManager<String, SqlUserAccountStore<sqlx::Sqlite, String>>;
@@ -501,9 +503,9 @@ Every setting has a default. Read from a file, a key that does not exist is an e
 | `require_uppercase`        | `false` |
 | `require_non_alphanumeric` | `false` |
 
-For new passwords only, wherever one is set. Signing in never applies them. Lengths count characters. [Why these values](docs/security-model.md#sec-8-password-policy-gaps-fixed).
+For new passwords only, wherever one is set. Signing in never applies them. Lengths count characters. [Why these values](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md#sec-8-password-policy-gaps-fixed).
 
-Common passwords are not blocked by themselves. Add a check with `with_password_validator`, which takes a `PasswordValidator` and applies in addition to the options. Call it again for another one: all apply. **A check belongs to one manager and its clones.** Use one `SignInManager` and its `identity_manager()`, or make it with `SignInManager::from_identity_manager`. Of two managers made separately, one would not have the check.
+A password that is the user name or email address, in upper or lower case, is refused as well. Common passwords are not blocked by themselves. Add a check with `with_password_validator`, which takes a `PasswordValidator` and applies in addition to the options. Call it again for another one: all apply. A check that needs to know the user implements `validate_for`. **A check belongs to one manager and its clones.** Use one `SignInManager` and its `identity_manager()`, or make it with `SignInManager::from_identity_manager`. Of two managers made separately, one would not have the check.
 
 ### `LockoutOptions`
 
@@ -580,7 +582,7 @@ The following ASP.NET-style options are **Planned**:
 | `confirm_email_without_proof` / `confirm_phone_number_without_proof` | `async fn confirm_*_without_proof(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>` | For administrators and imports only |
 | `disable_two_factor_without_proof` | `async fn disable_two_factor_without_proof(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>` | For administrators: turns two-factor off and ends all sessions |
 | `delete_expired_tokens` | `async fn delete_expired_tokens() -> Result<u64, IdentityError<E>>` | Deletes rows of expired tokens and sessions |
-| `renormalize_users` | `async fn renormalize_users() -> Result<RenormalizedUsers<TId>, IdentityError<E>>` | Run [once after an upgrade](docs/upgrading.md#names-and-email-addresses) |
+| `renormalize_users` | `async fn renormalize_users() -> Result<RenormalizedUsers<TId>, IdentityError<E>>` | Run [once after an upgrade](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/upgrading.md#names-and-email-addresses) |
 
 The `_async` methods hash on blocking threads, within `HashingOptions::max_concurrent`.
 
@@ -590,14 +592,11 @@ The methods that take or return a token, and `delete_expired_tokens`, need a sto
 
 | Method                                          | Signature                                                                                         | Description                                                |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------- |
-| `verify_password`                               | `fn verify_password(password, hash) -> Result<PasswordVerificationResult, IdentityError<E>>` | Deprecated: blocks the thread. Use `verify_password_async` |
 | `validate_password`                             | `fn validate_password(password) -> Result<(), IdentityError<E>>`                                  | Applies password policy                                    |
 | `validate_user_name`                            | `fn validate_user_name(name) -> Result<(), IdentityError<E>>`                                     | Applies username policy                                    |
 | `validate_email`                                | `fn validate_email(email) -> Result<(), IdentityError<E>>`                                        | Performs basic email validation                            |
 | `normalize_user_name` / `normalize_email`       | `fn normalize...(&self, value: &str) -> String`                                                   | Trims and uppercases. Letters outside ASCII never become ASCII |
-| `hash_password` | `fn hash_password(password) -> Result<String, IdentityError<E>>` | Deprecated: blocks the thread. Use `hash_password_async` |
 | `create`                                        | `async fn create(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`                | Creates and validates a user                               |
-| `check_password` | `fn check_password(&UserAccount<TId>, password) -> Result<bool, IdentityError<E>>` | Deprecated: blocks the thread. Use `check_password_async` |
 | `change_password`                               | `async fn change_password(&mut UserAccount<TId>, current, new) -> Result<(), IdentityError<E>>`   | Changes an existing password. Counts no failures and asks for no second factor: in a session, use `SignInManager::change_password` |
 | `set_password`                                  | `async fn set_password(&mut UserAccount<TId>, password) -> Result<(), IdentityError<E>>`          | Replaces or adds a password                                |
 | `remove_password`                               | `async fn remove_password(&mut UserAccount<TId>) -> Result<(), IdentityError<E>>`                 | Removes the password and updates security state            |
@@ -669,7 +668,7 @@ Planned: external login sign-in.
 
 `Success`, `NotAllowed`, `LockedOut`, `RequiresTwoFactor`, and `InvalidCredentials`.
 
-`authenticate` and `password_sign_in` return `InvalidCredentials` for an unknown user, a wrong password and a locked account, after one hash and the same database statements, so that a stranger cannot tell who has an account. Hashes from an import or with older settings still take a different time: see [the security model](docs/security-model.md#sec-3-sign-in-revealed-which-users-exist-fixed). `NotAllowed` comes only after the right password. Only `sign_in` returns `LockedOut`.
+`authenticate` and `password_sign_in` return `InvalidCredentials` for an unknown user, a wrong password and a locked account, after one hash and the same database statements, so that a stranger cannot tell who has an account. Hashes from an import or with older settings still take a different time: see [the security model](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md#sec-3-sign-in-revealed-which-users-exist-fixed). `NotAllowed` comes only after the right password. Only `sign_in` returns `LockedOut`.
 
 `SignInAttempt::failure` has the real reason, as a `SignInFailure`: `UnknownUser`, `WrongPassword`, `DamagedHash`, `LockedOut` or `NotAllowed`. Log it, but never show it to the caller.
 
@@ -955,25 +954,29 @@ Role claims and ASP.NET EF-style `AspNet*` table names are not implemented.
 
 ## Security notes
 
+Found a vulnerability? Please report it privately: see the [security policy](https://github.com/meccar/axum-identity/blob/develop/SECURITY.md).
+
 - Passwords are hashed using `Argon2PasswordHasher` by default.
 - With the feature `bcrypt`, existing bcrypt hashes verify, and a successful sign-in replaces them with Argon2id. Hashes of passwords over 72 bytes or with a zero byte stay. **Without the feature, users with such a hash cannot sign in.**
-- Configure Argon2id through `Argon2Options`, and bcrypt with `BcryptPasswordHasher::new(cost)`. Settings outside [safe limits](docs/security-model.md#sec-18-weak-or-ignored-hashing-settings-fixed) are refused. A stored hash is replaced at sign-in if it is weaker than the configured settings.
+- Configure Argon2id through `Argon2Options`, and bcrypt with `BcryptPasswordHasher::new(cost)`. Settings outside [safe limits](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md#sec-18-weak-or-ignored-hashing-settings-fixed) are refused. A stored hash is replaced at sign-in if it is weaker than the configured settings.
 - Hashing runs on blocking threads, a limited number at a time: see [`HashingOptions`](#hashingoptions).
 - Never log plaintext passwords or password hashes.
-- Lockout is on for users created with `IdentityManager::create`: 5 failures lock the account for 5 minutes. Anyone who knows a user name can cause this, so also limit sign-ins by IP address. See [the security model](docs/security-model.md) for the trade-off.
+- Lockout is on for users created with `IdentityManager::create`: 5 failures lock the account for 5 minutes. Anyone who knows a user name can cause this, so also limit sign-ins by IP address. See [the security model](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md) for the trade-off.
 - Session tokens are as good as a password until they expire: use TLS, and keep them out of logs and URLs.
 - Nothing is limited until you set it up. Limit sign-in, registration, confirmation and password reset with [rate limits](#rate-limits).
-- What the crate does by itself, and what it leaves to you, is listed in [the security model](docs/security-model.md#scope).
+- **Put a limit on requests in front of the application**, for example in the proxy. About 2,000 requests a second that are dropped half way, without an account, take all database connections, and nothing in the crate prevents that.
+- Someone who tries many times may learn from the time of a refused sign-in whether a user exists: a wrong password takes 0.6 to 3 ms longer than an unknown name, and the fifth one locks the account. Lockout and rate limits bound it.
+- What the crate does by itself, and what it leaves to you, is listed in [the security model](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md#scope).
 - `SignInOptions` can require a confirmed email address or phone number. Confirming one needs [a token](#confirming-an-email-address-or-phone-number).
 
 ## Performance
 
 - **Password hashing decides how many users can sign in.** One hash with the default settings takes about 15 ms of a core and 19 MiB, on purpose. Do not weaken it for speed; limit how much of it runs with [`HashingOptions`](#hashingoptions).
 - **A request with a session costs one SQL statement**, which reads the session, the user, the roles and the claims anew. Nothing is cached, so a revoked session or role stops working at once. An idle limit adds a write now and then.
-- **The pool is yours.** SQLx opens at most 10 connections unless told otherwise, and asks each one whether it still works before it is used. That is a round trip more. **On MySQL it needs [one more setting](docs/database-design.md#db-18-on-mysql-a-cancelled-request-left-its-transaction-open-fixed-was-high) for your own statements and transactions**, or a client that hangs up can leave one of yours open. The crate guards its own.
+- **The pool is yours.** SQLx opens at most 10 connections unless told otherwise, and asks each one whether it still works before it is used. That is a round trip more. **On MySQL it needs [one more setting](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/database-design.md#db-18-on-mysql-a-cancelled-request-left-its-transaction-open-fixed-was-high) for your own statements and transactions**, or a client that hangs up can leave one of yours open. The crate guards its own.
 - **SQLite:** switch on WAL (`SqliteConnectOptions::journal_mode`). Session creation was 4 to 5 times as fast.
 
-Measurements, how to repeat them, and advice for the pool, Tokio and Axum: [docs/performance-benchmarks.md](docs/performance-benchmarks.md).
+Measurements, how to repeat them, and advice for the pool, Tokio and Axum: [benchmarks](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/performance-benchmarks.md).
 
 ## Roadmap
 
@@ -1024,4 +1027,4 @@ cargo check --no-default-features --features mysql
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/LICENSE-MIT) or [Apache-2.0](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/LICENSE-APACHE), at your option.

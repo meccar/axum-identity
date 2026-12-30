@@ -451,10 +451,8 @@ async fn an_upsert_can_use_each_unique_column() {
 	let mut admin = Role::<String>::create("admin");
 	roles.create(&admin).await.unwrap();
 	admin.name = Some("Admin".into());
-	let batch = [Role {
-		id: "ignored".into(),
-		..admin.clone()
-	}];
+	let mut batch = [admin.clone()];
+	batch[0].id = "ignored".into();
 	let by = ["normalized_name"];
 	assert_eq!(roles.bulk_upsert(&batch, &by).await.unwrap(), 1);
 	assert_eq!(roles.find_by_id(&admin.id).await.unwrap(), Some(admin));

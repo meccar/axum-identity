@@ -10,6 +10,7 @@ use crate::core::abstractions::repository::Entity;
 /// `Repository::update` or `bulk_upsert` therefore hands that identity to the other user. To link,
 /// use `UserLoginManager::add_login`, which refuses an identity that is already linked.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
+#[non_exhaustive]
 pub struct UserLogin<TId> {
 	pub login_provider: String,
 	pub provider_key: String,

@@ -29,6 +29,8 @@ pub enum SignInResult {
 	InvalidCredentials,
 }
 
+/// Checks passwords at sign-in. Prefer [`SignInManager::authenticate`](crate::SignInManager::authenticate),
+/// which also returns the user to start a session for.
 pub trait TSignInManager<TId: IdentityId>: Send + Sync {
 	type Error: Error + Send + Sync + 'static;
 

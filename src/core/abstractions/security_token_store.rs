@@ -122,6 +122,7 @@ impl<TId: fmt::Debug> fmt::Debug for PasswordReset<'_, TId> {
 
 /// What a confirmation token is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Contact {
 	Email,
 	Phone,
@@ -139,6 +140,7 @@ impl Contact {
 }
 
 /// What to check and write for [`SecurityTokenStore::confirm_contact`].
+#[non_exhaustive]
 pub struct ContactConfirmation<'a, TId> {
 	pub contact: Contact,
 	/// The email address or phone number as stored for the user.
@@ -149,6 +151,23 @@ pub struct ContactConfirmation<'a, TId> {
 	pub now: i64,
 	/// The new one, so that older copies of the user cannot be saved over the confirmation.
 	pub concurrency_stamp: &'a str,
+}
+
+impl<'a, TId> ContactConfirmation<'a, TId> {
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(contact: Contact, user_id: &'a TId, now: i64) -> Self {
+		Self {
+			contact,
+			address: "",
+			token_hash: "",
+			user_id,
+			security_stamp: "",
+			now,
+			concurrency_stamp: "",
+		}
+	}
 }
 
 impl<TId: fmt::Debug> fmt::Debug for ContactConfirmation<'_, TId> {

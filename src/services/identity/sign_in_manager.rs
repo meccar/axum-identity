@@ -98,6 +98,9 @@ impl<TId> SignInAttempt<TId> {
 	}
 }
 
+/// Signs users in, and starts, checks and ends their sessions.
+///
+/// Create one when the application starts, and clone it: clones share the limit on hashing.
 #[derive(Debug, Clone)]
 pub struct SignInManager<TId: IdentityId, TStore, H = Argon2PasswordHasher> {
 	manager: IdentityManager<TId, TStore, H>,
@@ -665,7 +668,8 @@ where
 		if session.user.two_factor_enabled {
 			self.require_fresh_proof(&session)?;
 		}
-		self.manager.validate_password(new_password)?;
+		self.manager
+			.validate_password_of(&session.user, new_password)?;
 		let checked = self
 			.check_password_of(session, &old_token_hash, current_password)
 			.await?;
@@ -757,11 +761,11 @@ where
 	/// this session. Every other session and pending token of the user stops working, and the address is
 	/// unconfirmed.
 	///
-	/// Prefer [`Self::generate_email_change_token`] and [`Self::confirm_email_change`], which keep the
-	/// old address until the new one is proved. Here, nothing stops a user from entering an address of
-	/// someone else, and one that is mistyped can reset the password. So this refuses if
-	/// `SignInOptions::require_confirmed_email` is on: whoever is signed in could otherwise have an
-	/// address that nobody has proved.
+	/// **Nobody has proved the new address.** Use [`Self::generate_email_change_token`] and
+	/// [`Self::confirm_email_change`] instead, which keep the old one until then. Here, nothing stops
+	/// a user from entering an address of someone else, and one that is mistyped can reset the
+	/// password. So this refuses if `SignInOptions::require_confirmed_email` is on: whoever is signed
+	/// in could otherwise have an address that nobody has proved.
 	///
 	/// Whoever has the address can reset the password, so this needs a fresh proof of identity: see
 	/// [`Self::find_recently_authenticated_user`]. The session keeps everything else that it says.

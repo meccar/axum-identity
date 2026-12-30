@@ -27,7 +27,9 @@ pub fn normalize_role_name(name: &str) -> String {
 	normalize(name)
 }
 
+/// A role, such as `admin`. Names are compared without regard to case.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, FromRow)]
+#[non_exhaustive]
 pub struct Role<TId> {
 	pub id: TId,
 	pub name: Option<String>,

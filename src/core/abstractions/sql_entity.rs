@@ -33,6 +33,7 @@ impl TextLimit {
 /// A column that holds text, its value and its limit.
 pub type TextColumn<'a> = (&'static str, Option<Cow<'a, str>>, TextLimit);
 
+/// Maps an entity to its table.
 pub trait SqlEntity<DB: Dialect>: Entity + Send + Sync + Unpin + 'static {
 	const TABLE: &'static str;
 	/// The primary key, when it is a single column.

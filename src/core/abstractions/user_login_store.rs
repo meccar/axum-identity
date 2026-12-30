@@ -2,6 +2,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 use crate::core::entities::UserLogin;
 
+/// Stores the external logins of users.
 pub trait UserLoginStore<TId: IdentityId>: Repository<UserLogin<TId>> {
 	fn add_login(
 		&self,

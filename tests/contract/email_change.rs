@@ -495,29 +495,21 @@ async fn the_store_checks_the_token_in_the_same_step() {
 	let bobs_confirmation = hash(&bob, "email-change").await;
 	let store = Users::new(db.pool.clone());
 	let stamp = alice.security_stamp.clone().unwrap();
-	let change = || SessionEmailChange {
-		user_id: &alice.id,
-		old_security_stamp: &stamp,
-		old_token_hash: &of_session,
-		now: 0,
-		new_token_hash: "new",
-		email: NEW,
-		normalized_email: "NEW@EXAMPLE.COM",
-		security_stamp: "s",
-		concurrency_stamp: "c",
+	let change = || {
+		let mut change = SessionEmailChange::new(&alice.id, 0);
+		change.old_security_stamp = &stamp;
+		change.old_token_hash = &of_session;
+		change.new_token_hash = "new";
+		change.email = NEW;
+		change.normalized_email = "NEW@EXAMPLE.COM";
+		change.security_stamp = "s";
+		change.concurrency_stamp = "c";
+		change
 	};
-	let wrong_stamp = SessionEmailChange {
-		old_security_stamp: "x",
-		..change()
-	};
-	let wrong_session = SessionEmailChange {
-		old_token_hash: "x",
-		..change()
-	};
-	let too_late = SessionEmailChange {
-		now: i64::MAX,
-		..change()
-	};
+	let (mut wrong_stamp, mut wrong_session, mut too_late) = (change(), change(), change());
+	wrong_stamp.old_security_stamp = "x";
+	wrong_session.old_token_hash = "x";
+	too_late.now = i64::MAX;
 	for (change, confirmation, asked_in) in [
 		(change(), "unknown", asked_in.as_str()),
 		(change(), &of_session, &asked_in),
@@ -540,7 +532,8 @@ async fn the_store_checks_the_token_in_the_same_step() {
 	              WHERE purpose = 'email-change'";
 	run(&db, expire).await;
 	let now = i64::try_from(std::time::UNIX_EPOCH.elapsed().unwrap().as_secs()).unwrap();
-	let late = SessionEmailChange { now, ..change() };
+	let mut late = change();
+	late.now = now;
 	let changed = store
 		.confirm_email_in_session(late, &confirmation, &asked_in)
 		.await;

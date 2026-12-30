@@ -4,6 +4,7 @@ use crate::core::abstractions::user_token_manager::TUserTokenManager;
 use crate::core::abstractions::user_token_store::UserTokenStore;
 use crate::core::entities::UserToken;
 
+/// Stores tokens of other services for a user, as given and **not encrypted**. Not for sessions.
 #[derive(Debug, Clone)]
 pub struct UserTokenManager<TId: IdentityId, TStore> {
 	store: TStore,

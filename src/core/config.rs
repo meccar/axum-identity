@@ -158,6 +158,7 @@ impl Default for PasswordOptions {
 	}
 }
 
+/// When failed sign-ins lock an account, and for how long.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -184,6 +185,7 @@ impl Default for LockoutOptions {
 	}
 }
 
+/// What user names may look like.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]
@@ -200,6 +202,7 @@ impl Default for UserOptions {
 	}
 }
 
+/// What a user needs to sign in, apart from the password.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default, deny_unknown_fields)]
 #[non_exhaustive]

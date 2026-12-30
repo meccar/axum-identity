@@ -1,11 +1,13 @@
 name: Rust CI
 
+# Not on a push: `make hooks` runs quick checks before it, on your own machine. A pull request runs
+# fewer tests. **Before a release, start this by hand on exactly the commit that is released**: only
+# that runs everything.
 on:
-  push:
-    branches: [master, develop]
   pull_request:
     branches: [master, develop]
   workflow_dispatch:
+  # Only for what can break without a change here: new dependencies and new advisories
   schedule:
     - cron: "0 6 * * 1"
 
@@ -13,15 +15,21 @@ permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
+  # With the event, so that a run started by hand does not cancel the weekly one.
+  group: ci-${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
+  # The makefile passes this to cargo: test exactly the versions in Cargo.lock.
+  CARGO_FLAGS: --locked
+  # Backtraces keep their line numbers. Less to compile, link and cache.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
   quality:
     name: Code Quality
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -34,10 +42,22 @@ jobs:
       - run: make format-check
       - run: make lint
       - run: make check
+      - run: make doc
 
   databases:
-    name: Tests on every database
+    name: Tests on every database (${{ matrix.subject }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Users get newer dependencies than Cargo.lock has. A new version of one must not make a
+        # pull request fail, so those are tried every week and when started by hand. The package
+        # is tested only when started by hand.
+        subject: >-
+          ${{ fromJSON(
+          github.event_name == 'schedule' && '["newest dependencies"]' ||
+          github.event_name == 'workflow_dispatch' && '["repository", "package", "newest dependencies"]' ||
+          '["repository"]') }}
     services:
       postgres:
         image: postgres:17
@@ -62,10 +82,20 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-      - run: make test-databases
+        with:
+          key: ${{ matrix.subject }}
+      - if: matrix.subject == 'newest dependencies'
+        run: cargo update
+      - if: matrix.subject == 'package'
+        run: make test-package
+      - if: matrix.subject != 'package' && github.event_name == 'pull_request'
+        run: make test-databases TEST_SETS="sqlite postgres mysql"
+      - if: matrix.subject != 'package' && github.event_name != 'pull_request'
+        run: make test-databases
 
   msrv:
     name: Minimum Rust version
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     env:
       # Takes precedence over rust-toolchain.toml. Keep equal to rust-version in Cargo.toml.

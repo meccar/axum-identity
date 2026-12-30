@@ -2,6 +2,7 @@ use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::repository::Repository;
 use crate::core::entities::UserToken;
 
+/// Stores tokens of other services for users.
 pub trait UserTokenStore<TId: IdentityId>: Repository<UserToken<TId>> {
 	/// Stores the token, or replaces the value of the one this user already has for the same
 	/// provider and name. Must be atomic: of simultaneous calls, one value wins.

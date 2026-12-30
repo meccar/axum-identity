@@ -5,6 +5,7 @@ use crate::core::abstractions::user_role_store::UserRoleStore;
 use crate::core::entities::UserRole;
 use std::marker::PhantomData;
 
+/// Gives roles to users, and takes them away.
 #[derive(Debug, Clone)]
 pub struct UserRoleManager<TId: IdentityId, TStore> {
 	store: TStore,

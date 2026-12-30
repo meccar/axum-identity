@@ -138,6 +138,7 @@ pub const MAX_LISTED_SESSIONS: usize = 1000;
 
 /// A session to store. Times are seconds since the Unix epoch.
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct NewSession<'a, TId> {
 	pub token_hash: &'a str,
 	pub user_id: &'a TId,
@@ -150,6 +151,27 @@ pub struct NewSession<'a, TId> {
 	pub auth_methods: Option<&'a str>,
 	/// `None` for a session without an idle limit.
 	pub idle_expires_at: Option<i64>,
+}
+
+impl<'a, TId> NewSession<'a, TId> {
+	/// A session without an idle limit, about which nothing else is known.
+	///
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, created_at: i64, expires_at: i64) -> Self {
+		Self {
+			token_hash: "",
+			user_id,
+			security_stamp: "",
+			session_id: "",
+			created_at,
+			expires_at,
+			authenticated_at: None,
+			auth_methods: None,
+			idle_expires_at: None,
+		}
+	}
 }
 
 impl<TId: fmt::Debug> fmt::Debug for NewSession<'_, TId> {
@@ -198,6 +220,7 @@ impl<TId> StoredSession<TId> {
 
 /// How to move an idle limit, for [`SessionStore::extend_session`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct IdleExtension {
 	pub now: i64,
 	pub idle_expires_at: i64,
@@ -205,8 +228,21 @@ pub struct IdleExtension {
 	pub only_before: i64,
 }
 
+impl IdleExtension {
+	/// Moves every earlier limit. Set `only_before` to write less often.
+	#[must_use]
+	pub fn new(now: i64, idle_expires_at: i64) -> Self {
+		Self {
+			now,
+			idle_expires_at,
+			only_before: idle_expires_at,
+		}
+	}
+}
+
 /// A fresh proof of identity, for [`SessionStore::renew_session`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct SessionRenewal<'a, TId> {
 	pub user_id: &'a TId,
 	pub security_stamp: &'a str,
@@ -214,6 +250,22 @@ pub struct SessionRenewal<'a, TId> {
 	pub new_token_hash: &'a str,
 	pub now: i64,
 	pub auth_methods: Option<&'a str>,
+}
+
+impl<'a, TId> SessionRenewal<'a, TId> {
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64) -> Self {
+		Self {
+			user_id,
+			security_stamp: "",
+			old_token_hash: "",
+			new_token_hash: "",
+			now,
+			auth_methods: None,
+		}
+	}
 }
 
 impl<TId: fmt::Debug> fmt::Debug for SessionRenewal<'_, TId> {
@@ -228,6 +280,7 @@ impl<TId: fmt::Debug> fmt::Debug for SessionRenewal<'_, TId> {
 
 /// What to check and write for [`SessionStore::change_password_in_session`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct SessionPasswordChange<'a, TId> {
 	pub user_id: &'a TId,
 	pub old_security_stamp: &'a str,
@@ -237,6 +290,24 @@ pub struct SessionPasswordChange<'a, TId> {
 	pub password_hash: &'a str,
 	pub security_stamp: &'a str,
 	pub concurrency_stamp: &'a str,
+}
+
+impl<'a, TId> SessionPasswordChange<'a, TId> {
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64) -> Self {
+		Self {
+			user_id,
+			old_security_stamp: "",
+			old_token_hash: "",
+			now,
+			new_token_hash: "",
+			password_hash: "",
+			security_stamp: "",
+			concurrency_stamp: "",
+		}
+	}
 }
 
 impl<TId: fmt::Debug> fmt::Debug for SessionPasswordChange<'_, TId> {
@@ -251,6 +322,7 @@ impl<TId: fmt::Debug> fmt::Debug for SessionPasswordChange<'_, TId> {
 /// What to check and write for [`SessionStore::change_email_in_session`] and
 /// [`SessionStore::confirm_email_in_session`].
 #[derive(Clone, Copy)]
+#[non_exhaustive]
 pub struct SessionEmailChange<'a, TId> {
 	pub user_id: &'a TId,
 	pub old_security_stamp: &'a str,
@@ -261,6 +333,25 @@ pub struct SessionEmailChange<'a, TId> {
 	pub normalized_email: &'a str,
 	pub security_stamp: &'a str,
 	pub concurrency_stamp: &'a str,
+}
+
+impl<'a, TId> SessionEmailChange<'a, TId> {
+	/// The other texts are empty. Set all of them: an empty old value matches nothing, but an empty
+	/// new one would be stored.
+	#[must_use]
+	pub fn new(user_id: &'a TId, now: i64) -> Self {
+		Self {
+			user_id,
+			old_security_stamp: "",
+			old_token_hash: "",
+			now,
+			new_token_hash: "",
+			email: "",
+			normalized_email: "",
+			security_stamp: "",
+			concurrency_stamp: "",
+		}
+	}
 }
 
 impl<TId: fmt::Debug> fmt::Debug for SessionEmailChange<'_, TId> {

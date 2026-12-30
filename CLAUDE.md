@@ -1,13 +1,16 @@
 # axum-identity
 
-Rust library crate modelled on ASP.NET Core Identity: users, roles, claims, external logins, tokens, password policy and lockout over SQLx (SQLite, PostgreSQL, MySQL). Version 0.1.0, unstable API. Sessions are opaque bearer tokens; the `web` feature adds Axum middleware, extractors and error responses, and `mfa` two-factor sign-in (TOTP, recovery codes). Browsers get them in a cookie, with the origin of each request checked.
+Rust library crate modelled on ASP.NET Core Identity: users, roles, claims, external logins, tokens, password policy and lockout over SQLx (SQLite, PostgreSQL, MySQL). Version 0.1.0-rc.1, unstable API. Sessions are opaque bearer tokens; the `web` feature adds Axum middleware, extractors and error responses, and `mfa` two-factor sign-in (TOTP, recovery codes). Browsers get them in a cookie, with the origin of each request checked.
 
 ## Commands
 
 ```bash
-make verify        # format-check + lint + check + test: the gate CI runs
+make verify        # format-check + lint + check + doc + test
+make verify-databases  # every test on every backend and feature set, with PostgreSQL and MySQL in Docker
+make quick         # format, Clippy, SQLite tests: `make hooks` runs it before each push
 make format        # cargo fmt --all
 make audit         # cargo audit
+make test-package  # tests the packed crate outside the repository; needs both database URLs
 ```
 
 PostgreSQL and MySQL tests **pass without running** (they print `NOT RUN`) unless their URL is set. After touching stores, helpers, migrations or `cfg` gates, run every backend. Tests create and drop their own databases, so use a disposable server:
@@ -15,6 +18,8 @@ PostgreSQL and MySQL tests **pass without running** (they print `NOT RUN`) unles
 ```bash
 TEST_POSTGRES_URL=postgres://... TEST_MYSQL_URL=mysql://... make test-databases
 ```
+
+CI runs for pull requests, weekly, and when started by hand, **not on a push**. A pull request tests each backend alone, not every feature set, and not the package. **A release needs a full run started by hand on exactly the commit that is released.**
 
 ## Layout
 
@@ -60,7 +65,8 @@ TEST_POSTGRES_URL=postgres://... TEST_MYSQL_URL=mysql://... make test-databases
 - A request with a session costs one statement (`find_authorized_session`), and nothing is cached: `tests/statements.rs`. Keep its conditions the same as those of `find_session`.
 - In a join, bind texts with `push_value`: otherwise SQLite prepares the statement again each time, behind a lock of the whole process.
 - Delete tokens by `token_hash`. On MySQL, a condition on another column also locks live tokens, and deadlocks.
-- Rules for passwords belong in `validate_password`, for new passwords only, never in sign-in. A hasher that cannot take some input says so in `check_input`, and `imitate` has to cope with it, or it tells who exists. A stored hash it cannot read is an error, never `Failed`; only `verify_or_pretend` hides it, and makes up for the time.
+- Entities and the types that a store receives are `#[non_exhaustive]`: a new field needs a value in `new`, and that value has to match nothing.
+- Rules for passwords belong in `validate_password_for`, for new passwords only, never in sign-in. `validate_password_of` tells whether a user name was guessed, so check the token or session first. A hasher that cannot take some input says so in `check_input`, and `imitate` has to cope with it, or it tells who exists. A stored hash it cannot read is an error, never `Failed`; only `verify_or_pretend` hides it, and makes up for the time.
 - `SuccessRehashNeeded` only if the new hash is stronger. Tests use `FastHasher` from `tests/common`, because `Argon2PasswordHasher::new` refuses weak settings.
 - Cookies work only through `authenticate_with`, which checks the origin **before** the session, signed in or not. Only the scheme `Bearer` is exempt. A token in a cookie never bypasses it, and a missing or ambiguous header refuses.
 - A rate limit is asked before looking for a user or hashing, with the name as typed in. No credential may rely on one. Limit what only signed-in users do by user or session ID: strangers at the same address must not be able to use the limit up, so `limit_address` counts only requests with a session there.
@@ -68,6 +74,7 @@ TEST_POSTGRES_URL=postgres://... TEST_MYSQL_URL=mysql://... make test-databases
 - A secret that has to be read back goes through `SecretProtector`, with a context that names its purpose and owner. An error there counts no attempt.
 - On MySQL, an `UPDATE` or `DELETE` that finds no row, or a range, locks the gap, and an insert after it deadlocks between different users. In a transaction, `SELECT` first and then write by the whole key.
 - Never run anything directly on the pool: single statements with `execute_on`, `fetch_*_on`, transactions with `TransactionConnection`. Call its `release` only after a commit, or after dropping a transaction with no statement running: a request can be dropped at any `.await`, and `sqlx-mysql` then leaves its transaction open or loses the connection.
+- A new token changes the primary key of its row, and MySQL then writes every index entry of the row again. In a unique index that locks the gap, and neighbours deadlock: on MySQL, `security_tokens` gets no other unique index.
 - `count_code_attempt` depends on MySQL assigning from left to right: a column is read before it is written.
 - A change that could take over the account needs a fresh proof, checked by the manager (`find_recently_authenticated_user`). With two-factor on, a new password is one. `Policy::recently_authenticated` and the manager share `SessionInfo::is_fresh_proof`.
 - `SignInAttempt::user` and `TwoFactorAttempt::user` are set only for a finished sign-in. `needs_second_factor` and `refused_user` are for everything else.
@@ -77,9 +84,11 @@ TEST_POSTGRES_URL=postgres://... TEST_MYSQL_URL=mysql://... make test-databases
 
 ## Known critical defects
 
-None known, and no high or medium ones in the code. What blocks a release is in `docs/PRODUCTION_RELEASE_DECISION.md`. Red-team findings (RT-*) and their fixes are in `docs/security/red-team`: never edit the report, append to `REMEDIATION_LOG.md`.
+No critical one known. **One high one is open: RT-A10-1**, a stolen session with a recent proof can turn two-factor on and shut the owner out. What blocks a release is in `docs/PRODUCTION_RELEASE_DECISION.md`. Red-team findings (RT-*) and their fixes are in `docs/security/red-team`: never edit the report, append to `REMEDIATION_LOG.md`.
 
 ## Documentation
+
+**`docs/` is kept on the branch `develop` only.** Never merge `master` into `develop`: it deletes the folder there. For a release, delete `docs/` and `PR_DESCRIPTION.md` on a branch made from `develop`, and merge that one into `master`. README, code and tests must not link to `docs/` by a relative path: the README uses full addresses with the tag of the version.
 
 - [docs/architecture.md](docs/architecture.md): layers, request flows, extension points
 - [docs/feature-matrix.md](docs/feature-matrix.md): what exists compared with ASP.NET Core Identity
