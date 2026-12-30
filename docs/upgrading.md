@@ -324,6 +324,7 @@ Code that compiles unchanged can still behave differently:
 | `String` is not the `Entity::Id` of `UserRole`, `UserLogin` or `UserToken` | Custom stores for these take the key types |
 | `SecurityTokenStore` is not implemented for a custom user store | Implement it to use password reset. The rest works without |
 | `SessionStore` is not implemented for a custom user store | Implement it as well to use sessions |
+| `change_email`, `generate_email_change_token` or `begin_enrollment` takes one more argument | Pass the user's **current password** as the new second argument (after the session): `change_email(session, password, email)`, `generate_email_change_token(session, password, email)`, `begin_enrollment(session, password, current)`. A stolen session alone could otherwise take the account over (RT-A10-1). Ask the user for it on the page, as `change_password` already does. The password is counted like `confirm_password`; an account with none answers `PasswordMismatch` |
 | `create_session_after_two_factor` or `set_two_factor_enabled` is not found | See [Two-factor](#two-factor) |
 | `TwoFactorStore` is not implemented for a custom user store | Implement it to use `TwoFactorManager` or `disable_two_factor_without_proof`. The rest works without |
 | `SessionStart` or `StoredSession` cannot be built as a literal | Use `SessionStart::new` and `StoredSession::new` |

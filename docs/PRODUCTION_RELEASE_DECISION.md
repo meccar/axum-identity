@@ -2,7 +2,7 @@
 
 **Decision: PRE-RELEASE CANDIDATE.**
 
-30 December 2026, for `0.1.0-rc.1`. **One high finding is open: [RT-A10-1](#open-findings-and-accepted-risks). `0.1.0-rc.1` must not be published before it is dealt with.** No other critical, high or medium one is known, which does not mean that there is none. It is not "ready for controlled production", because [gates are open](#open-gates).
+30 December 2026, for `0.1.0-rc.1`. **The high finding [RT-A10-1](#rt-a10-1-three-ways-in) is fixed on the local `develop`, but nobody independent has attacked the fix, and CI has not run on it. `0.1.0-rc.1` must not be published before both.** No other critical, high or medium one is known, which does not mean that there is none. It is not "ready for controlled production", because [gates are open](#open-gates).
 
 ## What was verified
 
@@ -10,9 +10,9 @@
 
 | | |
 | --- | --- |
-| Commit | `163f3f1`, and changes that are not committed yet: a test (`tests/contract/cookies.rs`) allows for the time that passes on a slow machine, and CI and the makefile check more (A-09) |
-| Code checksum | `491a1f1c8030c4b1b10f0d1fdae4662fa89856bdb477c7d2d32ada1d2ec7775b`, **with these changes**: sources, tests, examples, migrations, README, build and CI files |
-| CI | All four jobs passed on `163f3f1` on 28 December 2026 ([run](https://github.com/meccar/axum-identity/actions/runs/52249543570)): Linux, Rust 1.94, and every test on the three databases. **Not run yet with these changes**, so the new CI checks have not run on GitHub |
+| Commit | `cb627ea` on the local `develop`, not pushed. It has the fix of RT-A10-1 |
+| Code checksum | `4e7674a5548c5ac282ac62b3702ff72b6d7e0b4e3885a2fac4790bffe141becc`: sources, tests, examples, migrations, README, build and CI files |
+| CI | **Not run on this commit.** All four jobs passed on `4a205e9`, before the fix, on 30 December 2026 ([run for pull request 8](https://github.com/meccar/axum-identity/actions/runs/52680268900)): Linux, Rust 1.94, the documentation, and on the three databases the tests with all features, the defaults, none, and each database alone. A pull request leaves out the other nine feature sets, the package and newer dependencies. **A run started by hand, which has everything, has not taken place** |
 
 **This is not the release commit.** Everything has to pass again on the one that is released (A-11 in the [release plan](RELEASE_PLAN.md)). To compare, run:
 
@@ -22,24 +22,24 @@ git ls-files -co --exclude-standard -- src tests examples migrations Cargo.toml 
 
 ## Results
 
-28 December 2026, macOS on Apple M1. PostgreSQL 17 and MySQL 8.4 were real servers in containers. `REQUIRE_DB_TESTS=1`, so a missing server fails the run. In the last run of each, nothing failed, was ignored, or was "NOT RUN".
+30 December 2026, macOS on Apple M1. PostgreSQL 17 and MySQL 8.4 were real servers in containers. `REQUIRE_DB_TESTS=1`, so a missing server fails the run. In the last run of each, nothing failed, was ignored, or was "NOT RUN".
 
 | Features | Unit | SQLite | PostgreSQL | MySQL | Statement count | Documentation |
 | --- | --- | --- | --- | --- | --- | --- |
-| **All** | 85 | 339 | 323 | 330 | 1 | 25 + 7 that must not compile |
-| Default | 75 | 288 | | | 1 | 10 + 7 |
-| None (before the last migration, which it does not contain) | 52 | | | | | 6 + 7 |
-| Each database alone, and with `web`, `bcrypt` or `mfa` (12 sets) | | | | | | Passed in CI on `163f3f1` |
+| **All** | 85 | 344 | 328 | 335 | 1 | 25 + 7 that must not compile |
+| Default | 75 | 290 | | | 1 | 10 + 7 |
+| None (28 December 2026, before the fix) | 52 | | | | | 6 + 7 |
+| Each database alone, and with `web`, `bcrypt` or `mfa` (12 sets) | | | | | | Passed here on 30 December 2026, with real servers, **before the fix**. Not run since |
 
-The run before had two failures, on PostgreSQL and MySQL, both in the test that was then changed. The machine was overloaded, and the library did not change: [log](security/red-team/REMEDIATION_LOG.md#afterwards). The unit tests with all features ran before that change, which does not touch them.
+After these runs, only comments in the code changed. The documentation, its tests and Clippy ran again afterwards.
 
 | Check | Result |
 | --- | --- |
-| Format; Clippy with `pedantic`, warnings as errors | Passed with all features. All 15 feature sets passed on the code of `ec4d240`; since then only a migration for MySQL and tests changed |
+| Format; Clippy with `pedantic`, warnings as errors | Passed with all feature sets |
 | `cargo doc`, warnings as errors | Passed. docs.rs uses a nightly compiler: **NOT TESTED** |
 | Rust 1.94 | `cargo check` passed, here and in CI. The tests did not run with it |
-| Known vulnerabilities | None, with the list that CI downloaded on 28 December 2026 |
-| `cargo package` | 178 files, and it builds. On 30 December 2026 its tests passed on macOS with all features: 85 unit, 339 SQLite, 323 PostgreSQL, 330 MySQL, 1 statement count, 25 + 7 documentation. **On Linux: NOT TESTED** |
+| Known vulnerabilities | None, with the list that CI downloaded on 30 December 2026 |
+| `cargo package` | 178 files, and it builds. On 30 December 2026, before the fix, its tests passed on macOS with all features and all three databases. **Not run since.** **On Linux: NOT TESTED** |
 | Migrations from an empty and from older schemas, on each database | Passed, part of the tests |
 
 ## Security
@@ -58,7 +58,7 @@ A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) attacked the crate. 
 
 | ID | Severity | What is left |
 | --- | --- | --- |
-| **RT-A10-1** | **High, open, not accepted** | Someone with a stolen session in which the owner entered the password at most 5 minutes ago can turn two-factor on for an account without it, with their own device and **without knowing the password**. That ends the owner's sessions. The owner can no longer sign in or change the password, and a password reset does not help: only an administrator can turn two-factor off. Reproduced on all three databases and through the browser example: [report](security/red-team/A10_REPORT.md) |
+| **RT-A10-1** | **High. Fixed on the local `develop`, not yet closed** | Someone with a stolen session in which the owner had just entered the password could take the account over **without knowing the password**: [three ways in](#rt-a10-1-three-ways-in). An independent attack on the fix is still missing |
 | RT-A10-2 | Low to medium, by reading only, **not reproduced** | In the browser example, a thief with any stolen session can keep ending the owner's new sessions, because listing and ending sessions has no limit |
 | RT-601 | Low | Someone who knows the password can pause the authenticator. The owner then needs a recovery code or a reset by mail to change the password |
 | RT-202 | Low | Without `require_confirmed_email`, `change_email` still changes an address at once |
@@ -68,6 +68,20 @@ A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) attacked the crate. 
 | RT-108 | Informational | Addresses may contain invisible or look-alike characters. A name changed later to what the password already is, is not noticed |
 | No ID | Low | About 2,000 dropped requests a second, without an account, starve the database pool, before and after the fixes. Needs a limit in front of the application |
 | Host duties | | RT-207, 210, 211, 302, 310 to 314, 414: documented, not prevented |
+
+### RT-A10-1: three ways in
+
+What was possible before the fix:
+
+| Way | What the thief gets | State |
+| --- | --- | --- |
+| `begin_enrollment`, `confirm_enrollment` | Two-factor with a device of their own, on an account without it. The owner cannot sign in or change the password, and a reset does not help: only an administrator can turn it off. [Report](security/red-team/A10_REPORT.md) | **Reproduced** on all three databases and through the browser example |
+| `change_email`, with `require_confirmed_email` off | An address of their own on the account, at once. Then a password reset by mail | **Reproduced** on 30 December 2026 on all three databases. A lead by reading until then |
+| `generate_email_change_token`, `confirm_email_change`, with it on | The same, because the thief can open the mail to their own address | **Reproduced**, as above |
+
+In both email attacks the thief signed in with a new password, and the owner's no longer worked. The same calls in a session without a recent sign-in were refused. A host is exposed to these two if it offers a change of the address and a reset by mail. They were run against the library, not through a web application.
+
+**Fixed in `cb627ea`.** All three calls take the current password as well. Five wrong ones end the session. The five new tests pass on every database, and all fail if the check is taken out. The attack through the browser example is refused too. **Not closed yet:** CI has to pass, and someone who did not write the fix has to attack it. The session that wrote it had an agent do so, which found no way in, but that does not count as independent. **Known effects:** the three methods take a new argument, and an account without a password can no longer use them.
 
 ### The timing difference in sign-in
 
@@ -113,7 +127,7 @@ Compared with the state before the security fixes, in alternating runs: **no cle
 
 ## Not tested
 
-- **The packaged crate on Linux.** CI now has a job for it, which also covers PostgreSQL and runs only when CI is started by hand. It has not run yet. The default features and `cargo doc` are in CI too, from the same change.
+- **The packaged crate on Linux.** CI now has a job for it, which also covers PostgreSQL and runs only when CI is started by hand. It has not run yet.
 - **Newer dependencies than those in `Cargo.lock`**, which users get. A weekly CI job is written and has not run yet.
 - **Real authenticator apps.** The codes agree with RFC 6238 and a separate calculation, which is not the same.
 - The changed browser example in a real browser: only its server side was tested. A real proxy.
@@ -129,10 +143,10 @@ It is published as **not for production**, so these are fewer.
 
 | | Gate | Who |
 | --- | --- | --- |
-| 1 | A verified release commit: all checks here and in CI on the same state. CI passed on `163f3f1`, which is not that commit | Agent, then owner |
+| 1 | A verified release commit: all checks here and in CI on the same state. CI passed on `4a205e9`, before the fix | Agent, then owner |
 | 2 | A private way to report a vulnerability. `SECURITY.md` exists, but **GitHub's private reporting was still off on 29 December 2026** | Owner |
 | 3 | The package tested on Linux with all three databases. The CI job is written: it has to pass on GitHub | Owner pushes, and starts CI by hand |
-| 4 | RT-720 and RT-721 attacked by someone who did not fix them. **Done in part on 30 December 2026:** the promise behind RT-720 was broken in another way (RT-A10-1). For RT-721, `revoke_sessions` held in 1,100 races against a password confirmation. Races against an email confirmation, a password change, two-factor and a sign-in were **not** attacked independently | Agent: fix RT-A10-1, then attack again in a new session |
+| 4 | RT-720 and RT-721 attacked by someone who did not fix them. **Done in part on 30 December 2026:** the promise behind RT-720 was broken in another way (RT-A10-1). For RT-721, `revoke_sessions` held in 1,100 races against a password confirmation. Races against an email confirmation, a password change, two-factor and a sign-in were **not** attacked independently | Agent: attack the fix in a new session, with these races and RT-A10-2 |
 
 ### Before "ready for controlled production"
 
@@ -143,7 +157,7 @@ It is published as **not for production**, so these are fewer.
 | 7 | **Review of sign-in, sessions and two-factor by someone from outside.** A review by an AI agent does not close this | Nobody in sight |
 | 8 | Decide again about the timing difference | Owner |
 
-**Closed:** both licence files exist and name the copyright holder, "meccar" (REL-1). `cargo audit` passed in CI on 28 December 2026.
+**Closed:** both licence files exist and name the copyright holder, "meccar" (REL-1). `cargo audit` passed in CI on 30 December 2026.
 
 **After all gates, "ready for controlled production" with profile A can be decided.** "Ready for general release" also needs shared rate limits or a clear restriction to one instance, longer load tests, and experience from profile A.
 

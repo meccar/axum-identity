@@ -15,7 +15,7 @@ TOTP codes from an authenticator app, and recovery codes. **Implemented**, behin
 5. The limits hold for every place that accepts a code, not only sign-in.
 6. The TOTP secret is encrypted, with the key outside the database, and is shown once.
 7. Turning two-factor on, off, or to another device ends all sessions and needs a [fresh proof](session-security-design.md#fresh-proof).
-8. A stolen session alone cannot enrol, replace or remove an authenticator, unless its last proof with a password is at most 5 minutes old. Turning two-factor on or off does not renew that proof.
+8. A stolen session alone cannot enrol, replace or remove an authenticator. Enrolling or replacing takes the **current password, entered again at the call**, on top of a recent sign-in (and, with two-factor already on, a code from the old device); a recent password sign-in is not accepted on its own, because a stolen session is recently signed in without its thief knowing the password (RT-A10-1). The password is counted as `confirm_password` counts it: five wrong ones end the session. Removing an authenticator still takes the factor (`disable`), or an administrator. Turning two-factor on or off does not renew any proof.
 
 ### Why lockout is not enough
 
@@ -29,7 +29,7 @@ A code has 6 digits, and with one step of clock tolerance three codes are valid 
 
 The windows are fixed: a new one starts with the first code after the last has ended, and the count of the one before is kept. Any period of 30 days lies within two of them, so none can hold more than 100. An owner who mistypes 100 times in up to 60 days is affected too.
 
-The attacker must know the password first. That is exactly the case two-factor exists for.
+The attacker must know the password first. That is exactly the case two-factor exists for — and, since RT-A10-1, it holds for enrolment too: the current password is required at the call, so a thief with only a session can neither guess codes here nor turn two-factor on to lock the owner out.
 
 ## Architecture
 

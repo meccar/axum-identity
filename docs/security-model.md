@@ -70,8 +70,8 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Using a code again | The step it belongs to is stored in the statement that accepts it. Older ones are refused |
 | Someone with the password and a stolen session shuts the owner out with a new password | `change_password` needs a fresh proof with the second factor |
 | A stolen session prepares a new device, to confirm it later | What was begun ends with that session, also by `revoke_sessions`, and with every new security stamp. A session without an ID, from an old version, cannot begin |
-| **A stolen session turns two-factor on, with the thief's device** | **Open (RT-A10-1, high).** It takes a proof with the password at most 5 minutes old, but the owner's own sign-in counts as one. The thief needs no password, and a password reset does not undo it. Until this is fixed, ask for the password again right before `begin_enrollment`; after such an attack, an administrator has to call `disable_two_factor_without_proof` |
-| A stolen session turns two-factor off or changes the device | A proof with password (and code, if two-factor is on) at most 5 minutes old, **and** a code in the call. None of these calls renews the proof, so codes alone never keep a session fresh |
+| A stolen session turns two-factor on with the thief's device | `begin_enrollment` takes a fresh proof **and the current password**, counted like in `confirm_password`. A recent sign-in is not enough, because the thief has that too ([RT-A10-1](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in)). An account without a password cannot enroll |
+| A stolen session turns two-factor off or changes the device | A proof with password (and code, if two-factor is on) at most 5 minutes old, **and** a code in the call. Changing the device takes the current password too. None of these calls renews the proof, so codes alone never keep a session fresh |
 | Reading the database | Secrets are encrypted, codes and challenges hashed. A value copied to another user does not decrypt |
 
 **Not covered.** A page that imitates yours and passes password and code on at once: only passkeys prevent that. Whoever has the database **and** the key can compute codes.
@@ -86,7 +86,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | It signs the user in to the attacker's account | The same check, because it covers requests without a session too |
 | A cookie is planted before the sign-in | The sign-in always makes a new token. The `__Host-` prefix keeps siblings from setting one, and two cookies of that name count as none |
 | A script reads the cookie | `HttpOnly`. The script can still act as the user while the page is open |
-| A stolen session changes the address, to reset the password later | `change_email` needs a fresh proof |
+| A stolen session changes the address, to reset the password later | `change_email` and `generate_email_change_token` take a fresh proof **and the current password** (RT-A10-1) |
 
 **Not covered.** A `GET` that changes something. A trusted origin that is itself taken over. `allow_clients_without_origin` lets requests without a session through if they do not say where they come from; they get no session cookie, but any other cookie that the host sets, such as a two-factor challenge.
 
@@ -168,6 +168,8 @@ In the [report of 27 December 2026](security/red-team/RED_TEAM_REPORT.md). Tests
 | RT-721 | Fixed (was low) | `revoke_sessions` could fail with a deadlock on PostgreSQL and MySQL while a session was in use | It tries again by itself |
 | RT-412 | Fixed (was low) | The example of `web::limit` limited nothing | Corrected, and tested |
 | RT-413 | Fixed (was low) | The search for the CSRF token read 2 MiB, whatever the host allowed | A `DefaultBodyLimit` outside `authenticate_with` counts. One on the route itself comes too late |
+| RT-A10-1 | Fixed on `develop` (was high), **not attacked again by anyone independent** | A stolen session with a recent sign-in was enough to turn two-factor on, or to move the address and reset the password | Both take the current password. [Three ways in](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in). Tests: `tests/contract/takeover.rs` |
+| RT-X1 | Documented (low) | `find_recently_authenticated_user` accepts such a session as well, and the checklist recommended it for everything sensitive | It says so now, and what else to ask for |
 
 #### Long input
 
@@ -569,7 +571,7 @@ Stored hashes are checked with the settings they contain, also with weaker ones,
 - [ ] At sign-in, revoke the session that the browser brought along. At sign-out, end the session first and then remove the cookie. Use `revoke_session_by_id` with the ID from `Principal::session`: it also ends a session that someone has just given another token. If you have only the token and `revoke_session` answers `false`, do not report success: tell the user to sign in again and look at the list of sessions.
 - [ ] Where you ask for a code, also offer a recovery code and a password reset by mail: wrong codes of someone else can pause or disable the authenticator.
 - [ ] Do every query you need for the answer before a call that changes the token or returns recovery codes. If one fails afterwards, both are lost.
-- [ ] Before something sensitive that has no method of its own, use `find_recently_authenticated_user`.
+- [ ] Before something sensitive that has no method of its own, use `find_recently_authenticated_user`. **It shows a recent sign-in, not that the caller knows the password** (RT-X1). Before `set_user_name`, `set_email` or anything else that could take the account over, ask for the current password too.
 - [ ] Show one message for every refused sign-in. Log `SignInAttempt::failure`, but never return it.
 - [ ] Create one `SignInManager` when the application starts, and clone it. Each new one has a hashing limit and password checks of its own. If you need an `IdentityManager` too, use `identity_manager()` or `from_identity_manager`.
 - [ ] Limit the size of requests, with a small limit for forms and sign-ins.

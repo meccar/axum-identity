@@ -168,8 +168,8 @@ Release build, default Argon2 settings, databases on the same machine. 400 attem
 4. **Closed on 28 December 2026, in `ec4d240`:** `#[non_exhaustive]` and the additions to the API (A-02, A-03).
 5. **Done, in `ec4d240`:** the version is `0.1.0` (A-04).
 6. **Done on 29 December 2026, not committed:** the timing difference is not listed as a risk, and the release decision is stale (A-08).
-7. The package has not been tested on Linux, and CI does not cover the default features (A-09). **Written on 30 December 2026, not committed.** Closed once CI has passed with it.
-8. RT-720 and RT-721 have not been checked independently (A-10). **Checked in part on 30 December 2026. It found a high defect, RT-A10-1, which blocks rc.1.**
+7. The package has not been tested on Linux, and CI does not cover the default features (A-09). **Default features: closed**, CI passed with them on `4a205e9` on 30 December 2026. **The package on Linux: still open**, because a pull request does not test it. It needs a run started by hand.
+8. RT-720 and RT-721 have not been checked independently (A-10). **Checked in part on 30 December 2026. It found a high defect, RT-A10-1. Fixed in `cb627ea` on the local `develop`. It blocks rc.1 until someone independent has attacked the fix.**
 9. No verified release commit exists, because all of this changes files (A-11).
 10. **Fixed on 28 December 2026, in `163f3f1`:** CI failed on `ec4d240`. On MySQL, different users who signed in at about the same time could deadlock when a session got a new token. Cause, fix and evidence: [remediation log](security/red-team/REMEDIATION_LOG.md), at the end. **Closed:** CI passed on `163f3f1`.
 
@@ -211,6 +211,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **Note:** the documents are still public, because `develop` is.
 - **The tag of a version goes on the commit of `develop`** from which the release branch was made. Then one tag has the code and the documents of that version. The package has no documents, so its files are the same as from `master`.
 - **Done here** on 28 December 2026, in `ec4d240`: the comments, and the rule in `CLAUDE.md`. The branch and the pull request come with A-11.
+- **Open again since 30 December 2026:** the documents moved to a branch of their own, `docs`, and `d763998` deleted them on `develop`. So a tag on `develop` has no documents, and these links lead nowhere: in the README, 9 at the tag and 1 at `develop`; in `SECURITY.md`, 1 at `develop`; in `src/lib.rs`, 1 at the tag. The rule in `CLAUDE.md` is out of date too. **To decide:** link to the branch `docs`, or put the documents back on `develop`. It has to be done before the tag, because the README of a published version cannot be changed.
 - **Done when:** the pull request has no conflict, and `develop` still has all documents.
 - **Proof:** `git ls-tree -r --name-only origin/develop docs | wc -l` does not shrink, and `git ls-tree origin/master docs` prints nothing
 
@@ -275,7 +276,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **What:** a job on Linux that packs the crate, unpacks it elsewhere and runs its tests on all three databases. The default features in the test list. `cargo doc` with warnings as errors. `--locked` in the normal jobs, and a weekly job after `cargo update`.
 - **Done when:** all jobs pass on GitHub, and the log of the package job shows PostgreSQL and MySQL without `NOT RUN`.
 - **Proof:** the CI run. In the unpacked package: `REQUIRE_DB_TESTS=1 cargo test --all-features`
-- **Written** on 30 December 2026, not committed. **Not done until CI has passed on GitHub.**
+- **Written** on 30 December 2026, in `4a205e9`. The [run for pull request 8](https://github.com/meccar/axum-identity/actions/runs/52680268900) passed: default features, documentation, `--locked`, and the reduced tests on all three databases, in 12 minutes instead of 28. **Not done until a run started by hand has passed:** the package, all feature sets and newer dependencies have not run there.
   - `make test-package` packs, unpacks outside the repository and tests. CI runs it on Linux with all three databases.
   - The default features are in `make lint`, `check`, `test` and `test-databases`. `make doc` is new, and part of `make verify`.
   - CI passes `--locked` through `CARGO_FLAGS`.
@@ -301,7 +302,8 @@ The first way does not hold you up: you can use the crate in your own projects, 
   - **Promise 1: broken** (RT-A10-1, high). A stolen session with a recent password proof can turn two-factor on and shut the owner out. Repeated here on all three databases and over HTTP.
   - **Promise 2: held** in 300 races on SQLite, 400 on PostgreSQL and 400 on MySQL, repeated here with the same result. These only raced a password confirmation. The other four actions in the promise were **not tested** independently.
   - RT-A10-2, low to medium, was found by reading and not reproduced.
-  - **Next:** decide about RT-A10-1, fix it, then attack again in a new session, with the missing races and RT-A10-2.
+  - `change_email` and the email change by token were a lead of the same kind. Tests on all three databases confirmed both on 30 December 2026: [details](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in).
+  - **Fixed** in `cb627ea`, on the local `develop`. **Next:** attack the fix in a new session, with the missing races and RT-A10-2.
 
 #### A-11: Freeze and verify
 - **Owner:** AGENT; HUMAN commits, merges and pushes. **Needs:** A-01 to A-10
@@ -326,7 +328,14 @@ The first way does not hold you up: you can use the crate in your own projects, 
 #### A-13: Publish by hand
 - **Owner:** HUMAN. **Needs:** A-11, A-12, and your approval at stop 3
 - **What:** from a fresh clone, with the verified commit of `develop` checked out, tag, push the tag, then publish. **A published version can never be replaced.**
-- **Done when:** crates.io shows `0.1.0-rc.1`, and its checksum is the recorded one.
+- **In this order:**
+  - [ ] No finding above low is open, and A-11 is complete for this commit
+  - [ ] `git rev-parse HEAD` in the clone shows that commit
+  - [ ] **The tag `v0.1.0-rc.1` is made on that commit and pushed, before publishing.** The README on crates.io links to it. Only you make and push it
+  - [ ] `git ls-remote https://github.com/meccar/axum-identity.git 'v0.1.0-rc.1^{}'` shows the same commit
+  - [ ] Every link of the README that contains `v0.1.0-rc.1` opens. **Those to `docs/` cannot at present**, because `develop` has no `docs/` since `d763998`: see A-01
+  - [ ] Only then `cargo publish --locked`
+- **Done when:** the tag is on GitHub at the verified commit, crates.io shows `0.1.0-rc.1`, and its checksum is the recorded one.
 - **Proof:** `curl -s https://index.crates.io/ax/um/axum-identity`
 
 ```bash
