@@ -16,6 +16,7 @@ For databases created before the `20261225…` migrations, that is, by commit `6
 | `20261225000300`, on MySQL to `…06` | `roles.normalized_name` is filled in. Unique indexes without a `WHERE` clause and an index on `user_roles.role_id` (SQLite, PostgreSQL). Exact comparison of names, emails, login keys, token names, stamps and token hashes (MySQL) |
 | `20261225000400` | New columns in `security_tokens` with details of a session, a unique index on `session_id` and an index on `idle_expires_at`. Existing sessions and reset tokens keep working |
 | `20261226000100`, on MySQL also `…01` | New tables `user_totp` and `user_recovery_codes`. Existing tables do not change |
+| `20261228000100`, MySQL only | The index on `session_id` is no longer unique, because it caused deadlocks between users. No data changes |
 
 On MySQL, `…00` to `…04` rebuild `user_logins`, `user_tokens`, `user_accounts`, `security_tokens` and `roles`. Writes to a table wait until its rebuild ends.
 
@@ -266,6 +267,8 @@ Code that compiles unchanged can still behave differently:
 - **Reading `IdentityOptions` or `Argon2Options` with serde fails for keys that do not exist**, and for `IdentityOptions` with values that `IdentityOptions::validate` refuses. An application whose file has a misspelt or outdated key does not start. The same happens if you go back to an older version and the file has a newer key.
 - Do not read them where an error does not count. **`#[serde(flatten)] Option<IdentityOptions>` and untagged enums turn an error into `None` or another variant, so one misspelt key now loses the whole configuration**, where it used to lose only itself. A group that is read alone, such as `LockoutOptions`, is not validated: call `IdentityOptions::validate` on the whole.
 - `with_password_validator` adds a check. A second call used to replace the first. A password over `max_length` gets that reason only, and no check of the host sees it.
+- A new password that is the user name or email address, in upper or lower case, is `PasswordValidation`. Existing ones keep working.
+- **The entities, `AuthorizedSession` and the types that a store receives are `#[non_exhaustive]`.** Code outside the crate cannot write `UserAccount { … }` any more: call `new` or `create`, and set the fields. The same goes for `Role`, `UserClaim`, `UserLogin`, `UserRole` and `UserToken`. A `match` on `Contact` or `SessionTransport` needs a `_` arm.
 - `SignInManager::change_password` answers `InvalidToken` for an invalid session also if the new password is refused. It used to be `PasswordValidation`.
 - A password of more than 64 KiB is wrong when it is checked, unless four times `password.max_length` is more. If you have ever allowed longer ones, keep `max_length` at that value.
 - `normalize_role_name` returns a text of more than 4,096 bytes as it is, and `RoleManager::find_by_name` finds nothing for it.

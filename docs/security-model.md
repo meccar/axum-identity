@@ -2,7 +2,7 @@
 
 Audited at commit `6e110b8` and updated with each fix since. "Tested" findings were reproduced by running the crate; "by reading" ones were not.
 
-**The crate is not ready for production.** No finding in the table below is open, but some have remainders, and release gates are incomplete: see the [release decision](PRODUCTION_RELEASE_DECISION.md). A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) found one high finding and five medium ones, all [fixed and attacked again](security/red-team/REMEDIATION_LOG.md). Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
+**The crate is not ready for production.** No finding in the table below is open, but some have remainders, and release gates are incomplete: see the [release decision](PRODUCTION_RELEASE_DECISION.md). A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) found one high finding and five medium ones. They are [fixed and were attacked again](security/red-team/REMEDIATION_LOG.md). Passing tests do not change that. The remaining work is in [implementation-roadmap.md](implementation-roadmap.md).
 
 ## Scope
 
@@ -15,7 +15,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Sessions | Random tokens, stored as hashes. Ends them on expiry, sign-out, a password, user name, email, phone or two-factor change, an administrator's lockout, or deletion | Call `create_session` only after a verified sign-in, and call `revoke_session` at sign-out |
 | Password reset | Tokens that work once, for one user, for 1 hour | Send them only to the stored address, and answer alike for unknown users |
 | Email and phone confirmation | Tokens that work once, for one user and address, for 24 hours or 15 minutes | Send them only to the stored address, limit how often, and decide what an unconfirmed user may do |
-| Finding out who has an account | Answers alike for unknown users, wrong passwords and locked accounts | Never show or act visibly on `SignInAttempt::failure`. Registration still reveals taken names |
+| Finding out who has an account | Answers alike for unknown users, wrong passwords and locked accounts. [The time differs slightly](#sec-3-sign-in-revealed-which-users-exist-fixed) | Never show or act visibly on `SignInAttempt::failure`. Registration still reveals taken names |
 | Load | Limits how many passwords are hashed at once | Create one manager and clone it. Set request timeouts |
 | Two-factor | Refuses every session until a code from the authenticator or a recovery code is accepted. Limits guesses, accepts each code once, encrypts the secrets | Keep the key apart from the database, and back it up. Show secrets and recovery codes once, tell the user about a pause, and check who is asking before a reset |
 | Routes | Answers 401 or 403 where you put `AuthenticatedUser` or `authorize` | Put them there. **A route without either is public** |
@@ -52,7 +52,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 - The Axum layer fails closed: a missing layer, an unreadable header or a database error never counts as signed in.
 - A user is saved only if it has not changed since it was loaded, and a sign-in is accepted only if the user has not changed since the password was checked.
 - Failed sign-ins are counted in one SQL statement, so parallel guesses all count.
-- An unknown user, a wrong password and a locked account get the same answer after one hash and the same statements.
+- An unknown user, a wrong password and a locked account get the same answer after one hash and the same statements. A small difference in time remains: see [SEC-3](#sec-3-sign-in-revealed-which-users-exist-fixed).
 - Passwords are hashed away from the async threads, a limited number at a time.
 - An administrator's lockout is stored apart from automatic ones and always applies.
 - A browser gets the session in a `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite`. Unsafe requests, also to sign in, have to come from the application's own origin or a listed one. See [Browser sessions](#browser-sessions).
@@ -70,6 +70,7 @@ The crate stores credentials, decides whether a sign-in succeeds, and issues and
 | Using a code again | The step it belongs to is stored in the statement that accepts it. Older ones are refused |
 | Someone with the password and a stolen session shuts the owner out with a new password | `change_password` needs a fresh proof with the second factor |
 | A stolen session prepares a new device, to confirm it later | What was begun ends with that session, also by `revoke_sessions`, and with every new security stamp. A session without an ID, from an old version, cannot begin |
+| **A stolen session turns two-factor on, with the thief's device** | **Open (RT-A10-1, high).** It takes a proof with the password at most 5 minutes old, but the owner's own sign-in counts as one. The thief needs no password, and a password reset does not undo it. Until this is fixed, ask for the password again right before `begin_enrollment`; after such an attack, an administrator has to call `disable_two_factor_without_proof` |
 | A stolen session turns two-factor off or changes the device | A proof with password (and code, if two-factor is on) at most 5 minutes old, **and** a code in the call. None of these calls renews the proof, so codes alone never keep a session fresh |
 | Reading the database | Secrets are encrypted, codes and challenges hashed. A value copied to another user does not decrypt |
 
@@ -143,7 +144,7 @@ In the [report of 27 December 2026](security/red-team/RED_TEAM_REPORT.md). Tests
 | RT-105 | Fixed (was low) | Megabytes were read before cheap checks | Length and session are checked first. [Limits](#long-input) |
 | RT-106 | Fixed (was low) | Misspelt options were ignored, and some values switched lockout off | Unknown keys are errors. `IdentityOptions::validate` finds such values, but in code **you have to call it**. Every way through serde does, since RT-650 and RT-702 |
 | RT-107 | Fixed (was low) | Phone numbers could contain line breaks | `InvalidPhoneNumber`, a 400 |
-| RT-108 | Partly fixed (informational) | `x,victim@example.com` was a valid address | Refused, as are `"` `(` `)` `:` `;` `<` `>` `[` `]` and `\`. Invisible characters are still accepted, and so are fullwidth forms such as `，` and `＠`, which a mail system that normalizes them could read as `,` and `@`. A password may still equal the user name: check that in the handler |
+| RT-108 | Partly fixed (informational) | `x,victim@example.com` was a valid address | Refused, as are `"` `(` `)` `:` `;` `<` `>` `[` `]` and `\`. Invisible characters are still accepted, and so are fullwidth forms such as `，` and `＠`, which a mail system that normalizes them could read as `,` and `@`. A new password that is the user name or email address, in upper or lower case, is refused: `nobody_gets_their_own_name_or_address_as_a_password`. A name changed later to what the password already is, is not noticed |
 | RT-201 | Fixed (was medium) | With two-factor on, a stolen session and the password were enough to set a new password | `change_password` needs a fresh proof with the second factor. `IdentityManager::change_password` has no session, so the host has to ask |
 | RT-202 | Fixed (was medium) | `change_email` got around `require_confirmed_email`, and a mistyped address could reset the password | [Prove first, then change](#sec-7-addresses-were-confirmed-without-proof-fixed). Without the option, `change_email` still changes at once |
 | RT-203 | Fixed (was low) | The checklist called `Policy::authenticated_within` equal to the check of the manager. It accepts a password alone | `Policy::recently_authenticated` is equal |
@@ -310,7 +311,7 @@ Median times of 100 attempts each, with the default Argon2 settings, a release b
 
 **What is left.**
 
-- A counted failure commits a changed row, which the others do not. That showed as about 0.6 ms on SQLite and PostgreSQL and 3 ms on MySQL. A patient attacker can average it out, but after 5 attempts the account is locked and looks like an unknown one. Limits by IP address close this.
+- A counted failure commits a changed row, which the others do not. Measured again on 28 December 2026, that is about 0.6 ms on SQLite, 0.8 ms on PostgreSQL and 2.8 ms on MySQL. **Someone close to the server can use it to find out who has an account, with uncertainty.** After 5 attempts the account is locked and takes the time of an unknown one. That limits how often one can measure, and so do limits by address and account. They do not prevent it. An [accepted risk](PRODUCTION_RELEASE_DECISION.md#the-timing-difference-in-sign-in) for `0.1.0-rc.1`.
 - **Hashes with other settings take a different time**, because checking uses the settings in the hash. In one measurement on a busy machine an unknown user took 50 ms, a bcrypt hash of cost 12 took 649 ms, and Argon2 with 4 MiB and 1 iteration 12 ms. After an import, or a change of settings, one attempt shows that such a user exists. It ends for each user with the next successful sign-in, which upgrades the hash. It does not end for a hash that is stronger than the configured settings: such a hash is kept, because a weaker one would only hide the user better. For accounts that nobody uses, remove the password and let the owner reset it.
 - With `lockout_on_failure: false`, a wrong password takes no statement after the hash, so a right one that is overtaken by a lockout still takes longer.
 - Registration still tells whether a name or address is taken: see [below](#registration). So does anything the host adds, such as a different message or a mail sent before answering.
@@ -427,6 +428,7 @@ Characters are Unicode code points, and case works for every script. [How to kee
 
 - **Signing in never applies the policy**, so existing passwords keep working.
 - **Common and leaked passwords are not blocked by themselves.** Add a check with `with_password_validator`. It comes on top of the options and cannot replace them, and several can be added. Every manager needs it: see RT-102 [above](#found-by-the-red-team). It is synchronous, so read a list into memory. To ask a service, do it in the handler, before the call.
+- **A password that is the user's own name or email address is refused** by every method that takes the user, and by a reset only once the token has been checked: the answer tells whether a name was guessed. `validate_password` and `hash_password_async` do not know the user.
 - **What the hasher cannot take** is refused with a reason: see `PasswordHasher::check_input`.
 - **No history of old passwords.** It makes people count upwards, and would mean storing more hashes.
 - **Passwords are not normalized.** `é` typed as one character or as two gives two passwords. Changing that would lock out users whose hash was made without it. Normalize to NFC in the host, everywhere, if your application is new and this matters to you.

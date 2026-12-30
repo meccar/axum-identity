@@ -28,7 +28,7 @@ Unless the note says otherwise, tests run on SQLite, PostgreSQL and MySQL. IDs s
 | Add, change, remove password | Supported | `add_password` returns `ConcurrencyFailure` if one exists |
 | Reset password | Supported | Hashed, single-use, expiring token |
 | Optimistic concurrency | Limited | Users through `IdentityManager` only; not roles, and not `UserAccountManager` or a store |
-| Custom password validator | Supported | `with_password_validator`, as many as you add. Does not see the user |
+| Custom password validator | Supported | `with_password_validator`, as many as you add. `validate_for` sees the user name and email address |
 | Check of the options | Limited | Unknown keys and values that switch a protection off are errors with serde. `IdentityOptions::validate` has to be called for options set in code, and for groups read alone |
 | Custom name normalizer | Planned | The rules are fixed |
 | Custom ID type | Limited | Has to be stored as text of at most 36 characters. `Uuid` itself is refused by the compiler (DB-7) |

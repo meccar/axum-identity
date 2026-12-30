@@ -164,7 +164,7 @@ pub enum SessionTransport { Bearer, Cookie(SessionCookieOptions), Both(SessionCo
 
 ## Database schema changes
 
-The six columns above, and a unique index on `session_id`. No data step: existing rows keep null.
+The six columns above, and an index on `session_id`, unique except [on MySQL](database-design.md). No data step: existing rows keep null.
 
 ## Cargo features and dependencies
 

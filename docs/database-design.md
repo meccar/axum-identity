@@ -24,9 +24,11 @@ erDiagram
 | `user_claims` | `id` | `user_id` |
 | `user_logins` | `login_provider`, `provider_key` | `user_id` |
 | `user_tokens` | `user_id`, `login_provider`, `name` | None |
-| `security_tokens` | `token_hash` | `user_id`, `expires_at`, `idle_expires_at`, unique `session_id` |
+| `security_tokens` | `token_hash` | `user_id`, `expires_at`, `idle_expires_at`, `session_id` (unique on SQLite and PostgreSQL) |
 | `user_totp` | `user_id` | None |
 | `user_recovery_codes` | `user_id`, `code_hash` | None |
+
+On MySQL, the index on `session_id` is not unique. Each new token for a session changes the primary key, so MySQL writes the index entry again. In a unique index it looks for duplicates and locks the gap next to the entry. IDs of sessions that started at the same time are neighbours, and their users deadlocked. The IDs are random, so nothing relies on the index to refuse a duplicate.
 
 No unique index has a `WHERE` clause. Each allows any number of `NULL`s, so users without an email address do not collide.
 

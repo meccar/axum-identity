@@ -100,3 +100,34 @@ Left for later, and documented as missing: membership by role name, replacing cl
 ## Afterwards
 
 **REL-1 is fixed** (27 December 2026): the owner named "meccar" as the copyright holder, and `LICENSE-MIT` and `LICENSE-APACHE` were added. The package now has 175 files. No code changed.
+
+**CI, 27 December 2026.** The tests that give up a call at each of its waits demanded a least number of waits. An answer sometimes arrives before anyone has to wait, so the number is partly luck, and "Tests on every database" failed on `38cef07` (SQLite) and `d7ab411` (PostgreSQL). No check of what a cancelled call leaves behind failed. Now several calls in a row have to finish instead (`GiveUps` in `tests/common`). With half of the waits left out at random, the old tests failed in 5 of 5 runs on PostgreSQL and MySQL, and the new ones in 0 of 48 on all three. Without the guard for RT-301 and RT-501, 9 of 11 still fail on MySQL. The library did not change.
+
+**RT-108, 28 December 2026: the first part is fixed.** A new password that is the user name or email address, in upper or lower case, is refused by `create`, `set_password`, `add_password`, both `change_password` and `reset_password`. A check of the host sees both through `PasswordValidator::validate_for`. Without a valid token, a reset still answers `InvalidToken`, so it does not tell whether a name was guessed. Test: `nobody_gets_their_own_name_or_address_as_a_password`. Invisible and fullwidth characters in addresses are still accepted. That is an accepted risk.
+
+**Deadlock between different users on MySQL, 28 December 2026: fixed.** "Tests on every database" failed on `ec4d240` in `different_users_do_not_block_each_other`. This was a defect of the library, not of the test. A new token for a session changes the primary key of its row, so MySQL writes the entry in the unique index on `session_id` again, looks for duplicates and locks the gap next to it. Session IDs begin with the time, so sessions that started together are neighbours. Any change that gives a session a new token could fail with a deadlock error: password confirmation and change, and setting up, using or removing two-factor. Each transaction was undone as a whole.
+
+- Fix: `20261228000100_session_id_index_not_unique.sql`, for MySQL only. The index is no longer unique. The IDs are random, and no code relies on it to refuse duplicates.
+- Evidence: a program with 16 tasks, each with new users, had 25, 23 and 16 deadlocks in three runs with the unique index, and none in two clean runs without it (about 4,950 users). PostgreSQL had none with its unique index, in one run with 1,841 users.
+- Test: `a_new_token_does_not_lock_the_sessions_of_other_users`. It waits for the lock without the fix, and passes with it.
+
+`the_suggested_address_limit_limits_every_action` failed once on PostgreSQL and MySQL, on a very busy machine: the limiter gives attempts back with time, and the test did not allow for that. It does now. The limiter did not change.
+
+**Outdated statements above, 29 December 2026.** This log is only added to, so they stay as they were written. Corrected here:
+
+- "Nothing here is committed" and "CI has not run on it" (RT-415): all of that code is committed, with the fix of the deadlock, and CI passed on `163f3f1`. The change to the test of the address limit is not committed yet.
+- REL-1 "Open": fixed. REL-2 "173 files": 178 now.
+- RT-108: a password may no longer equal the user name. It is informational, as in the table above. The release decision had called it low.
+- The two defects in SQLx behind RT-301 and RT-501: others have reported them, as [#4467](https://github.com/transact-rs/sqlx/issues/4467) and [#4427](https://github.com/transact-rs/sqlx/issues/4427). No fix was merged on 29 December 2026.
+- Checksums and test numbers above belong to the states of their time. The present ones are only in the [release decision](../../PRODUCTION_RELEASE_DECISION.md#what-was-verified).
+
+**Independent check of RT-720 and RT-721, 30 December 2026.** An attacker in a session of its own, without the earlier results, on `163f3f1`: [report](A10_REPORT.md). Its rules came from `CLAUDE.md` too, which hints at older defects. Whoever keeps this log repeated all of its attacks with the same results.
+
+| ID | Severity | Finding | Status |
+| --- | --- | --- | --- |
+| RT-A10-1 | High | A stolen session with a password proof at most 5 minutes old turns two-factor on for an account without it. The thief gets the recovery codes. The owner cannot sign in, change the password, or get back in with a reset | **Open.** Nothing was changed |
+| RT-A10-2 | Low to medium | In the browser example, a thief can keep ending the owner's new sessions | **Open, not reproduced** |
+
+- `mfa-design.md` (requirement 8) allows this 5-minute window on purpose, and the test `turning_two_factor_on_takes_a_fresh_proof_and_ends_other_sessions` checks that an older proof is refused. That the owner is then shut out for good was not written down anywhere, and nobody accepted it.
+- The report calls a sentence in `mfa-design.md` wrong ("The attacker must know the password first"). That sentence is about guessing codes at sign-in, where it holds.
+- `revoke_sessions`: 0 surviving sessions and 0 errors in 300 races on SQLite, 400 on PostgreSQL and 400 on MySQL, against a password confirmation. **Not attacked independently:** races against an email confirmation, a password change, two-factor and a sign-in.
