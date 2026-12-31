@@ -421,6 +421,10 @@ pub trait TIdentityManager<TId: IdentityId>: Send + Sync {
 	fn has_password(&self, user: &UserAccount<TId>) -> bool;
 
 	/// Adds a password to a user that does not already have one.
+	///
+	/// **This does not check who is asking.** A session, even a recent one, is not enough, because it
+	/// can be stolen, and the thief would then own the account. Let the user prove the confirmed address
+	/// first: `IdentityManager::reset_password` with a token sent there sets a first password too.
 	fn add_password(
 		&self,
 		user: &mut UserAccount<TId>,

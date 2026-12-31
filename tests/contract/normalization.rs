@@ -164,3 +164,35 @@ async fn a_name_with_other_letters_still_works() {
 		assert_eq!(result.unwrap(), SignInResult::Success, "{name}");
 	}
 }
+
+/// The Greek `s` has another form at the end of a word, and both have the same upper case. So they
+/// are the same letter here, and nobody can register the other spelling of a name or address.
+#[tokio::test]
+async fn both_forms_of_sigma_are_the_same_letter() {
+	let db = db!(migrated());
+	let mut options = axum_identity::IdentityOptions::default();
+	options.user.allowed_user_name_characters = "βόλοςσΒΌΛΟΣ".into();
+	let sign_in = crate::common::sign_in_with(&db.pool, options);
+	let users = sign_in.identity_manager();
+	let register = async |name: &str, email: &str| {
+		let mut user = UserAccount::<String>::create(name);
+		user.email = Some(email.into());
+		users.create(&mut user, PASSWORD).await.map(|()| user.id)
+	};
+	let first = register("βόλος", "a@βόλος.example").await.unwrap();
+	for name in ["βόλος", "βόλοσ", "ΒΌΛΟΣ"] {
+		let email = format!("a@{name}.example");
+		let found = users.find_by_name(name).await.unwrap().unwrap();
+		// The stored spelling stays, and mail goes only there.
+		assert_eq!(found.email.as_deref(), Some("a@βόλος.example"));
+		assert_eq!(found.id, first, "{name}");
+		let found = users.find_by_email(&email).await.unwrap().unwrap();
+		assert_eq!(found.id, first, "{email}");
+		let result = sign_in.password_sign_in(name, PASSWORD, true).await;
+		assert_eq!(result.unwrap(), SignInResult::Success, "{name}");
+		let error = register(name, "b@x.com").await.unwrap_err();
+		assert!(matches!(error, IdentityError::DuplicateUserName), "{error}");
+		let error = register("λόλο", &email).await.unwrap_err();
+		assert!(matches!(error, IdentityError::DuplicateEmail), "{error}");
+	}
+}

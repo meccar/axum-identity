@@ -235,8 +235,12 @@ Role names match whatever their case: `admin` and `Admin` are one role. Claims m
 | A changed user name, email address or phone number | `update_security_stamp(&mut user)`: also ends pending resets and confirmations |
 | An administrator's lockout, also after it is lifted | |
 | Deleting the user | |
-| The fifth wrong password in `confirm_password`, `change_password` or `confirm_identity`, or the fifth wrong first code of a new authenticator | |
+| The fifth wrong password in `confirm_password`, `change_password`, `confirm_identity`, `begin_enrollment`, `change_email` or `generate_email_change_token`, or the fifth wrong first code of a new authenticator | |
 | Two-factor turned on or off, or another authenticator: every other session | |
+
+**If `revoke_sessions` returns an error, sessions may still be valid.** Do not tell the user that they are signed out, and call it again. Leave the isolation level of the database as it is: on MySQL with `READ COMMITTED`, `revoke_sessions` can miss a session that gets a new token at that moment, without an error, and stricter levels on PostgreSQL make it fail more often.
+
+**After a theft**, a new password ends every other session, but recovery codes stay valid. With two-factor on, let the user make new ones with `regenerate_recovery_codes`: the thief may have made some.
 
 An automatic lockout after failed sign-ins does not end sessions, because strangers can cause one.
 
@@ -253,6 +257,8 @@ Both return a new token, and the old one stops working.
 
 Some changes need a **fresh proof**: the user has signed in, or called `confirm_password`, in the last 5 minutes (`token.fresh_proof_secs`). Otherwise the answer is `ProofRequired`, a 403. With two-factor on, the proof must include the second factor: ask with [`confirm_identity`](#two-factor-sign-in). For something sensitive of your own, call `find_recently_authenticated_user(token)`, or put `Policy::recently_authenticated(limit)` on the route.
 
+**A fresh proof does not show that the caller knows the password.** Someone who steals a session shortly after the sign-in has one too. So whatever could take the account over needs the current password in the call as well: `begin_enrollment`, `change_email` and `generate_email_change_token` ask for both. Do the same in your own code before `set_user_name` or `set_email`. An account without a password is refused with `PasswordMismatch`.
+
 **With two-factor on, `change_password` needs such a proof too.** Without it, the current password is enough.
 
 To change the email address, let the user prove the new one first. Until then, the old address stays the one that can reset the password:
@@ -263,14 +269,15 @@ use axum_identity::{IdentityError, SecretToken, SignInManager};
 
 type SignIn = SignInManager<String, SqlUserAccountStore<sqlx::Sqlite, String>>;
 
-/// Needs a fresh proof. Send the token to `email`, in a link such as `/confirm#email=…&token=…`.
-/// It works only while this session lasts.
+/// Needs a fresh proof and the current password. Send the token to `email`, in a link such as
+/// `/confirm#email=…&token=…`. It works only while this session lasts.
 async fn ask(
     sign_in: &SignIn,
     session: &str,
+    password: &str,
     email: &str,
 ) -> Result<SecretToken, IdentityError<sqlx::Error>> {
-    sign_in.generate_email_change_token(session, email).await
+    sign_in.generate_email_change_token(session, password, email).await
 }
 
 /// With a session of the same user, on whatever device. Show the address and ask before this.
@@ -287,11 +294,13 @@ async fn confirm(
 
 **The page behind the link must show the address and ask**, and only then call `confirm_email_change`. The link can come from someone who has stolen a session. The token is tied to the session that asked for it: once that has ended, also by signing out, the user asks again.
 
-`change_email(token, address)` changes it at once, unconfirmed. A mistyped address can then reset the password. With `sign_in.require_confirmed_email` on, it answers `NotAllowed`. Limit both ways by user ID (`LimitedAction::EmailChange`), because `DuplicateEmail` tells who has an account, and tell the old address about the change.
+`change_email(token, password, address)` changes it at once, unconfirmed. Both ways need a fresh proof and the current password, because whoever holds the address can reset the password: a stolen session alone must not move it. A mistyped address can then reset the password. With `sign_in.require_confirmed_email` on, it answers `NotAllowed`. Limit both ways by user ID (`LimitedAction::EmailChange`), because `DuplicateEmail` tells who has an account, and tell the old address about the change.
 
 `Principal::email_confirmed()` tells whether the address was proved. Decide nothing by one that was not.
 
 `sign_in.list_sessions(&user_id)` shows where the user is signed in, and `revoke_session_by_id(&user_id, id)` ends one of these. Pass the ID of the signed-in user. It is also the safer way to sign out: `revoke_session(token)` returns `false`, and ends nothing, if someone has given the session another token. **Do not report that as a successful sign-out**: tell the user to sign in again and to end the sessions they do not know.
+
+**Before you end another session, ask for the current password** with `confirm_password`, and with two-factor on for a code as well, with `confirm_identity`. Both count wrong attempts and return a new token for this session. `revoke_session_by_id` and `revoke_sessions` check nothing themselves: without that, someone with a stolen session can end each new one of the owner, who then never gets to change the password. Signing out needs no password.
 
 ### Browser sessions
 
@@ -378,13 +387,13 @@ async fn code(
 
 | The user wants to | Call | Needs |
 | --- | --- | --- |
-| Set up an authenticator | `begin_enrollment(token, None)`: show the secret, and the link as a QR code. Then `confirm_enrollment(token, code)`: show the recovery codes | A recent proof |
-| Change to another device | The same, with a code from the old one or a recovery code instead of `None` | A recent proof and a code |
-| Get new recovery codes | `regenerate_recovery_codes(token, code)` | The same |
+| Set up an authenticator | `begin_enrollment(token, password, None)`: show the secret, and the link as a QR code. Then `confirm_enrollment(token, code)`: show the recovery codes | A recent proof and the current password |
+| Change to another device | The same, with a code from the old one or a recovery code instead of `None` | The same, and a code |
+| Get new recovery codes | `regenerate_recovery_codes(token, code)` | A recent proof and a code |
 | Turn it off | `disable(token, factor)` | The same |
 | Do something sensitive | `confirm_identity(token, password, factor)`, before for example `change_password` or `generate_email_change_token`. A recovery code works too | |
 
-- A recent proof is a sign-in or `confirm_password` from the last 5 minutes. Otherwise the answer is `ProofRequired`.
+- A recent proof is a sign-in or `confirm_password` from the last 5 minutes. Otherwise the answer is `ProofRequired`. It does not replace the password where that is asked for: see [above](#details-of-a-session-and-asking-for-the-password-again).
 - A code works once, so nobody can use the one from the sign-in again. For the next action, the user waits for the next code.
 - `confirm_enrollment`, `disable` and `confirm_identity` return a new session token. The first two end all other sessions.
 - Five wrong codes in a row start a pause of 15 minutes, and 100 within 30 days disable the authenticator. Recovery codes still work. `TwoFactorAttempt::failure` has the reason, for logs and for a message to the user, but not for the answer.
@@ -611,7 +620,7 @@ The methods that take or return a token, and `delete_expired_tokens`, need a sto
 | `set_lockout_enabled` | `async fn set_lockout_enabled(&mut UserAccount<TId>, enabled) -> Result<(), IdentityError<E>>` | Chooses whether failures can lock the user out |
 | `set_lockout_end` | `async fn set_lockout_end(&mut UserAccount<TId>, Option<i64>) -> Result<(), IdentityError<E>>` | Administrator's lockout, in Unix seconds; `None` lifts every lockout |
 
-Available methods: `has_password`, `add_password`, and `set_user_name`.
+Available methods: `has_password`, `add_password`, and `set_user_name`. **`add_password` does not check who is asking**, and a recent sign-in is not enough: whoever stole the session would own the account. Let the user prove the confirmed address first, for example with a password reset.
 
 `set_email` and `set_phone_number` replace the value at once and mark it unconfirmed. To change an address only after the new one is confirmed, use `SignInManager::generate_email_change_token`.
 
@@ -630,11 +639,11 @@ Available methods: `has_password`, `add_password`, and `set_user_name`.
 | `authenticate_session` | `async fn authenticate_session(token) -> Result<Option<Principal<TId>>, IdentityError<E>>` | The same, with roles and claims. From the trait `SessionAuthenticator` |
 | `confirm_password` | `async fn confirm_password(token, password) -> Result<SecretToken, IdentityError<E>>` | Asks for the password again and renews the session. The fifth wrong one ends it |
 | `change_password` | `async fn change_password(token, current, new) -> Result<SecretToken, IdentityError<E>>` | Changes the password, keeps this session and ends the others. Counts like `confirm_password`. With two-factor on, needs a fresh proof |
-| `generate_email_change_token` | `async fn generate_email_change_token(token, email) -> Result<SecretToken, IdentityError<E>>` | A token to send to a new address, for as long as this session lasts. Changes nothing yet. Needs a fresh proof |
+| `generate_email_change_token` | `async fn generate_email_change_token(token, password, email) -> Result<SecretToken, IdentityError<E>>` | A token to send to a new address, for as long as this session lasts. Changes nothing yet. Needs a fresh proof and the current password, counted like `confirm_password` |
 | `confirm_email_change` | `async fn confirm_email_change(token, email, confirmation) -> Result<SecretToken, IdentityError<E>>` | Changes to the proved address, keeps this session and ends the others |
-| `change_email` | `async fn change_email(token, email) -> Result<SecretToken, IdentityError<E>>` | The same at once, without proof of the address. Needs a fresh proof. Refuses if `require_confirmed_email` is on |
-| `find_recently_authenticated_user` | `async fn find_recently_authenticated_user(token) -> Result<UserAccount<TId>, IdentityError<E>>` | The owner of a session with a fresh proof, or `ProofRequired` |
-| `list_sessions` / `revoke_session_by_id` | `async fn list_sessions(&TId) -> Result<Vec<SessionInfo>, ...>`, `revoke_session_by_id(&TId, session_id) -> Result<bool, ...>` | Shows a user's sessions, and ends one of them |
+| `change_email` | `async fn change_email(token, password, email) -> Result<SecretToken, IdentityError<E>>` | The same at once, without proof of the address. Needs a fresh proof and the current password. Refuses if `require_confirmed_email` is on |
+| `find_recently_authenticated_user` | `async fn find_recently_authenticated_user(token) -> Result<UserAccount<TId>, IdentityError<E>>` | The owner of a session with a fresh proof, or `ProofRequired`. Does not show that the caller knows the password |
+| `list_sessions` / `revoke_session_by_id` | `async fn list_sessions(&TId) -> Result<Vec<SessionInfo>, ...>`, `revoke_session_by_id(&TId, session_id) -> Result<bool, ...>` | Shows a user's sessions, and ends one of them. Checks no password: ask for it before ending another session |
 | `revoke_session` / `revoke_sessions` | `async fn revoke_session(token) -> Result<bool, ...>`, `revoke_sessions(&TId) -> Result<u64, ...>` | Ends one session, or all sessions of a user, and with them whatever was begun there and waits for a confirmation. The second also ends sign-ins that wait for a second factor |
 | `validate_security_stamp` | `async fn validate_security_stamp(&TId, stamp) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the user if a session with this stamp is still valid. Only for hosts with sessions of their own. It does not know whether the second factor was checked, nor about `revoke_sessions` |
 
@@ -648,7 +657,7 @@ Needs the feature `mfa`. All methods are async and return `Result<…, IdentityE
 | `start_challenge` | `start_challenge(&UserAccount<TId>) -> SecretToken` | The second step begins. Only for the user that `authenticate` returned |
 | `complete_sign_in` | `complete_sign_in(challenge, SecondFactor, persistent) -> TwoFactorAttempt<TId>` | Checks the code and starts the session |
 | `confirm_identity` | `confirm_identity(token, password, SecondFactor) -> SecretToken` | A fresh proof with both factors |
-| `begin_enrollment` | `begin_enrollment(token, Option<SecondFactor>) -> Enrollment` | A new secret, which changes nothing yet |
+| `begin_enrollment` | `begin_enrollment(token, password, Option<SecondFactor>) -> Enrollment` | A new secret, which changes nothing yet. Needs a fresh proof and the current password |
 | `confirm_enrollment` | `confirm_enrollment(token, code) -> TwoFactorEnabled` | Turns two-factor on, or changes the device |
 | `regenerate_recovery_codes` | `regenerate_recovery_codes(token, code) -> Vec<SecretToken>` | Replaces all recovery codes |
 | `disable` | `disable(token, SecondFactor) -> SecretToken` | Turns two-factor off |
@@ -668,7 +677,7 @@ Planned: external login sign-in.
 
 `Success`, `NotAllowed`, `LockedOut`, `RequiresTwoFactor`, and `InvalidCredentials`.
 
-`authenticate` and `password_sign_in` return `InvalidCredentials` for an unknown user, a wrong password and a locked account, after one hash and the same database statements, so that a stranger cannot tell who has an account. Hashes from an import or with older settings still take a different time: see [the security model](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md#sec-3-sign-in-revealed-which-users-exist-fixed). `NotAllowed` comes only after the right password. Only `sign_in` returns `LockedOut`.
+`authenticate` and `password_sign_in` return `InvalidCredentials` for an unknown user, a wrong password and a locked account, after one hash and the same database statements. **The answer does not tell who has an account, but its time can:** a wrong password takes 0.6 to 3 ms longer than an unknown name, and hashes from an import or with older settings take another time. Someone who tries many times may learn from it, as the [security notes](#security-notes) say. Details: [the security model](https://github.com/meccar/axum-identity/blob/v0.1.0-rc.1/docs/security-model.md#sec-3-sign-in-revealed-which-users-exist-fixed). `NotAllowed` comes only after the right password. Only `sign_in` returns `LockedOut`.
 
 `SignInAttempt::failure` has the real reason, as a `SignInFailure`: `UnknownUser`, `WrongPassword`, `DamagedHash`, `LockedOut` or `NotAllowed`. Log it, but never show it to the caller.
 

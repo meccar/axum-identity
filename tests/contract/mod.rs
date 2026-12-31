@@ -27,6 +27,7 @@ mod secrets;
 mod session_details;
 mod session_list;
 mod sessions;
+mod takeover;
 #[cfg(feature = "mfa")]
 mod two_factor;
 mod users;

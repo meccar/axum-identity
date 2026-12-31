@@ -193,7 +193,7 @@ async fn something_sensitive_needs_a_fresh_proof() {
 	let sign_in = sign_in(&db.pool);
 	let mut alice = register(&sign_in, "alice").await;
 	let refused = async |token: &SecretToken, reason: &str| {
-		let changed = sign_in.change_email(token.expose(), "new@example.com");
+		let changed = sign_in.change_email(token.expose(), PASSWORD, "new@example.com");
 		for error in [
 			changed.await.map(drop),
 			sign_in
@@ -221,7 +221,7 @@ async fn something_sensitive_needs_a_fresh_proof() {
 	let token = sign_in.confirm_password(token.expose(), PASSWORD).await;
 	let token = token.unwrap();
 	let token = sign_in
-		.change_email(token.expose(), "new@example.com")
+		.change_email(token.expose(), PASSWORD, "new@example.com")
 		.await;
 	assert!(is_live(&sign_in, &token.unwrap()).await);
 
@@ -237,7 +237,9 @@ async fn something_sensitive_needs_a_fresh_proof() {
 	assert!(user.await.is_ok());
 	let token = sign_in.confirm_password(token.expose(), PASSWORD).await;
 	refused(&token.unwrap(), "without the second factor").await;
-	let error = sign_in.change_email("wrong", "other@example.com").await;
+	let error = sign_in
+		.change_email("wrong", PASSWORD, "other@example.com")
+		.await;
 	assert!(
 		matches!(error, Err(IdentityError::InvalidToken)),
 		"{error:?}"
@@ -260,7 +262,10 @@ async fn changing_the_email_address_keeps_only_this_session() {
 		("not an address", false),
 		("a@b.co\r\nBcc: v", false),
 	] {
-		let error = sign_in.change_email(old.expose(), email).await.unwrap_err();
+		let error = sign_in
+			.change_email(old.expose(), PASSWORD, email)
+			.await
+			.unwrap_err();
 		assert!(
 			match error {
 				IdentityError::DuplicateEmail => duplicate,
@@ -272,7 +277,9 @@ async fn changing_the_email_address_keeps_only_this_session() {
 		assert!(is_live(&sign_in, &old).await && is_live(&sign_in, &other).await);
 	}
 
-	let new = sign_in.change_email(old.expose(), "New@example.com").await;
+	let new = sign_in
+		.change_email(old.expose(), PASSWORD, "New@example.com")
+		.await;
 	let new = new.unwrap();
 	assert_ne!(new.expose(), old.expose());
 	assert!(is_live(&sign_in, &new).await);
@@ -319,7 +326,7 @@ async fn an_address_taken_meanwhile_is_reported_as_taken() {
 			tasks.spawn(async move {
 				barrier.wait().await;
 				let email = format!("same{round}@example.com");
-				sign_in.change_email(&session, &email).await
+				sign_in.change_email(&session, PASSWORD, &email).await
 			});
 			sessions.push(token);
 		}
@@ -392,11 +399,13 @@ async fn of_parallel_email_changes_exactly_one_wins() {
 	for round in 0..5 {
 		let token = start(&sign_in, &alice).await;
 		let mut requests = JoinSet::new();
-		for i in 0..6 {
+		// At most MAX_SESSION_ATTEMPTS (5) at once: change_email now checks the password, which counts a
+		// session attempt, so more than five in flight would end the session before any could win.
+		for i in 0..5 {
 			let (sign_in, token) = (sign_in.clone(), token.clone());
 			requests.spawn(async move {
 				let email = format!("{round}-{i}@example.com");
-				sign_in.change_email(token.expose(), &email).await
+				sign_in.change_email(token.expose(), PASSWORD, &email).await
 			});
 		}
 		let results = requests.join_all().await;
@@ -432,7 +441,7 @@ async fn an_unproved_address_does_not_get_around_the_demand_for_a_confirmed_one(
 		.unwrap();
 	let token = start(&sign_in, &mallory).await;
 	let error = sign_in
-		.change_email(token.expose(), "boss@victim.example")
+		.change_email(token.expose(), PASSWORD, "boss@victim.example")
 		.await;
 	assert!(matches!(error, Err(IdentityError::NotAllowed)), "{error:?}");
 	let user = sign_in.find_session_user(token.expose()).await.unwrap();

@@ -134,7 +134,9 @@ pub(super) async fn enroll(
 	let user = register(sign_in, name).await;
 	let two_factor = two_factor(sign_in);
 	let session = start(sign_in, &user).await;
-	let enrollment = two_factor.begin_enrollment(session.expose(), None).await;
+	let enrollment = two_factor
+		.begin_enrollment(session.expose(), PASSWORD, None)
+		.await;
 	let mut device = Device::new(&enrollment.unwrap());
 	let enabled = two_factor
 		.confirm_enrollment(session.expose(), &device.code())
@@ -459,7 +461,9 @@ async fn five_wrong_codes_in_a_row_start_a_pause() {
 	let session = session.expose();
 	let wrong_code = Some(SecondFactor::Code(&wrong));
 	assert_error!(
-		two_factor.begin_enrollment(session, wrong_code).await,
+		two_factor
+			.begin_enrollment(session, PASSWORD, wrong_code)
+			.await,
 		IdentityError::InvalidCode
 	);
 	assert_error!(
@@ -540,7 +544,7 @@ async fn a_hundred_wrong_codes_disable_the_authenticator_whatever_the_owner_does
 	let recovery = |i: usize| SecondFactor::RecoveryCode(device.recovery_codes[i].expose());
 	let session = complete(&sign_in, &token, recovery(0)).await.unwrap();
 	let enrollment = two_factor
-		.begin_enrollment(session.expose(), Some(recovery(1)))
+		.begin_enrollment(session.expose(), PASSWORD, Some(recovery(1)))
 		.await
 		.unwrap();
 	let new = Device::new(&enrollment);
@@ -638,16 +642,20 @@ async fn turning_two_factor_on_takes_a_fresh_proof_and_ends_other_sessions() {
 
 	age(&db).await;
 	assert_error!(
-		two_factor.begin_enrollment(old.expose(), None).await,
+		two_factor
+			.begin_enrollment(old.expose(), PASSWORD, None)
+			.await,
 		IdentityError::ProofRequired
 	);
 	let unknown = sign_in.create_session(&alice).await.unwrap();
 	assert_error!(
-		two_factor.begin_enrollment(unknown.expose(), None).await,
+		two_factor
+			.begin_enrollment(unknown.expose(), PASSWORD, None)
+			.await,
 		IdentityError::ProofRequired
 	);
 	assert_error!(
-		two_factor.begin_enrollment("wrong", None).await,
+		two_factor.begin_enrollment("wrong", PASSWORD, None).await,
 		IdentityError::InvalidToken
 	);
 	let session = sign_in
@@ -655,7 +663,7 @@ async fn turning_two_factor_on_takes_a_fresh_proof_and_ends_other_sessions() {
 		.await
 		.unwrap();
 	let enrollment = two_factor
-		.begin_enrollment(session.expose(), None)
+		.begin_enrollment(session.expose(), PASSWORD, None)
 		.await
 		.unwrap();
 	let link = enrollment.link.expose();
@@ -707,7 +715,9 @@ async fn changing_the_device_takes_the_old_one_and_ends_other_sessions() {
 	let (_, device, session) = enroll(&db, &sign_in, "alice").await;
 	// Another device: a stolen session that is minutes old is not enough.
 	assert_error!(
-		two_factor.begin_enrollment(session.expose(), None).await,
+		two_factor
+			.begin_enrollment(session.expose(), PASSWORD, None)
+			.await,
 		IdentityError::ProofRequired
 	);
 	let token = challenge(&sign_in, "alice").await;
@@ -719,7 +729,7 @@ async fn changing_the_device_takes_the_old_one_and_ends_other_sessions() {
 		device.recovery_codes[0].expose(),
 	));
 	let enrollment = two_factor
-		.begin_enrollment(session.expose(), current)
+		.begin_enrollment(session.expose(), PASSWORD, current)
 		.await
 		.unwrap();
 	let new = Device::new(&enrollment);
@@ -855,7 +865,7 @@ async fn guessing_the_first_code_ends_the_session() {
 	let alice = register(&sign_in, "alice").await;
 	let session = start(&sign_in, &alice).await;
 	let enrollment = two_factor
-		.begin_enrollment(session.expose(), None)
+		.begin_enrollment(session.expose(), PASSWORD, None)
 		.await
 		.unwrap();
 	let device = Device::new(&enrollment);
@@ -897,11 +907,11 @@ async fn of_two_enrollments_only_one_counts() {
 	let alice = register(&sign_in, "alice").await;
 	let session = start(&sign_in, &alice).await;
 	let first = two_factor
-		.begin_enrollment(session.expose(), None)
+		.begin_enrollment(session.expose(), PASSWORD, None)
 		.await
 		.unwrap();
 	let second = two_factor
-		.begin_enrollment(session.expose(), None)
+		.begin_enrollment(session.expose(), PASSWORD, None)
 		.await
 		.unwrap();
 	assert_error!(
@@ -972,7 +982,7 @@ async fn proving_ones_identity_again_takes_both_factors() {
 		.unwrap();
 	assert_error!(
 		sign_in
-			.change_email(session.expose(), "a@example.com")
+			.change_email(session.expose(), PASSWORD, "a@example.com")
 			.await,
 		IdentityError::ProofRequired
 	);
@@ -994,7 +1004,7 @@ async fn proving_ones_identity_again_takes_both_factors() {
 	let new = confirm(&session, PASSWORD, code).await.unwrap();
 	assert_eq!(info(&sign_in, &session).await, None);
 	let session = sign_in
-		.change_email(new.expose(), "a@example.com")
+		.change_email(new.expose(), PASSWORD, "a@example.com")
 		.await
 		.unwrap();
 	// The right password does not forgive wrong codes.
@@ -1079,7 +1089,7 @@ async fn no_secret_or_code_is_stored_in_plain_text() {
 	let code = device.code();
 	let current = Some(SecondFactor::Code(&code));
 	let pending = two_factor
-		.begin_enrollment(session.expose(), current)
+		.begin_enrollment(session.expose(), PASSWORD, current)
 		.await
 		.unwrap();
 	let mut stored = Vec::new();
@@ -1170,7 +1180,7 @@ async fn a_secret_replaced_during_its_confirmation_is_not_activated() {
 	let store = sign_in.identity_manager().manager().store();
 	let begin = async || {
 		two_factor
-			.begin_enrollment(session.expose(), None)
+			.begin_enrollment(session.expose(), PASSWORD, None)
 			.await
 			.unwrap();
 		let stored = store.find_authenticator(&alice.id).await.unwrap().unwrap();
@@ -1274,7 +1284,9 @@ async fn different_users_do_not_block_each_other() {
 			users.spawn(async move {
 				let two_factor = two_factor(&sign_in);
 				let session = start(&sign_in, &user).await;
-				let enrollment = two_factor.begin_enrollment(session.expose(), None).await;
+				let enrollment = two_factor
+					.begin_enrollment(session.expose(), PASSWORD, None)
+					.await;
 				let device = Device::new(&enrollment.unwrap());
 				let session = two_factor
 					.confirm_enrollment(session.expose(), &device.code())
@@ -1452,7 +1464,9 @@ async fn turning_two_factor_on_or_off_is_no_fresh_proof() {
 		info.authenticated_at().unwrap()
 	};
 	let before = proved(&session).await;
-	let enrollment = two_factor.begin_enrollment(session.expose(), None).await;
+	let enrollment = two_factor
+		.begin_enrollment(session.expose(), PASSWORD, None)
+		.await;
 	let device = Device::new(&enrollment.unwrap());
 	let enabled = two_factor
 		.confirm_enrollment(session.expose(), &device.code())
@@ -1467,7 +1481,9 @@ async fn turning_two_factor_on_or_off_is_no_fresh_proof() {
 		.unwrap();
 	assert_eq!(proved(&session).await, before);
 	run(&db, sql).await;
-	let again = two_factor.begin_enrollment(session.expose(), None).await;
+	let again = two_factor
+		.begin_enrollment(session.expose(), PASSWORD, None)
+		.await;
 	assert!(matches!(again, Err(IdentityError::ProofRequired)));
 }
 
@@ -1597,7 +1613,9 @@ async fn an_enrollment_ends_with_the_session_that_began_it() {
 		let (mut alice, device, stolen) = enroll(&db, &sign_in, how).await;
 		let code = device.code();
 		let current = Some(SecondFactor::Code(&code));
-		let begun = two_factor.begin_enrollment(stolen.expose(), current).await;
+		let begun = two_factor
+			.begin_enrollment(stolen.expose(), PASSWORD, current)
+			.await;
 		let planted = Device::new(&begun.unwrap());
 		let users = sign_in.identity_manager();
 		match how {
@@ -1636,7 +1654,9 @@ async fn an_enrollment_ends_with_a_new_password_in_the_same_session() {
 	let two_factor = two_factor(&sign_in);
 	let alice = register(&sign_in, "alice").await;
 	let session = start(&sign_in, &alice).await;
-	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let begun = two_factor
+		.begin_enrollment(session.expose(), PASSWORD, None)
+		.await;
 	let planted = Device::new(&begun.unwrap());
 	let session = sign_in
 		.change_password(session.expose(), PASSWORD, OTHER_PASSWORD)
@@ -1649,7 +1669,9 @@ async fn an_enrollment_ends_with_a_new_password_in_the_same_session() {
 		IdentityError::TwoFactorNotSetUp
 	);
 	// A new token for the same session changes nothing: the user may have to prove who they are.
-	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let begun = two_factor
+		.begin_enrollment(session.expose(), OTHER_PASSWORD, None)
+		.await;
 	let device = Device::new(&begun.unwrap());
 	let session = sign_in
 		.confirm_password(session.expose(), OTHER_PASSWORD)
@@ -1819,12 +1841,16 @@ async fn a_session_without_an_id_cannot_set_up_an_authenticator() {
 	let two_factor = two_factor(&sign_in);
 	let alice = register(&sign_in, "alice").await;
 	let session = start(&sign_in, &alice).await;
-	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let begun = two_factor
+		.begin_enrollment(session.expose(), PASSWORD, None)
+		.await;
 	let device = Device::new(&begun.unwrap());
 	let (_, bobs, bobs_session) = enroll(&db, &sign_in, "bob").await;
 	run(&db, "UPDATE security_tokens SET session_id = NULL").await;
 	assert_error!(
-		two_factor.begin_enrollment(session.expose(), None).await,
+		two_factor
+			.begin_enrollment(session.expose(), PASSWORD, None)
+			.await,
 		IdentityError::InvalidToken
 	);
 	assert_error!(
@@ -1836,14 +1862,16 @@ async fn a_session_without_an_id_cannot_set_up_an_authenticator() {
 	// Refused before the recovery code is used up.
 	let current = SecondFactor::RecoveryCode(bobs.recovery_codes[0].expose());
 	let result = two_factor
-		.begin_enrollment(bobs_session.expose(), Some(current))
+		.begin_enrollment(bobs_session.expose(), PASSWORD, Some(current))
 		.await;
 	assert_error!(result, IdentityError::InvalidToken);
 	let used = "SELECT COUNT(*) FROM user_recovery_codes WHERE used_at IS NOT NULL";
 	assert_eq!(number(&db, used).await, 0);
 	// A new sign-in is all it takes.
 	let session = start(&sign_in, &alice).await;
-	let begun = two_factor.begin_enrollment(session.expose(), None).await;
+	let begun = two_factor
+		.begin_enrollment(session.expose(), PASSWORD, None)
+		.await;
 	let device = Device::new(&begun.unwrap());
 	let enabled = two_factor
 		.confirm_enrollment(session.expose(), &device.code())
@@ -1930,7 +1958,9 @@ async fn a_new_password_and_turning_two_factor_on_do_not_mix() {
 	for round in 0..20_u64 {
 		let user = register(&sign_in, &format!("user{round}")).await;
 		let (session, other) = (start(&sign_in, &user).await, start(&sign_in, &user).await);
-		let begun = two_factor.begin_enrollment(session.expose(), None).await;
+		let begun = two_factor
+			.begin_enrollment(session.expose(), PASSWORD, None)
+			.await;
 		let code = Device::new(&begun.unwrap()).code();
 		let changing = tokio::spawn({
 			let sign_in = sign_in.clone();

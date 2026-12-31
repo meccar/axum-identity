@@ -43,7 +43,7 @@ async fn reload(sign_in: &SignIn, user: &UserAccount<String>) -> UserAccount<Str
 
 async fn ask(sign_in: &SignIn, session: &SecretToken, email: &str) -> SecretToken {
 	let token = sign_in
-		.generate_email_change_token(session.expose(), email)
+		.generate_email_change_token(session.expose(), PASSWORD, email)
 		.await;
 	token.unwrap()
 }
@@ -128,13 +128,15 @@ async fn asking_for_another_address_takes_a_fresh_proof() {
 	let session = start(&sign_in, &alice).await;
 	let ask = async |email: &str| {
 		sign_in
-			.generate_email_change_token(session.expose(), email)
+			.generate_email_change_token(session.expose(), PASSWORD, email)
 			.await
 	};
 	assert_error!(ask("no address").await, IdentityError::InvalidEmail);
 	assert_error!(ask("a@b.co\r\nBcc: v").await, IdentityError::InvalidEmail);
 	for wrong in ["", "unknown"] {
-		let result = sign_in.generate_email_change_token(wrong, NEW).await;
+		let result = sign_in
+			.generate_email_change_token(wrong, PASSWORD, NEW)
+			.await;
 		assert_error!(result, IdentityError::InvalidToken);
 	}
 	run(&db, "UPDATE user_accounts SET two_factor_enabled = TRUE").await;
@@ -348,7 +350,7 @@ async fn a_token_that_arrives_after_the_sign_out_is_worth_nothing() {
 			async move {
 				let mut tokens = Vec::new();
 				while let Ok(token) = sign_in
-					.generate_email_change_token(stolen.expose(), &email)
+					.generate_email_change_token(stolen.expose(), PASSWORD, &email)
 					.await
 				{
 					tokens.push(token);
@@ -407,7 +409,9 @@ async fn a_session_without_an_id_cannot_ask_but_can_confirm() {
 	let alice = register(&sign_in, "alice").await;
 	let old = start(&sign_in, &alice).await;
 	run(&db, "UPDATE security_tokens SET session_id = NULL").await;
-	let result = sign_in.generate_email_change_token(old.expose(), NEW).await;
+	let result = sign_in
+		.generate_email_change_token(old.expose(), PASSWORD, NEW)
+		.await;
 	assert_error!(result, IdentityError::InvalidToken);
 	let session = start(&sign_in, &alice).await;
 	let token = ask(&sign_in, &session, NEW).await;
@@ -424,7 +428,7 @@ async fn an_address_of_someone_else_is_refused_before_and_after_the_mail() {
 	let token = ask(&sign_in, &session, email).await;
 	let late = register(&sign_in, "late").await;
 	let result = sign_in
-		.generate_email_change_token(session.expose(), email)
+		.generate_email_change_token(session.expose(), PASSWORD, email)
 		.await;
 	assert_error!(result, IdentityError::DuplicateEmail);
 	assert_error!(
