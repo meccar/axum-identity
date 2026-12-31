@@ -1,6 +1,6 @@
 use std::error::Error;
 
-use crate::core::abstractions::internal::{Page, PageRequest};
+use crate::core::abstractions::public::{Page, PageRequest};
 
 /// Something that is stored, with its whole key.
 pub trait Entity {

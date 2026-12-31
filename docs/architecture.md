@@ -34,7 +34,7 @@ flowchart TD
 `core` does not depend on Axum, which meets the README goal. It is not independent of persistence:
 
 - Entities derive `sqlx::FromRow`.
-- `core/abstractions/sql_entity.rs` imports `ColumnBinder`, `KeyBinder` and `DbId` from `infra::helpers`, so `core` and `infra` depend on each other.
+- `core/abstractions/public/sql_entity.rs` imports `ColumnBinder`, `KeyBinder` and `DbId` from `infra::helpers`, so `core` and `infra` depend on each other.
 
 ## Main types
 

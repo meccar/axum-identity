@@ -144,9 +144,8 @@ mod tests {
 	use sqlx::Sqlite;
 	use sqlx::sqlite::SqlitePoolOptions;
 
-	use crate::core::abstractions::authorization_store::{
-		AuthorizationStore, find_in_three_queries,
-	};
+	use crate::core::abstractions::authorization_store::AuthorizationStore;
+	use crate::core::abstractions::internal::find_in_three_queries;
 	use crate::core::abstractions::repository::Repository;
 	use crate::core::entities::UserAccount;
 	use crate::infra::stores::user_account_store::SqlUserAccountStore;

@@ -2,7 +2,7 @@
 
 **Decision: PRE-RELEASE CANDIDATE.**
 
-30 December 2026, for `0.1.0-rc.1`. **`0.1.0-rc.1` must not be published yet.** The high finding [RT-A10-1](#rt-a10-1-three-ways-in) and the medium one [RT-A10-2](#the-fix-of-rt-a10-2) are fixed, independent attacks on both fixes held, and **the owner closed both on 31 December 2026**. What is missing: [the final check of the commit that is released](#before-010-rc1-is-published). No other critical, high or medium one is known, which does not mean that there is none. It is not "ready for controlled production", because [gates are open](#open-gates).
+31 December 2026. **`0.1.0-rc.1` is published** on [crates.io](https://crates.io/crates/axum-identity/0.1.0-rc.1), as not for production. The high finding [RT-A10-1](#rt-a10-1-three-ways-in) and the medium one [RT-A10-2](#the-fix-of-rt-a10-2) are fixed, independent attacks on both fixes held, and **the owner closed both on 31 December 2026**. No other critical, high or medium one is known, which does not mean that there is none. It is not "ready for controlled production", because [gates are open](#open-gates).
 
 ## What was verified
 
@@ -10,11 +10,12 @@
 
 | | |
 | --- | --- |
-| Commit | `86eee78`, with the fix of RT-A10-2: the browser example and its tests, two shared tests, the README and comments in `src`, and no library logic. `39b6ab9` after it changes only documents: the checksum is the same |
+| Commit | `ed36f2f`, tag `v0.1.0-rc.1`. `master` has the same files. Its code is that of `86eee78`, with the fix of RT-A10-2. After that, only documents and the date in `CHANGELOG.md` changed: the code checksum is the same |
+| Package | SHA-256 `64936294fe1557ee78e8deb6cf6b59309596bd7e6997b35658a7a57a6b7f403a`. The one on crates.io is the same, and names `ed36f2f` as its commit |
 | Code checksum | `b8ac3df1350bd3caee4bc752455d937a664a0dc82af50302c94dde17f42b44f9`: sources, tests, examples, migrations, README, build and CI files |
-| CI | All four jobs passed on `39b6ab9` on 31 December 2026 ([run for pull request 9](https://github.com/meccar/axum-identity/actions/runs/52878575425)): Linux, Rust 1.94, the documentation, and on the three databases the tests with all features, the defaults, none, and each database alone. A pull request leaves out the other nine feature sets, the package and newer dependencies. **The run started by hand, which has everything, passed too**, on the same commit and day ([all six jobs](https://github.com/meccar/axum-identity/actions/runs/52879927501)): every feature set, the package, and newer dependencies. Its logs were not read, because GitHub shows them only after signing in. But these jobs set `REQUIRE_DB_TESTS=1`, with which a test fails if its database is missing |
+| CI | The [run for pull request 10](https://github.com/meccar/axum-identity/actions/runs/52883817050) passed on `ed36f2f` on 31 December 2026: Linux, Rust 1.94, the documentation, and on the three databases the tests with all features, the defaults, none, and each database alone. **The run started by hand, which has everything, was NOT RUN on `ed36f2f`: skipped by decision of the owner.** It [passed](https://github.com/meccar/axum-identity/actions/runs/52879927501) on `39b6ab9`, which differs only in documents and the date in `CHANGELOG.md`: every feature set, the package, and newer dependencies. Its logs were not read, because GitHub shows them only after signing in. But these jobs set `REQUIRE_DB_TESTS=1`, with which a test fails if its database is missing |
 
-**This is not the release commit.** Everything has to pass again on the one that is released (A-11 in the [release plan](RELEASE_PLAN.md)). To compare, run:
+**This is the release commit.** The next version needs all of it again. To compare, run:
 
 ```bash
 git ls-files -co --exclude-standard -- src tests examples migrations Cargo.toml Cargo.lock build.rs makefile README.md .cargo rust-toolchain.toml .github | LC_ALL=C sort | while read -r f; do shasum -a 256 "$f"; done | shasum -a 256
@@ -22,7 +23,7 @@ git ls-files -co --exclude-standard -- src tests examples migrations Cargo.toml 
 
 ## Results
 
-30 December 2026, macOS on Apple M1. PostgreSQL 17 and MySQL 8.4 were real servers in containers. `REQUIRE_DB_TESTS=1`, so a missing server fails the run. In the last run of each, nothing failed, was ignored, or was "NOT RUN".
+31 December 2026, macOS on Apple M1. PostgreSQL 17 and MySQL 8.4 were real servers in containers. `REQUIRE_DB_TESTS=1`, so a missing server fails the run. In the last run of each, nothing failed, was ignored, or was "NOT RUN".
 
 | Features | Unit | SQLite | PostgreSQL | MySQL | Statement count | Documentation |
 | --- | --- | --- | --- | --- | --- | --- |
@@ -31,15 +32,15 @@ git ls-files -co --exclude-standard -- src tests examples migrations Cargo.toml 
 | None | 52 | | | | | 6 + 7 |
 | Each database alone, and with `web`, `bcrypt` or `mfa` (12 sets) | 52 to 69 | 268 to 314 | 261 to 307 | 268 to 314 | 1 on SQLite | 6 to 10 + 7 |
 
-**5,885 tests in 15 feature sets.** `make test-databases` was split into two parts at the same time, each with its own servers. After it, one test of the browser example became stricter. The two sets with that example, all features and `sqlite,mfa`, ran again on SQLite with the final code. `make verify` passed on it as well.
+**5,885 tests in 15 feature sets,** on `ed36f2f`, on 31 December 2026: 0 failed, 0 ignored, none `NOT RUN`. In two parts: 1,912 on SQLite, 3,973 with all features and on PostgreSQL and MySQL. A first run stopped halfway because Docker had frozen, and was repeated in full.
 
 | Check | Result |
 | --- | --- |
 | Format; Clippy with `pedantic`, warnings as errors | Passed with all feature sets |
-| `cargo doc`, warnings as errors | Passed. docs.rs uses a nightly compiler: **NOT TESTED** |
+| `cargo doc`, warnings as errors | Passed. docs.rs, which uses a nightly compiler, built it too: RUN on 31 December 2026 after publishing |
 | Rust 1.94 | `cargo check` passed here and in CI. The tests did not run with it |
-| Known vulnerabilities | None, with the list that CI downloaded on 30 December 2026 |
-| `cargo package` | 178 files, and it builds. On 30 December 2026, before the fix, its tests passed on macOS with all features and all three databases. **Not run since.** **On Linux: NOT TESTED** |
+| Known vulnerabilities | None in 222 dependencies, with the list of 31 December 2026 |
+| `cargo package` | 179 files, packed three times with the same checksum. **On Linux** its tests passed in CI on `39b6ab9`, with all features and all three databases. The package of `ed36f2f` itself was not tested on its own |
 | Migrations from an empty and from older schemas, on each database | Passed, part of the tests |
 
 ## Security
@@ -183,7 +184,7 @@ It is published as **not for production**, so these are fewer.
 
 | | Gate | Who |
 | --- | --- | --- |
-| 1 | A verified release commit: all checks here and in CI on the same state. Everything in CI passed on `39b6ab9`, as a rehearsal. The commit that is released needs it again | Agent, then owner |
+| 1 | A verified release commit: all checks here and in CI on the same state. All checks here passed on `ed36f2f`. **In CI, only what a pull request runs: the owner skipped the rest** on 31 December 2026, because it had passed on the same code | Done, with that exception |
 | 2 | A private way to report a vulnerability. `SECURITY.md` exists, and GitHub's private reporting is on since 30 December 2026 (checked through its API). **Closed** on 31 December 2026: the owner confirms that GitHub's notifications arrive | Done |
 | 3 | The package tested on Linux with all three databases. **Passed** on 31 December 2026, on `39b6ab9` ([run](https://github.com/meccar/axum-identity/actions/runs/52879927501)) | Done |
 | 4 | RT-720, RT-721 and the fix of RT-A10-1 attacked by someone who did not write them. **Done**, in [two attacks](#the-second-attack). RT-721 and the fix held. The promise behind RT-720 did not (RT-A10-2). That is fixed, and [a third attack](#the-fix-of-rt-a10-2) on the fix held. **Closed** by the owner on 31 December 2026, together with both findings | Done |

@@ -3,8 +3,7 @@ use sqlx::{Database, Encode, Executor, FromRow, IntoArguments, Pool, QueryBuilde
 use std::collections::HashSet;
 use std::marker::PhantomData;
 
-use crate::core::abstractions::internal::{Page, PageRequest};
-use crate::core::abstractions::public::Dialect;
+use crate::core::abstractions::public::{Dialect, Page, PageRequest};
 use crate::core::abstractions::repository::{Entity, Repository};
 use crate::core::abstractions::rows_affected::RowsAffected;
 use crate::core::abstractions::sql_entity::{SqlEntity, SqlKey};

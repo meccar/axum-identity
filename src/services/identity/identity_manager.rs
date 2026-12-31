@@ -6,7 +6,7 @@ use ulid::Ulid;
 use crate::IdentityError;
 use crate::core::abstractions::identity_id::IdentityId;
 use crate::core::abstractions::identity_manager::TIdentityManager;
-use crate::core::abstractions::internal::PageRequest;
+use crate::core::abstractions::public::PageRequest;
 use crate::core::abstractions::repository::Repository;
 use crate::core::abstractions::security::{
 	DefaultPasswordValidator, PasswordHasher, PasswordOwner, PasswordValidator,
