@@ -260,7 +260,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **Proposed promise:** "This is a personal project. You get a first answer within 7 days, as far as possible." Change it if that is too much.
 - **Done when:** the file names the supported versions, the way to report and that promise, GitHub's private reporting is on, and you get its notifications.
 - **Proof:** `curl -s https://api.github.com/repos/meccar/axum-identity/private-vulnerability-reporting` answers `"enabled": true`
-- **Written** on 28 December 2026, in `163f3f1`: `SECURITY.md`, linked from the README and included in the package. It is on `master`. **Private reporting is on** since 30 December 2026: the proof command answers `"enabled": true`. **Not done yet:** you confirm that you get its notifications.
+- **Written** on 28 December 2026, in `163f3f1`: `SECURITY.md`, linked from the README and included in the package. It is on `master`. **Private reporting is on** since 30 December 2026: the proof command answers `"enabled": true`. **Done** on 31 December 2026: you confirmed that its notifications reach you.
 
 #### A-08: Correct the release documents
 - **Owner:** AGENT. **Needs:** A-01
@@ -276,7 +276,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **What:** a job on Linux that packs the crate, unpacks it elsewhere and runs its tests on all three databases. The default features in the test list. `cargo doc` with warnings as errors. `--locked` in the normal jobs, and a weekly job after `cargo update`.
 - **Done when:** all jobs pass on GitHub, and the log of the package job shows PostgreSQL and MySQL without `NOT RUN`.
 - **Proof:** the CI run. In the unpacked package: `REQUIRE_DB_TESTS=1 cargo test --all-features`
-- **Written** on 30 December 2026, in `4a205e9`. The [run for pull request 8](https://github.com/meccar/axum-identity/actions/runs/52680268900) passed: default features, documentation, `--locked`, and the reduced tests on all three databases, in 12 minutes instead of 28. **Not done until a run started by hand has passed:** the package, all feature sets and newer dependencies have not run there.
+- **Written** on 30 December 2026, in `4a205e9`. The [run for pull request 8](https://github.com/meccar/axum-identity/actions/runs/52680268900) passed: default features, documentation, `--locked`, and the reduced tests on all three databases, in 12 minutes instead of 28. **Done** on 31 December 2026: the [run started by hand](https://github.com/meccar/axum-identity/actions/runs/52879927501) passed, with the package, all feature sets and newer dependencies.
   - `make test-package` packs, unpacks outside the repository and tests. CI runs it on Linux with all three databases.
   - The default features are in `make lint`, `check`, `test` and `test-databases`. `make doc` is new, and part of `make verify`.
   - CI passes `--locked` through `CARGO_FLAGS`.
@@ -326,6 +326,7 @@ The first way does not hold you up: you can use the crate in your own projects, 
 - **What:** sign in to crates.io with the GitHub account `meccar`, confirm your email address, and make a token that may only publish new crates and soon expires. Switch on two-factor for GitHub, because it is the key to crates.io.
 - **Done when:** the token exists. **Never paste it into a chat or a file of the repository.**
 - **Proof:** the token's page on crates.io
+- **Done** on 31 December 2026, as you say: the token is stored by Cargo on your machine. Nobody else has looked at it.
 
 #### A-13: Publish by hand
 - **Owner:** HUMAN. **Needs:** A-11, A-12, and your approval at stop 3

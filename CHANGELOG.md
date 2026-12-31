@@ -2,7 +2,7 @@
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow [Semantic Versioning](https://semver.org/). Until 1.0, a new minor version (`0.2`) may break the API and a patch version may not. A release candidate may be followed by breaking changes.
 
-## [0.1.0-rc.1]
+## [0.1.0-rc.1] - 2026-12-31
 
 The first published version. **Not for production:** see the known limits.
 

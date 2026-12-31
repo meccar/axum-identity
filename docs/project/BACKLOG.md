@@ -12,6 +12,7 @@ In order of priority, which only the Product Owner changes. What the present spr
 | B-10 | Review by fresh agents | Agents, in new sessions | todo | Release plan | - |
 | B-05 | Deal with the findings | Agents, Product Owner | todo | Release plan | - |
 | T-03 | Decide again about the timing difference (SEC-3) | Product Owner | todo | The decision is in the release decision, with a reason | - |
+| T-04 | Decide again about RT-A10-3 to RT-A10-6 (all low) | Product Owner | todo | Each is fixed, or accepted for 0.1.0 with a reason in the release decision | - |
 | B-04 | Review by a person from outside | Product Owner | blocked: nobody in sight | Release plan | - |
 | B-06 | Trusted publishing | Main session, Product Owner | todo | Release plan | - |
 | B-07 | Protect `master` and release tags | Product Owner | todo | Release plan | - |

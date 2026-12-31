@@ -217,3 +217,7 @@ A person is slower than this program, and so gets through less often. The exampl
 **Only the owner can close RT-A10-2.**
 
 **31 December 2026: the owner closed RT-A10-1 and RT-A10-2.** RT-A10-1 after two independent attacks on the fix, with CI passed on `aa7b5eb`. RT-A10-2 after one, before its fix was committed and before CI ran on it. RT-A10-3 to RT-A10-6 are not decided.
+
+**31 December 2026, later: the owner accepted RT-A10-3 to RT-A10-6 for `0.1.0-rc.1` only.** Reasons: [release decision](../../PRODUCTION_RELEASE_DECISION.md#open-findings-and-accepted-risks). Before 0.1.0 they are decided again.
+
+**RT-A10-2, 31 December 2026: committed as `86eee78`, and [CI passed](https://github.com/meccar/axum-identity/actions/runs/52878575425)** on `39b6ab9`, which has the same code.
