@@ -6,14 +6,14 @@
 
 | ID | Task | Owner | Status | Acceptance criteria | Evidence |
 | --- | --- | --- | --- | --- | --- |
-| **T-01** | **RT-A10-2 (medium): interrupts the sprint** | Main session | done | Fixed with a test over HTTP that fails without the fix, attacked by a fresh agent | RUN: [fix and attack](../PRODUCTION_RELEASE_DECISION.md#the-fix-of-rt-a10-2). Reviewed by a fresh agent. Closed by the Product Owner on 31 December 2026. Not committed, not in CI |
+| **T-01** | **RT-A10-2 (medium): interrupts the sprint** | Main session | done | Fixed with a test over HTTP that fails without the fix, attacked by a fresh agent | RUN: [fix and attack](../PRODUCTION_RELEASE_DECISION.md#the-fix-of-rt-a10-2). Reviewed by a fresh agent. Closed by the Product Owner on 31 December 2026. Commit `86eee78`, [CI passed](https://github.com/meccar/axum-identity/actions/runs/52878575425) |
 | A-10 | Attack the fix of RT-A10-1 a second time | Agent, in a session of its own | done | The [brief](../security/red-team/A10_NEXT_BRIEF.md) is done, the report is saved, and its strongest attacks were repeated | [Report](../security/red-team/A10_SECOND_REPORT.md). RUN again by the main session: [log](../security/red-team/REMEDIATION_LOG.md) |
-| T-02 | RT-A10-3 (low): fix or accept | Main session; Product Owner decides | review: documented, not accepted yet | Fixed with a test on MySQL, or accepted with a reason | [Checklist](../security-model.md#checklist-for-host-applications) |
-| A-01 | Merge `develop` into `master` | Product Owner | review | [A-01](../RELEASE_PLAN.md#a-01-keep-the-documents-on-develop-and-master-without-broken-links-and-lost-files) | [Pull request 9](https://github.com/meccar/axum-identity/pull/9), [CI passed on `aa7b5eb`](https://github.com/meccar/axum-identity/actions/runs/52725662790). A new commit needs a new run |
-| A-07 | Switch on private vulnerability reporting | Product Owner | review | [A-07](../RELEASE_PLAN.md#a-07-a-private-way-to-report-vulnerabilities) | RUN on 30 December 2026: GitHub's API answers `"enabled": true`. Missing: that its notifications reach the Product Owner |
-| A-12 | Account and token for crates.io | Product Owner | todo | [A-12](../RELEASE_PLAN.md#a-12-account-and-token) | - |
-| A-09 | Full CI run, started by hand | Product Owner starts it, main session checks it | todo | [A-09](../RELEASE_PLAN.md#a-09-close-the-gaps-in-ci) | - |
-| A-11 | Freeze and verify | Main session | todo | [A-11](../RELEASE_PLAN.md#a-11-freeze-and-verify) | - |
+| T-02 | RT-A10-3 (low): fix or accept | Main session; Product Owner decides | done | Fixed with a test on MySQL, or accepted with a reason | Accepted by the Product Owner on 31 December 2026, for rc.1: [reason](../PRODUCTION_RELEASE_DECISION.md#open-findings-and-accepted-risks). Documented in the [checklist](../security-model.md#checklist-for-host-applications) |
+| A-01 | Merge `develop` into `master` | Product Owner | review | [A-01](../RELEASE_PLAN.md#a-01-keep-the-documents-on-develop-and-master-without-broken-links-and-lost-files) | [Pull request 9](https://github.com/meccar/axum-identity/pull/9), [CI passed on `aa7b5eb`](https://github.com/meccar/axum-identity/actions/runs/52725662790). [Passed](https://github.com/meccar/axum-identity/actions/runs/52878575425) on `39b6ab9`, on 31 December 2026 |
+| A-07 | Switch on private vulnerability reporting | Product Owner | done | [A-07](../RELEASE_PLAN.md#a-07-a-private-way-to-report-vulnerabilities) | RUN on 30 December 2026: GitHub's API answers `"enabled": true`. The Product Owner confirmed on 31 December 2026 that its notifications arrive |
+| A-12 | Account and token for crates.io | Product Owner | done | [A-12](../RELEASE_PLAN.md#a-12-account-and-token) | Said by the Product Owner on 31 December 2026. The token is stored by Cargo on their machine, and was not looked at |
+| A-09 | Full CI run, started by hand | Product Owner starts it, main session checks it | done | [A-09](../RELEASE_PLAN.md#a-09-close-the-gaps-in-ci) | [All six jobs passed](https://github.com/meccar/axum-identity/actions/runs/52879927501) on `39b6ab9`, on 31 December 2026. Logs not read: a missing database fails the jobs |
+| A-11 | Freeze and verify | Main session | doing | [A-11](../RELEASE_PLAN.md#a-11-freeze-and-verify) | - |
 | A-13 | Tag, then publish | Product Owner | todo | [A-13](../RELEASE_PLAN.md#a-13-publish-by-hand) | - |
 | A-14 | Look at the result | Main session | todo | [A-14](../RELEASE_PLAN.md#a-14-look-at-the-result) | - |
 
@@ -21,7 +21,7 @@
 
 ## Needs the Product Owner
 
-1. RT-A10-3, RT-A10-4 and RT-A10-5 (all low) are documented: accept them for rc.1? RT-A10-6 (low, new): accept it, or put it into the backlog?
-2. A-07: do GitHub's notifications arrive?
+1. A-11: commit and push the release commit, then start the full CI run by hand on `develop`.
+2. A-01: merge pull request 9, after A-11.
 
 The meetings of this sprint: [sprints/01.md](sprints/01.md).
