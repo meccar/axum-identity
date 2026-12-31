@@ -20,7 +20,7 @@ use axum::http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode};
 use axum::middleware::from_fn_with_state;
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{delete, get, post};
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use axum_identity::infra::stores::user_account_store::SqlUserAccountStore;
 use axum_identity::web::auth::{
@@ -233,19 +233,29 @@ async fn sessions(
 	Ok(Json(sessions.collect()))
 }
 
+/// Ends another session. **Takes the current password, and with two-factor on also a code:** otherwise
+/// a thief with a stolen session could end each new one of the owner, before the owner has changed the
+/// password. Five wrong passwords end the session that they come from.
 async fn end_session(
 	State(state): State<AppState>,
 	AuthenticatedUser(user): AuthenticatedUser,
+	SessionToken(session): SessionToken,
 	Path(id): Path<String>,
-) -> Result<StatusCode, Error> {
+	Json(input): Json<Proof>,
+) -> Result<Response, Error> {
+	if input.code.is_none() && state.two_factor.status(user.id()).await?.enabled {
+		return Err(IdentityError::ProofRequired);
+	}
+	let cookie = RenewedCookie::prepare(&state, &user).await?;
+	let cookie = cookie.with(&prove(&state, session.expose(), &input).await?);
 	// The ID of the signed-in user, so that nobody can end someone else's session.
-	Ok(
-		if state.sign_in.revoke_session_by_id(user.id(), &id).await? {
-			StatusCode::NO_CONTENT
-		} else {
-			StatusCode::NOT_FOUND
-		},
-	)
+	let ended = state.sign_in.revoke_session_by_id(user.id(), &id).await;
+	// The session has its new token already, so the browser needs the cookie whatever happened.
+	Ok(match ended {
+		Ok(true) => (cookie, StatusCode::NO_CONTENT).into_response(),
+		Ok(false) => (cookie, StatusCode::NOT_FOUND).into_response(),
+		Err(error) => (cookie, error).into_response(),
+	})
 }
 
 /// The cookie for the next token of a session. If the user wanted to stay signed in, it has to outlive
@@ -337,9 +347,25 @@ async fn change_password(
 #[derive(Deserialize)]
 struct Proof {
 	password: String,
-	/// `change_password` and `change_email` need it from a user with two-factor on. The two-factor
-	/// settings do not: they take a code themselves, and no code works twice.
+	/// `change_password`, `change_email` and `end_session` need it from a user with two-factor on. The
+	/// two-factor settings do not: they take a code themselves, and no code works twice.
 	code: Option<String>,
+}
+
+/// Checks the password, and the code if there is one. Returns the new token of the session.
+async fn prove(state: &AppState, session: &str, proof: &Proof) -> Result<SecretToken, Error> {
+	if let Some(code) = &proof.code {
+		let factor = second_factor(code);
+		let confirmed = state
+			.two_factor
+			.confirm_identity(session, &proof.password, factor);
+		confirmed.await
+	} else {
+		state
+			.sign_in
+			.confirm_password(session, &proof.password)
+			.await
+	}
 }
 
 /// Before something sensitive: the managers refuse it without a recent proof.
@@ -350,15 +376,7 @@ async fn confirm_password(
 	Json(input): Json<Proof>,
 ) -> Result<impl IntoResponse, Error> {
 	let cookie = RenewedCookie::prepare(&state, &user).await?;
-	let (session, password) = (session.expose(), &input.password);
-	let token = if let Some(code) = &input.code {
-		let factor = second_factor(code);
-		let confirmed = state.two_factor.confirm_identity(session, password, factor);
-		confirmed.await?
-	} else {
-		state.sign_in.confirm_password(session, password).await?
-	};
-	let cookie = cookie.with(&token);
+	let cookie = cookie.with(&prove(&state, session.expose(), &input).await?);
 	Ok((cookie, StatusCode::NO_CONTENT))
 }
 
@@ -532,7 +550,7 @@ pub(crate) fn app(sign_in: SignIn, browsers: CookieSessions, keys: SecretKeys) -
 		.route("/logout", post(logout))
 		.route("/me", get(me))
 		.route("/sessions", get(sessions))
-		.route("/sessions/{id}", delete(end_session))
+		.route("/sessions/{id}/end", post(end_session))
 		.route("/password/change", post(change_password))
 		.route("/password/confirm", post(confirm_password))
 		.route("/email/change", post(change_email))

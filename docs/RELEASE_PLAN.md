@@ -169,7 +169,7 @@ Release build, default Argon2 settings, databases on the same machine. 400 attem
 5. **Done, in `ec4d240`:** the version is `0.1.0` (A-04).
 6. **Done on 29 December 2026, not committed:** the timing difference is not listed as a risk, and the release decision is stale (A-08).
 7. The package has not been tested on Linux, and CI does not cover the default features (A-09). **Default features: closed**, CI passed with them on `4a205e9` on 30 December 2026. **The package on Linux: still open**, because a pull request does not test it. It needs a run started by hand.
-8. RT-720 and RT-721 have not been checked independently (A-10). **Checked in part on 30 December 2026. It found a high defect, RT-A10-1. Fixed in `cb627ea` on the local `develop`, and an independent attack on the fix held. It blocks rc.1 until a second one has closed the gaps.**
+8. RT-720 and RT-721 have not been checked independently (A-10). **Checked in part on 30 December 2026. It found a high defect, RT-A10-1. Fixed in `cb627ea` on the local `develop`, and an independent attack on the fix held. A second one held too, but found RT-A10-2 to be worse than known. That is fixed too, and a third attack held. You closed both on 31 December 2026.**
 9. No verified release commit exists, because all of this changes files (A-11).
 10. **Fixed on 28 December 2026, in `163f3f1`:** CI failed on `ec4d240`. On MySQL, different users who signed in at about the same time could deadlock when a session got a new token. Cause, fix and evidence: [remediation log](security/red-team/REMEDIATION_LOG.md), at the end. **Closed:** CI passed on `163f3f1`.
 
@@ -304,7 +304,8 @@ The first way does not hold you up: you can use the crate in your own projects, 
   - RT-A10-2, low to medium, was found by reading then, and reproduced later.
   - `change_email` and the email change by token were a lead of the same kind. Tests on all three databases confirmed both on 30 December 2026: [details](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in).
   - **Fixed** in `cb627ea`, on the local `develop`.
-  - **The fix was attacked** on 30 December 2026 by a session that did not write it: [report](security/red-team/A10_FIX_REPORT.md). It held, and so did the four missing races with the default isolation levels. New: RT-A10-3, low, on MySQL with `READ COMMITTED`. **Next:** a [second attack](security/red-team/A10_NEXT_BRIEF.md), over HTTP and on every other operation that trusts a recent sign-in.
+  - **The fix was attacked** on 30 December 2026 by a session that did not write it: [report](security/red-team/A10_FIX_REPORT.md). It held, and so did the four missing races with the default isolation levels. New: RT-A10-3, low, on MySQL with `READ COMMITTED`. Then a [second attack](security/red-team/A10_SECOND_REPORT.md), over HTTP and on every other operation that trusts a recent sign-in, on the same day: **the fix held again.**
+  - **Promise 1 was still broken, by RT-A10-2:** a thief who keeps ending sessions kept the owner of the browser example from changing the password. **Fixed** on 30 December 2026, and a [third attack](PRODUCTION_RELEASE_DECISION.md#the-fix-of-rt-a10-2) on the fix held. **You closed it and RT-A10-1 on 31 December 2026.**
 
 #### A-11: Freeze and verify
 - **Owner:** AGENT; HUMAN commits, merges and pushes. **Needs:** A-01 to A-10

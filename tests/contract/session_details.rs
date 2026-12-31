@@ -220,6 +220,58 @@ async fn use_never_extends_the_absolute_limit() {
 	assert_eq!(info(&sign_in, &token).await, None);
 }
 
+/// A use moves the idle limit, which writes to the session, while something else ends it. Whichever
+/// comes first, the session is over afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn use_never_saves_a_session_that_is_being_ended() {
+	let db = db!(migrated());
+	let sign_in = idle_hour(&db);
+	let alice = register(&sign_in, "alice").await;
+	let manager = sign_in.identity_manager();
+	for (how, state) in [
+		("by its ID", "idle_expires_at = {soon}"),
+		("everywhere", "idle_expires_at = {soon}"),
+		("not used", "idle_expires_at = {now}"),
+		("too old", "idle_expires_at = {soon}, expires_at = {now}"),
+	] {
+		let mut successes = 0;
+		for round in 0..20_u64 {
+			let token = sign_in.create_session(&alice).await.unwrap();
+			let id = info(&sign_in, &token).await.unwrap();
+			let id = id.id().unwrap();
+			let state = state
+				.replace("{soon}", &(now() + 30).to_string())
+				.replace("{now}", &now().to_string());
+			run(&db, format!("UPDATE security_tokens SET {state}")).await;
+			let mut requests = JoinSet::new();
+			for _ in 0..3 {
+				let (sign_in, token) = (sign_in.clone(), token.expose().to_owned());
+				requests.spawn(async move {
+					let found = sign_in.authenticate_session(&token).await.unwrap();
+					found.is_some()
+				});
+			}
+			tokio::time::sleep(std::time::Duration::from_micros(round % 10 * 200)).await;
+			match how {
+				"by its ID" => {
+					let ended = sign_in.revoke_session_by_id(&alice.id, id).await;
+					assert!(ended.unwrap());
+				}
+				"everywhere" => assert_eq!(sign_in.revoke_sessions(&alice.id).await.unwrap(), 1),
+				_ => assert_eq!(manager.delete_expired_tokens().await.unwrap(), 1),
+			}
+			let live = requests.join_all().await;
+			successes += live.iter().filter(|live| **live).count();
+			assert_eq!(info(&sign_in, &token).await, None, "{how}, round {round}");
+			let left = "SELECT COUNT(*) FROM security_tokens";
+			assert_eq!(number(&db, left).await, Some(0), "{how}, round {round}");
+		}
+		// Otherwise this would show nothing.
+		let ended_already = matches!(how, "not used" | "too old");
+		assert_eq!(successes == 0, ended_already, "{how}: {successes}");
+	}
+}
+
 async fn stored_hash(db: &TestDb) -> String {
 	sqlx::query_scalar("SELECT token_hash FROM security_tokens")
 		.fetch_one(&db.pool)

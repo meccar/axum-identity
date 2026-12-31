@@ -146,9 +146,16 @@ async fn the_browser_example_signs_in_works_and_signs_out() {
 	let sessions = laptop.sessions().await;
 	assert_eq!(sessions.len(), 2);
 	let other = sessions.iter().find(|session| session["current"] == false);
-	let path = format!("/sessions/{}", other.unwrap()["id"].as_str().unwrap());
-	assert_eq!(laptop.call("DELETE", &path, Value::Null).await.0, 204);
-	assert_eq!(laptop.call("DELETE", &path, Value::Null).await.0, 404);
+	let path = format!("/sessions/{}/end", other.unwrap()["id"].as_str().unwrap());
+	let proof = json!({"password": first});
+	for expected in [204, 404] {
+		let old = laptop.cookie.clone();
+		let (status, _) = laptop.call("POST", &path, proof.clone()).await;
+		assert_eq!(status, expected);
+		// The proof gives this session a new token.
+		assert_ne!(laptop.cookie, old);
+		assert_eq!(laptop.load().await.0, 200);
+	}
 	assert_eq!(phone.load().await.0, 401);
 
 	// Without the CSRF token, nothing changes.
@@ -450,8 +457,10 @@ async fn signing_out_with_an_outdated_token_is_not_called_a_success() {
 	assert_eq!(owner.login(password).await, 204);
 	let sessions = owner.sessions().await;
 	let other = sessions.iter().find(|session| session["current"] == false);
-	let path = format!("/sessions/{}", other.unwrap()["id"].as_str().unwrap());
-	assert_eq!(owner.call("DELETE", &path, Value::Null).await.0, 204);
+	let path = format!("/sessions/{}/end", other.unwrap()["id"].as_str().unwrap());
+	let proof = json!({"password": password});
+	assert_eq!(owner.call("POST", &path, proof).await.0, 204);
+	owner.load().await;
 	assert_eq!(thief.load().await.0, 401);
 	assert_eq!(owner.call("POST", "/logout", Value::Null).await.0, 204);
 }
@@ -512,4 +521,180 @@ async fn a_stolen_session_does_not_use_up_the_password_changes_of_the_owner() {
 	assert_eq!(owner.login(password).await, 204);
 	let change = json!({"current": password, "new": "another good password"});
 	assert_eq!(owner.call("POST", "/password/change", change).await.0, 204);
+}
+
+/// RT-A10-2: someone with a stolen session, but without the password, ends every other session as
+/// soon as it appears. The owner must still be able to sign in and change the password.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_thief_who_sweeps_sessions_does_not_stop_a_new_password() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let (mut password, mut next) = ("correct horse battery", "another horse battery");
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	for round in 0..5 {
+		// New limits each time.
+		let browsers = CookieSessions::new(ORIGIN).unwrap().require_csrf_token();
+		let app = browser_app::app(sign_in.clone(), browsers, keys());
+		let mut thief = Browser::new(&app, [192, 0, 2, 1]);
+		assert_eq!(thief.login(password).await, 204);
+		let (seen, mut sweeps) = tokio::sync::watch::channel(0);
+		let sweeping = tokio::spawn(async move {
+			let mut guesses = 0;
+			// Until the new password ends the stolen session.
+			while thief.load().await.0 == 200 {
+				for session in thief.sessions().await {
+					if session["current"] == false {
+						let path = format!("/sessions/{}", session["id"].as_str().unwrap());
+						thief.call("DELETE", &path, Value::Null).await;
+						let path = format!("{path}/end");
+						// The fifth wrong password would end the stolen session, and the sweep with it.
+						let body = if guesses < 4 {
+							guesses += 1;
+							json!({"password": "wrong"})
+						} else {
+							json!({})
+						};
+						let (status, _) = thief.call("POST", &path, body).await;
+						assert!(matches!(status, 401 | 422), "{status}");
+						seen.send_modify(|seen| *seen += 1);
+					}
+				}
+			}
+		});
+		let mut owner = Browser::new(&app, [192, 0, 2, 2]);
+		assert_eq!(owner.login(password).await, 204);
+		// Otherwise this would show nothing.
+		sweeps.wait_for(|seen| *seen > 0).await.unwrap();
+		let change = json!({"current": password, "new": next});
+		let (status, _) = owner.call("POST", "/password/change", change).await;
+		assert_eq!(status, 204, "round {round}");
+		sweeping.await.unwrap();
+		assert_eq!(owner.load().await.0, 200);
+		std::mem::swap(&mut password, &mut next);
+	}
+}
+
+/// RT-A10-2: guesses are counted, and the fifth ends the session that they come from.
+#[tokio::test]
+async fn ending_another_session_takes_the_password() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let app = browser_app::app(sign_in, CookieSessions::new(ORIGIN).unwrap(), keys());
+	let mut thief = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(thief.login(password).await, 204);
+	let mut owner = Browser::new(&app, [192, 0, 2, 2]);
+	assert_eq!(owner.login(password).await, 204);
+	let sessions = thief.sessions().await;
+	let id = |current: bool| {
+		let session = sessions
+			.iter()
+			.find(|session| session["current"] == current);
+		session.unwrap()["id"].as_str().unwrap().to_owned()
+	};
+	let path = format!("/sessions/{}/end", id(false));
+	for body in [Value::Null, json!({}), json!({"code": "123456"})] {
+		assert_eq!(thief.call("POST", &path, body).await.0, 422);
+	}
+	let old = format!("/sessions/{}", id(false));
+	assert_eq!(thief.call("DELETE", &old, Value::Null).await.0, 404);
+	for i in 0..5 {
+		assert_eq!(thief.load().await.0, 200, "{i}");
+		let wrong = json!({"password": format!("wrong {i}")});
+		assert_eq!(thief.call("POST", &path, wrong).await.0, 401, "{i}");
+	}
+	assert_eq!(thief.load().await.0, 401);
+	assert_eq!(owner.load().await.0, 200);
+	assert_eq!(owner.sessions().await.len(), 1);
+
+	// Someone who knows the password still cannot end the session of another user.
+	let mut bob = UserAccount::<String>::create("bob");
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let users = sign_in.identity_manager();
+	users.create(&mut bob, password).await.unwrap();
+	let token = sign_in.create_session(&bob).await.unwrap();
+	let sessions = sign_in.list_sessions(&bob.id).await.unwrap();
+	let path = format!("/sessions/{}/end", sessions[0].id().unwrap());
+	let proof = json!({"password": password});
+	assert_eq!(owner.call("POST", &path, proof).await.0, 404);
+	let user = sign_in.find_session_user(token.expose()).await.unwrap();
+	assert_eq!(user.unwrap().id, bob.id);
+}
+
+/// Someone may have the password as well as a stolen session. With two-factor on, that must not be
+/// enough to keep the owner out.
+#[tokio::test]
+async fn ending_another_session_takes_a_code_with_two_factor_on() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let app = browser_app::app(
+		sign_in.clone(),
+		CookieSessions::new(ORIGIN).unwrap(),
+		keys(),
+	);
+	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(browser.login(password).await, 204);
+	let proof = json!({"password": password});
+	let (_, enrollment) = browser
+		.call("POST", "/two-factor/enroll", proof.clone())
+		.await;
+	let secret = enrollment["secret"].as_str().unwrap();
+	let first = json!({"code": code(secret)});
+	let (status, codes) = browser.call("POST", "/two-factor/confirm", first).await;
+	assert_eq!(status, 200);
+	let mut phone = Browser::new(&app, [192, 0, 2, 2]);
+	assert_eq!(phone.login(password).await, 202);
+	let recovery = json!({"code": codes[0]});
+	assert_eq!(phone.call("POST", "/login/code", recovery).await.0, 204);
+	let sessions = browser.sessions().await;
+	let other = sessions.iter().find(|session| session["current"] == false);
+	let path = format!("/sessions/{}/end", other.unwrap()["id"].as_str().unwrap());
+
+	assert_eq!(browser.call("POST", &path, proof).await.0, 403);
+	let wrong = json!({"password": password, "code": "1"});
+	assert_eq!(browser.call("POST", &path, wrong).await.0, 401);
+	assert_eq!(phone.load().await.0, 200);
+	let right = json!({"password": password, "code": codes[1]});
+	assert_eq!(browser.call("POST", &path, right).await.0, 204);
+	assert_eq!(phone.load().await.0, 401);
+	assert_eq!(browser.load().await.0, 200);
+}
+
+/// The database fails after the password was accepted. The session has a new token by then, so the
+/// browser must get it.
+#[tokio::test]
+async fn a_failure_while_ending_another_session_does_not_cost_this_one() {
+	let db = db!(migrated());
+	let sign_in = browser_app::sign_in(db.pool.clone());
+	let password = "correct horse battery";
+	let mut alice = UserAccount::<String>::create("alice");
+	let users = sign_in.identity_manager();
+	users.create(&mut alice, password).await.unwrap();
+	let app = browser_app::app(
+		sign_in.clone(),
+		CookieSessions::new(ORIGIN).unwrap(),
+		keys(),
+	);
+	let mut browser = Browser::new(&app, [192, 0, 2, 1]);
+	assert_eq!(browser.login(password).await, 204);
+	sign_in.create_session(&alice).await.unwrap();
+	let sessions = browser.sessions().await;
+	let other = sessions.iter().find(|session| session["current"] == false);
+	let path = format!("/sessions/{}/end", other.unwrap()["id"].as_str().unwrap());
+	let failure = "CREATE TRIGGER failure BEFORE DELETE ON security_tokens \
+	               BEGIN SELECT RAISE(ABORT, 'failure'); END";
+	sqlx::raw_sql(failure).execute(&db.pool).await.unwrap();
+	let proof = json!({"password": password});
+	assert_eq!(browser.call("POST", &path, proof).await.0, 500);
+	assert_eq!(browser.load().await.0, 200);
+	assert_eq!(browser.sessions().await.len(), 2);
 }

@@ -152,3 +152,68 @@ On that branch, the log uses the name RT-A10-2 for the race against `revoke_sess
 **Cause of RT-A10-3, as the report explains it:** `revoke_sessions` deletes by user, and the new token moves the row while the `DELETE` runs. With `REPEATABLE READ`, MySQL's default, the locks prevent it. The [checklist](../../security-model.md#checklist-for-host-applications) already says to leave the isolation level. **Open:** nothing was changed.
 
 One test of the attacker failed when run for both isolation levels at once, because it uses the same user names twice. Alone, each level ran. What is still missing is in the [brief for the second attack](A10_NEXT_BRIEF.md).
+
+**Second attack on the fix of RT-A10-1, 30 December 2026.** By another session that wrote neither the fix nor the first attack, on `177abd4`, which has the same code as `cb627ea`: [report](A10_SECOND_REPORT.md), saved unchanged. Whoever keeps this log read its attacks and ran all of them again, on SQLite, PostgreSQL 17 and MySQL 8.4, with nothing "NOT RUN". Rounds for each race: 100 on SQLite and PostgreSQL, 300 on MySQL.
+
+| Finding | Report | Repeated here |
+| --- | --- | --- |
+| RT-A10-1 | Held | **Held.** At most 5 passwords checked in one session, with 40 requests at once, also dropped ones. No success, on all three databases and over HTTP. The control without a count checked 40 of 40. **Only the owner can close it** |
+| `revoke_sessions` in races | Held with the default isolation levels | **Held:** none left in 20,500 races, except new sign-ins at that moment, as documented. The control left 350 to 816 of 1,800 |
+| A new password against a sign-in with the old one | Held | **Held:** no session with the old password was left. The control left some on every database |
+| RT-A10-3 | Low. 17, 9 and 1 of 1,200, by operation (owner's `confirm_password`, `confirm_email_change`, `confirm_enrollment`). A thief without the password cannot cause it | **The same, and once also in the same session** (`confirm_email_change`, 1 of 300). 49 of 12,300 in all. A thief alone: 0 of 900. **But a thief who sends requests while the owner confirms the password makes it likelier:** 42 of 900 |
+| RT-A10-2 | "Low to medium". The owner cannot change the password while a thief ends sessions: 0 of 60 | **Confirmed on all three databases, and worse over HTTP:** see below |
+| Reset by mail against such a thief | Always works with the default isolation levels, also with two-factor | **The same:** 100 of 100 in each case. On PostgreSQL with `REPEATABLE READ`, 23 and 31 of 100 resets failed with a serialization error and changed nothing |
+
+**RT-A10-2 through the router of the browser example**, on SQLite, 40 rounds for each line. The owner signs in and acts as fast as a program can:
+
+| The thief looks for sessions | The owner changes the password | The owner first ends the thief's session, then changes it |
+| --- | --- | --- |
+| never (control) | 40 of 40 | 40 of 40 |
+| without a pause | **0** | **1** |
+| every 20 ms | **0** | 33 |
+| every 100 ms | **2** | 38 |
+| every second | 35 | 40 |
+
+A person is slower than this program, and so gets through less often. The example has no reset by mail and no other way out. **So promise 1 of A-10 does not hold:** "a stolen session without the password cannot keep the owner from changing the password". Whoever keeps this log proposes **medium** ("a protection fails in part"). The owner decides.
+
+**Corrections to the report**, which stays as it is:
+
+- "No finding above Low" does not agree with its own "Low-Medium" for RT-A10-2.
+- It says that the ending of sessions (P3.1) went through the router. The code calls the library. Only the repetition used the router.
+- "Reproduced on 3 DBs" for RT-A10-2: its own numbers are from SQLite. The repetition has all three.
+
+**New IDs.** Both were run by the report and again here, on all three databases:
+
+- **RT-A10-4 (low), open.** A host that lets a user of `find_recently_authenticated_user` set a first password with `add_password` gives the account to a thief with such a session. No example does. The documentation of the method names user name and address, but not this. It belongs to RT-X1.
+- **RT-A10-5 (low), open.** A thief with a recent session and **one unused code** can make new recovery codes. They still work as the second step after `revoke_sessions` and a reset of the password. They do not replace the password. The attack got its unused code by clearing the replay guard in the database, not by seeing one in time.
+
+**Not tested:** what the report lists, and RT-A10-2 over HTTP on PostgreSQL and MySQL.
+
+**RT-A10-2, later on 30 December 2026: fixed, not committed.** The owner decided to fix it before rc.1. In the browser example, ending another session is now `POST /sessions/{id}/end` instead of `DELETE /sessions/{id}`. It takes the current password through `confirm_password`, and with two-factor on also a code through `confirm_identity`: someone with the password and a stolen session could otherwise do the same. Five wrong passwords end the session that they come from. No library code changed. `revoke_session_by_id` and `revoke_sessions` still check no password. The README, their documentation and the checklist now say what to ask for.
+
+- **Seen to fail before the fix:** `a_thief_who_sweeps_sessions_does_not_stop_a_new_password`. The owner got 401 in the first round.
+- **Tried in a real browser** by the same session, through the page: no password, the Enter key and a wrong password ended nothing, and the right one ended exactly one session. Only without two-factor.
+- **RT-A10-3, RT-A10-4 and RT-A10-5: documented**, together with errors from `revoke_sessions`. Nothing prevents them.
+- **New tests without a defect behind them:** using a session while it is ended or cleaned up never brings it back. RUN with 300 rounds for each of 4 ways to end it, on SQLite, and with `READ COMMITTED` and `REPEATABLE READ` on PostgreSQL and MySQL. Both forms of the Greek `s` are one letter.
+
+**Third attack, 30 December 2026, only on these changes.** By an agent that wrote none of them: [report](A10_THIRD_REPORT.md) and [addendum](A10_THIRD_REPORT_ADDENDUM.md), both saved unchanged. The addendum closes gaps of the report. Whoever keeps this log read the attacks and repeated them on SQLite.
+
+| Question | Report | Repeated here |
+| --- | --- | --- |
+| End another session without the password | Held | **Held** |
+| More than five guesses in a session | Held, but the parallel run finished 0 or 1 checks in each round, so it shows little | **Held, with an attack of its own over HTTP:** 40 requests at once in 8 rounds, half of them with dropped requests. Exactly 5 attempts were counted each time, and the owner stayed signed in. The control, 40 guesses in 40 sessions, counted 40 |
+| New password while a thief uses every route | 30 of 30, and 12 of 12 with two-factor | **The same.** Here the owner signs in before the thief starts. The test above covers the sign-in |
+| Two-factor turned off at the same moment | 0 of 15 got around the code | **The same** |
+| Thief and owner share a cookie | The owner's new password ends it. A thief's five guesses end it for both, and the owner signs in again | **The same** |
+
+| ID in the report | Here |
+| --- | --- |
+| NEW-1 | **No new ID.** A stranger who knows the user name can lock the sign-in for some minutes. That is the documented price of the lockout. The example has no reset by mail |
+| NEW-2 | **RT-A10-6 (low), open.** Someone with a session stolen in the last 5 minutes, without the password, can pause the authenticator for 15 minutes with five wrong codes to `disable` or `regenerate_recovery_codes`. Known until now only for someone who knows the password (RT-601). They cannot disable it, and a recovery code still works. Repeated here. The code is older than this fix |
+| NEW-3 | **Corrected.** The new test about the thief also passed without the password check, because its thief sent no password. Now it sends a wrong one, and fails if the check is taken out. RUN |
+
+**Corrections to the report**, which stays as it is: the claim about errors of `revoke_sessions` on PostgreSQL and about `READ COMMITTED` was not run again. The evidence is that of the second attack.
+
+**Only the owner can close RT-A10-2.**
+
+**31 December 2026: the owner closed RT-A10-1 and RT-A10-2.** RT-A10-1 after two independent attacks on the fix, with CI passed on `aa7b5eb`. RT-A10-2 after one, before its fix was committed and before CI ran on it. RT-A10-3 to RT-A10-6 are not decided.

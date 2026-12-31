@@ -26,7 +26,13 @@
 	<button id="logout">Sign out</button>
 
 	<h2>Sessions</h2>
-	<ul id="sessions"></ul>
+	<form id="end-session">
+		<p>To end another one, enter your password first. A new password ends all others.</p>
+		<p><label>Password <input name="password" type="password" autocomplete="current-password" required></label></p>
+		<p id="session-code"><label>Code from your app, or a recovery code
+			<input name="code" autocomplete="one-time-code"></label></p>
+		<ul id="sessions"></ul>
+	</form>
 
 	<h2>Change password</h2>
 	<form id="password">

@@ -135,6 +135,7 @@ flowchart TD
 
 - Sign-out is a `POST`: it deletes the row, then clears the cookie. If the database fails, the answer is a 500 and the user is told that the session may still be open. If the token has no session any more, someone may have given the session another one: the example answers 401 and says so.
 - `revoke_session_by_id` looks up the token hash and deletes by it, because another condition can deadlock on MySQL. If the session gets a new token in between, it looks again.
+- **Before a user ends another session, the host asks for the current password**, and with two-factor on for a code: the library does not (RT-A10-2).
 - `list_sessions(user_id)` returns at most 1000 sessions, with their ID, start, methods and, with an idle limit, the last use. Never a hash. `revoke_session_by_id(user_id, session_id)` checks the owner in the same statement.
 
 ## Public API changes

@@ -30,7 +30,7 @@ async function show(message = "") {
 	$("two-factor-status").textContent = me.two_factor
 		? `On. ${me.recovery_codes_left} recovery codes left.`
 		: "Off.";
-	$("current-code").hidden = $("password-code").hidden = !me.two_factor;
+	for (const id of ["session-code", "current-code", "password-code"]) $(id).hidden = !me.two_factor;
 	for (const button of $("two-factor").querySelectorAll("button")) {
 		button.hidden = !me.two_factor && button.value !== "enroll";
 	}
@@ -46,7 +46,8 @@ function sessionItem(session) {
 	} else {
 		const button = document.createElement("button");
 		button.textContent = "End";
-		button.onclick = () => act("DELETE", `/sessions/${session.id}`, null, "Session ended.");
+		button.type = "button"; // Otherwise the Enter key would end the first one.
+		button.onclick = () => endSession(session.id);
 		item.append(button);
 	}
 	return item;
@@ -84,6 +85,14 @@ $("code").onsubmit = async (event) => {
 	// The server does not say whether another code can help: after five, start again.
 	$("message").textContent = `${await explain(response)}. Try the next code, or reload the page.`;
 };
+$("end-session").onsubmit = (event) => event.preventDefault();
+async function endSession(id) {
+	const form = $("end-session");
+	if (!form.reportValidity()) return;
+	const { password, code } = Object.fromEntries(new FormData(form));
+	form.reset();
+	await act("POST", `/sessions/${id}/end`, { password, code: code || null }, "Session ended.");
+}
 $("two-factor").onsubmit = async (event) => {
 	event.preventDefault();
 	const action = event.submitter.value;

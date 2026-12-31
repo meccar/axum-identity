@@ -715,6 +715,10 @@ where
 	/// reset. For those, take the current password too, as [`Self::change_email`] does. Use this helper
 	/// only where a recent sign-in is the bar.
 	///
+	/// **It is not enough for a first password either.** A user without one has none to ask for, and
+	/// [`TIdentityManager::add_password`] would give the account to whoever stole the session. Send a
+	/// mail to the confirmed address instead, for example with a token for a password reset.
+	///
 	/// [`Self::confirm_password`] gives a fresh proof, and to a user with two-factor on
 	/// `TwoFactorManager::confirm_identity`.
 	///
@@ -1023,6 +1027,12 @@ where
 	///
 	/// Pass the ID of the signed-in user, not one from the request.
 	///
+	/// **Before you end another session than the current one, ask for the current password** with
+	/// [`Self::confirm_password`], and with two-factor on for a code as well, with
+	/// `TwoFactorManager::confirm_identity`. This method checks neither. Otherwise someone with a stolen
+	/// session can end each new one of the owner, who then never gets to change the password. Signing
+	/// out, which ends the current session, needs no proof.
+	///
 	/// # Errors
 	/// Returns an error if the store fails. The session is then still valid.
 	pub async fn revoke_session_by_id(
@@ -1080,8 +1090,17 @@ where
 	/// A sign-in that finishes at the same moment can start a new session. If the password may be
 	/// known to someone else, change it instead.
 	///
+	/// This checks no password. If the user asks for it, ask for the current one first, as with
+	/// [`Self::revoke_session_by_id`].
+	///
+	/// **On `MySQL`, keep the isolation level `REPEATABLE READ`**, which is its default. With
+	/// `READ COMMITTED`, this can miss a session that gets a new token at the same moment, for example
+	/// from [`Self::confirm_password`], and return without an error. Calling it again ends that one.
+	///
 	/// # Errors
-	/// Returns an error if the store fails. The sessions are then still valid.
+	/// Returns an error if the store fails. **Sessions may then still be valid: do not tell the user
+	/// that they are signed out**, and call it again. With a stricter isolation level than the default,
+	/// `PostgreSQL` can answer with a serialization failure while a session is in use.
 	pub async fn revoke_sessions(
 		&self,
 		user_id: &TId,

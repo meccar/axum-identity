@@ -168,9 +168,12 @@ In the [report of 27 December 2026](security/red-team/RED_TEAM_REPORT.md). Tests
 | RT-721 | Fixed (was low) | `revoke_sessions` could fail with a deadlock on PostgreSQL and MySQL while a session was in use | It tries again by itself |
 | RT-412 | Fixed (was low) | The example of `web::limit` limited nothing | Corrected, and tested |
 | RT-413 | Fixed (was low) | The search for the CSRF token read 2 MiB, whatever the host allowed | A `DefaultBodyLimit` outside `authenticate_with` counts. One on the route itself comes too late |
-| RT-A10-1 | Fixed on `develop` (was high), **still open until a second attack**: [what is missing](PRODUCTION_RELEASE_DECISION.md#the-attack-on-the-fix) | A stolen session with a recent sign-in was enough to turn two-factor on, or to move the address and reset the password | Both take the current password. [Three ways in](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in). Tests: `tests/contract/takeover.rs` |
-| RT-A10-2 | **Open (low to medium)** | In the browser example, a stolen session can keep ending the owner's new ones | Limit the routes that list and end sessions, by user ID. A new password ends the stolen session |
-| RT-A10-3 | **Open (low)** | On MySQL with `READ COMMITTED`, `revoke_sessions` can miss a session that gets a new token at that moment: from `confirm_password`, `change_email`, `confirm_email_change` or turning two-factor on | Leave the default, `REPEATABLE READ`. Calling it again ends the session |
+| RT-A10-1 | Fixed (was high), closed on 31 December 2026: [two attacks held](PRODUCTION_RELEASE_DECISION.md#the-second-attack) | A stolen session with a recent sign-in was enough to turn two-factor on, or to move the address and reset the password | Both take the current password. [Three ways in](PRODUCTION_RELEASE_DECISION.md#rt-a10-1-three-ways-in). Tests: `tests/contract/takeover.rs` |
+| RT-A10-2 | Fixed (was medium), closed on 31 December 2026 | In the browser example, a stolen session could keep ending the owner's new ones, and so keep the owner from changing the password | Ending another session takes the current password, and a code with two-factor on. **Hosts have to do the same:** the library does not ask. [Details](PRODUCTION_RELEASE_DECISION.md#the-fix-of-rt-a10-2). Tests: `tests/sqlite/browser_example.rs` |
+| RT-A10-3 | Documented (low) | On MySQL with `READ COMMITTED`, `revoke_sessions` can miss a session that gets a new token at that moment: from `confirm_password`, `change_email`, `confirm_email_change` or turning two-factor on | Leave the default, `REPEATABLE READ`. Calling it again ends the session |
+| RT-A10-4 | Documented (low) | `find_recently_authenticated_user` before `add_password` lets a stolen session set a first password | Ask for more than a recent sign-in, such as a mail to the confirmed address |
+| RT-A10-5 | Documented (low) | With one unused code, a stolen session can make recovery codes that outlive a reset of the password | After a theft, make new recovery codes as well |
+| RT-A10-6 | **Open (low)** | A session stolen in the last 5 minutes can pause the authenticator for 15 minutes with wrong codes, without the password | It cannot disable it. A recovery code still works: offer one wherever you ask for a code |
 | RT-X1 | Documented (low) | `find_recently_authenticated_user` accepts such a session as well, and the checklist recommended it for everything sensitive | It says so now, and what else to ask for |
 
 #### Long input
@@ -488,6 +491,8 @@ The new hash is written only if the old one and the security stamp are still the
 
 Letters that only look alike, such as a Cyrillic `а`, are different characters and belong to different users. The crate does not warn about them.
 
+**Both forms of the Greek `s`, `σ` and `ς`, are the same letter,** because they have the same upper case. So `a@βόλοσ.example` finds the user with `a@βόλος.example`, although these can be two domains. The second one cannot register. Send mail only to the stored address, as the checklist says.
+
 ### SEC-13: `Deserialize` let a caller set protected fields (fixed)
 
 A handler taking `Json<UserAccount>` kept the caller's ID, `email_confirmed: true`, and a failure count of -2147483648 that defeats lockout. `UserAccount` is no longer `Deserialize`, so such a handler does not compile. `create` still keeps most of what the host sets in the struct, so that users can be imported, but refuses confirmed addresses (SEC-7).
@@ -571,6 +576,10 @@ Stored hashes are checked with the settings they contain, also with weaker ones,
 - [ ] Rate-limit sign-in and registration by IP address and account, before calling `authenticate`, and set a request timeout: sign-ins wait for a free place to hash. List your proxies in `TrustedProxies`.
 - [ ] For browsers, put all routes with `authenticate_with` in one place, and test that a `POST` with a foreign `Origin` gets 403, also at the sign-in.
 - [ ] At sign-in, revoke the session that the browser brought along. At sign-out, end the session first and then remove the cookie. Use `revoke_session_by_id` with the ID from `Principal::session`: it also ends a session that someone has just given another token. If you have only the token and `revoke_session` answers `false`, do not report success: tell the user to sign in again and look at the list of sessions.
+- [ ] **Before a user ends another session, or all of them, ask for the current password** with `confirm_password`, and with two-factor on for a code as well, with `confirm_identity`. `revoke_session_by_id` and `revoke_sessions` check neither. Otherwise a thief with a stolen session can end each new one of the owner and so prevent a new password (RT-A10-2). Do not use a limit by user ID instead: the thief could use it up.
+- [ ] If `revoke_sessions` returns an error, do not tell the user that they are signed out. Sessions may still be valid: call it again.
+- [ ] Before `add_password`, let the user prove the confirmed address, for example with a password reset. A recent sign-in is not enough: a thief with the session would own the account (RT-A10-4).
+- [ ] After a theft, let the owner set a new password **and make new recovery codes**: those that the thief may have made outlive the new password (RT-A10-5).
 - [ ] Where you ask for a code, also offer a recovery code and a password reset by mail: wrong codes of someone else can pause or disable the authenticator.
 - [ ] Do every query you need for the answer before a call that changes the token or returns recovery codes. If one fails afterwards, both are lost.
 - [ ] Before something sensitive that has no method of its own, use `find_recently_authenticated_user`. **It shows a recent sign-in, not that the caller knows the password** (RT-X1). Before `set_user_name`, `set_email` or anything else that could take the account over, ask for the current password too.
@@ -596,7 +605,7 @@ Stored hashes are checked with the settings they contain, also with weaker ones,
 - [ ] Read `IdentityOptions` where an error stops the start, never into a flattened `Option` or an untagged enum. Call `validate` if you put it together from groups.
 - [ ] Change addresses with `generate_email_change_token` and `confirm_email_change`, and tell the old address. Show the new address and ask before you confirm it. Decide nothing by an address unless `Principal::email_confirmed()` is true.
 - [ ] Never pass an entity made from a request to `update` or `bulk_upsert` of a store.
-- [ ] Leave foreign keys and the isolation level of the connections as they are. `migrate` does not notice an index or a foreign key that somebody has dropped: compare the schema after work done by hand.
+- [ ] Leave foreign keys and the isolation level of the connections as they are. On MySQL with `READ COMMITTED`, `revoke_sessions` can miss a session that gets a new token at that moment, without an error (RT-A10-3). On PostgreSQL, `REPEATABLE READ` makes `revoke_sessions` and `reset_password` fail with a serialization error while the user is active: nothing has changed then, so call them again. `migrate` does not notice an index or a foreign key that somebody has dropped: compare the schema after work done by hand.
 - [ ] Keep roles and claims to a few dozen for each user. All of them are read for every request.
 - [ ] When you remove a claim or login, pass the ID of the signed-in user, not one from the request.
 - [ ] Call `delete_expired_tokens` regularly. A request that uses a session at the moment when it is ended can fail with a deadlock error on MySQL and PostgreSQL. Nothing is half done: try again. Ending sessions repeats itself.

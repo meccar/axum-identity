@@ -560,6 +560,9 @@ where
 	///
 	/// It takes a code from the authenticator: a recovery code must not be good for ten more.
 	///
+	/// **Recovery codes outlive a new password and `revoke_sessions`.** Someone who had a stolen session
+	/// and one unused code may have made some. So after a theft, let the owner call this as well.
+	///
 	/// # Errors
 	/// The same as [`Self::disable`].
 	pub async fn regenerate_recovery_codes(
