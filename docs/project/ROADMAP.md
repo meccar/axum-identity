@@ -21,6 +21,23 @@ Sprints 2 to 4 are an outline. Each gets its plan when it begins.
 
 **Not in this milestone:** new features. They wait in the [backlog](BACKLOG.md#after-010).
 
-## Milestone 2
+## Milestone 2: external sign-in
 
-Not planned. To be planned with `milestone-plan` after sprint 4.
+**Status:** goal and outline approved by the Product Owner on 31 December 2026. It begins when milestone 1 is finished, on 24 February 2027 at the earliest.
+
+**Goal:** users can sign in with an account at another provider, by OpenID Connect ([design](../oauth-oidc-design.md)). Released as `0.2.0`, if the Product Owner decides so.
+
+| Sprint | Goal |
+| --- | --- |
+| 5 | The design is checked again, a library is chosen, and users without a password are supported |
+| 6 | Sign-in with one provider works on SQLite, PostgreSQL and MySQL |
+| 7 | Linking and unlinking are safe, and an example shows them |
+| 8 | Attacked by fresh agents, findings dealt with, and `0.2.0` is ready for a decision |
+
+**Before sprint 5:** results of `identity-feature-auditor` and `business-analyst`, and what users of `0.1.0` reported. They can change this outline, which then needs a new approval. Each sprint gets its plan when it begins. A new dependency needs the approval of the Product Owner.
+
+**To decide in sprint 5:** the recommended library, `openidconnect`, needs a version of `rsa` with a known advisory, so `make audit` would fail without a written exception ([PD-1](../authentication-architecture.md#decisions-needed)).
+
+**Biggest risk:** a mistake in linking accounts lets someone take one over.
+
+**Not in this milestone:** passkeys, and support for several instances with shared rate limits. The Product Owner chose this goal over them.

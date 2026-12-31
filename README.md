@@ -238,6 +238,10 @@ Role names match whatever their case: `admin` and `Admin` are one role. Claims m
 | The fifth wrong password in `confirm_password`, `change_password`, `confirm_identity`, `begin_enrollment`, `change_email` or `generate_email_change_token`, or the fifth wrong first code of a new authenticator | |
 | Two-factor turned on or off, or another authenticator: every other session | |
 
+**If `revoke_sessions` returns an error, sessions may still be valid.** Do not tell the user that they are signed out, and call it again. Leave the isolation level of the database as it is: on MySQL with `READ COMMITTED`, `revoke_sessions` can miss a session that gets a new token at that moment, without an error, and stricter levels on PostgreSQL make it fail more often.
+
+**After a theft**, a new password ends every other session, but recovery codes stay valid. With two-factor on, let the user make new ones with `regenerate_recovery_codes`: the thief may have made some.
+
 An automatic lockout after failed sign-ins does not end sessions, because strangers can cause one.
 
 ### Details of a session, and asking for the password again
@@ -295,6 +299,8 @@ async fn confirm(
 `Principal::email_confirmed()` tells whether the address was proved. Decide nothing by one that was not.
 
 `sign_in.list_sessions(&user_id)` shows where the user is signed in, and `revoke_session_by_id(&user_id, id)` ends one of these. Pass the ID of the signed-in user. It is also the safer way to sign out: `revoke_session(token)` returns `false`, and ends nothing, if someone has given the session another token. **Do not report that as a successful sign-out**: tell the user to sign in again and to end the sessions they do not know.
+
+**Before you end another session, ask for the current password** with `confirm_password`, and with two-factor on for a code as well, with `confirm_identity`. Both count wrong attempts and return a new token for this session. `revoke_session_by_id` and `revoke_sessions` check nothing themselves: without that, someone with a stolen session can end each new one of the owner, who then never gets to change the password. Signing out needs no password.
 
 ### Browser sessions
 
@@ -614,7 +620,7 @@ The methods that take or return a token, and `delete_expired_tokens`, need a sto
 | `set_lockout_enabled` | `async fn set_lockout_enabled(&mut UserAccount<TId>, enabled) -> Result<(), IdentityError<E>>` | Chooses whether failures can lock the user out |
 | `set_lockout_end` | `async fn set_lockout_end(&mut UserAccount<TId>, Option<i64>) -> Result<(), IdentityError<E>>` | Administrator's lockout, in Unix seconds; `None` lifts every lockout |
 
-Available methods: `has_password`, `add_password`, and `set_user_name`.
+Available methods: `has_password`, `add_password`, and `set_user_name`. **`add_password` does not check who is asking**, and a recent sign-in is not enough: whoever stole the session would own the account. Let the user prove the confirmed address first, for example with a password reset.
 
 `set_email` and `set_phone_number` replace the value at once and mark it unconfirmed. To change an address only after the new one is confirmed, use `SignInManager::generate_email_change_token`.
 
@@ -637,7 +643,7 @@ Available methods: `has_password`, `add_password`, and `set_user_name`.
 | `confirm_email_change` | `async fn confirm_email_change(token, email, confirmation) -> Result<SecretToken, IdentityError<E>>` | Changes to the proved address, keeps this session and ends the others |
 | `change_email` | `async fn change_email(token, password, email) -> Result<SecretToken, IdentityError<E>>` | The same at once, without proof of the address. Needs a fresh proof and the current password. Refuses if `require_confirmed_email` is on |
 | `find_recently_authenticated_user` | `async fn find_recently_authenticated_user(token) -> Result<UserAccount<TId>, IdentityError<E>>` | The owner of a session with a fresh proof, or `ProofRequired`. Does not show that the caller knows the password |
-| `list_sessions` / `revoke_session_by_id` | `async fn list_sessions(&TId) -> Result<Vec<SessionInfo>, ...>`, `revoke_session_by_id(&TId, session_id) -> Result<bool, ...>` | Shows a user's sessions, and ends one of them |
+| `list_sessions` / `revoke_session_by_id` | `async fn list_sessions(&TId) -> Result<Vec<SessionInfo>, ...>`, `revoke_session_by_id(&TId, session_id) -> Result<bool, ...>` | Shows a user's sessions, and ends one of them. Checks no password: ask for it before ending another session |
 | `revoke_session` / `revoke_sessions` | `async fn revoke_session(token) -> Result<bool, ...>`, `revoke_sessions(&TId) -> Result<u64, ...>` | Ends one session, or all sessions of a user, and with them whatever was begun there and waits for a confirmation. The second also ends sign-ins that wait for a second factor |
 | `validate_security_stamp` | `async fn validate_security_stamp(&TId, stamp) -> Result<Option<UserAccount<TId>>, IdentityError<E>>` | Returns the user if a session with this stamp is still valid. Only for hosts with sessions of their own. It does not know whether the second factor was checked, nor about `revoke_sessions` |
 

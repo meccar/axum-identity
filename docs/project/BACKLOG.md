@@ -24,7 +24,7 @@ Not in order yet. All are `todo` without an owner. Acceptance criteria are writt
 
 | ID | Idea | More |
 | --- | --- | --- |
-| I-01 | Sign-in with OAuth and OpenID Connect | [Design](../oauth-oidc-design.md) |
+| I-01 | Sign-in with OpenID Connect. Goal of [milestone 2](ROADMAP.md#milestone-2-external-sign-in) | [Design](../oauth-oidc-design.md) |
 | I-02 | Passkeys | [Feature matrix](../feature-matrix.md) |
 | I-03 | Rate limits shared by several instances | [Design](../rate-limiting-design.md) |
 | I-04 | Support for several instances | [Release decision](../PRODUCTION_RELEASE_DECISION.md#deployment-profiles) |
