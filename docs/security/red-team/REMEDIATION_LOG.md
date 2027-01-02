@@ -221,3 +221,119 @@ A person is slower than this program, and so gets through less often. The exampl
 **31 December 2026, later: the owner accepted RT-A10-3 to RT-A10-6 for `0.1.0-rc.1` only.** Reasons: [release decision](../../PRODUCTION_RELEASE_DECISION.md#open-findings-and-accepted-risks). Before 0.1.0 they are decided again.
 
 **RT-A10-2, 31 December 2026: committed as `86eee78`, and [CI passed](https://github.com/meccar/axum-identity/actions/runs/52878575425)** on `39b6ab9`, which has the same code.
+
+## T-09: external logins and tokens sent by mail
+
+**2 January 2027: [report](T09_REPORT.md), saved unchanged.** By an agent that wrote none of the code. NEW-1 to NEW-9 in the report are RT-T09-1 to RT-T09-9 here. All are open. The code is `5750671`, which is that of `0.1.0-rc.1` with files moved, so the findings count for the published version as well.
+
+Whoever keeps this log read the code, the documentation and the output of the attacks on PostgreSQL and MySQL for RT-T09-1 and RT-T09-2, and agrees with both. The attacks were not run a second time. The design for external sign-in knew both dangers, but nothing warned the hosts of the present version.
+
+**2 January 2027, later: fixed or documented, not yet checked independently.** By `security-remediation-engineer`. All nine were reproduced, RT-T09-5 by reading only, and the severities stand.
+
+- **RT-T09-6 is fixed:** IDs, providers and keys with a null character are "not found" on PostgreSQL too. Besides the eight reported methods, 20 more had the defect. Test: `nothing_is_found_or_removed_for_a_null_character`. It fails on PostgreSQL with the checks switched off.
+- **RT-T09-1 to -5 and RT-T09-7 to -9 are documented. The behaviour of the library has not changed.** The README has functions for signing in, linking, unlinking, recovery and clean-up, and `tests/contract/external_logins.rs` tests exactly those on SQLite, PostgreSQL 17 and MySQL 8.4. Each of six steps was removed once on SQLite, and a test failed every time.
+- **Remaining:** adding a login and checking the session are two steps, so a crash in between can leave a login that was added during a recovery. Whether the library gets operations of its own for this is for the owner to decide.
+
+## I-14: the codes of `IdentityError::code`
+
+**2 January 2027: [report](I14_REPORT.md), saved unchanged.** By an agent that wrote none of the code. Nothing above low, on the three databases.
+
+| ID in the report | Here |
+| --- | --- |
+| NEW-1 | **No new ID.** The codes tell a taken name from a taken address, where the HTTP answer says only "conflict". That is their purpose, and the documentation names the codes that reveal an account |
+| NEW-2 | **RT-I14-1 (low).** The advice in the security model for hiding registered addresses was incomplete, because of the answer at sign-in. Older than the codes, so also in `0.1.0-rc.1`. The advice and the documentation of `code` are completed. Not yet checked independently |
+| NEW-3 | **No ID.** The middleware answers in plain text. Now documented |
+| NEW-4 | A negative result: nothing that a caller controls reaches the answer |
+
+**Corrections to the report**, which stays as it is:
+
+- It says that it tested an older copy, and that the repository was ahead. That is wrong. The repository did not have the codes at all at that time. RUN: the source of the attacked copy equals that of the change under review. The checksums in the report match neither file.
+- It calls NEW-2 documented. The documentation said that `NotAllowed` confirms a password, but not that this undoes the advice about registration.
+
+## T-09: the second attack
+
+**2 January 2027: [report](T09_SECOND_REPORT.md), saved unchanged.** A fresh agent attacked the fix on the three databases. The functions and their order held when the host follows the whole text, but the text has gaps. **RT-T09-1 and RT-T09-6 are fixed only in part.** RT-T09-2 to -5 and RT-T09-7 to -9 held.
+
+NEW-1 to NEW-10 in the report are RT-T09-10 to RT-T09-19 here. RT-T09-10 is medium, RT-T09-11 to -17 are low, RT-T09-18 and -19 are informational. All are open.
+
+**2 January 2027, later: the second round of the fix, not yet checked independently.** All ten findings were confirmed.
+
+- **RT-T09-10 (medium):** the README now removes all external logins after every password reset by mail, because a confirmed address does not show who registered the account.
+- **RT-T09-11 to -15, -17 and -19:** the functions of the README were rewritten so that they check by themselves: the login again after the user was read, the address that was proved, and that no login is left after the last stamp. A new function removes every way in when an administrator gives an account back.
+- **RT-T09-16:** 18 more store methods treat an ID with a null character as unknown on PostgreSQL.
+- **RT-T09-18:** documented. A change of behaviour is for the owner to decide.
+- **Tests:** they pause each side at every wait, and have permanent controls without the protection. 12 protections of the README functions were removed one at a time on SQLite, and a test failed each time. RUN: 379 tests on SQLite, 357 on PostgreSQL and 364 on MySQL passed.
+- **Remaining:** a crash between two steps can leave a login. Only operations in one transaction would close that.
+
+**2 January 2027: the third attack, [report](T09_THIRD_REPORT.md), saved unchanged.** By a fresh agent, on the second round of the fix. Nothing above informational. NEW-1 there gets no ID: a store method answers a null character with a clean error, as documented.
+
+**It is weaker evidence than its verdicts sound.** Its own attacks ran on SQLite only, without pausing requests. For PostgreSQL and MySQL it ran the tests of the project. So RT-T09-10 does not count as checked by it. The agent of the second attack repeats its own method on the new version.
+
+**Corrections:**
+
+- The numbers in this log are right: NEW-8 of the second report is RT-T09-17, the stored tokens, and the address that was proved belongs to RT-T09-19. Some comments and a table of the fix had them the wrong way round. The attacker noticed this.
+- The report misses a test of the null character with a user that has a stamp. It exists: `nobody_is_changed_for_a_null_character`.
+
+**2 January 2027: the fourth attack, [report](T09_FOURTH_REPORT.md), saved unchanged.** The agent of the second attack repeated its method on the second round of the fix, on the three databases. Each sweep has a control that finds something. NEW-11 to NEW-14 in the report are RT-T09-20 to RT-T09-23 here. All are open.
+
+| ID | Severity in the report | Subject |
+| --- | --- | --- |
+| RT-T09-20 | High | The order of the steps in "Giving an account back": the address |
+| RT-T09-21 | Medium | `remove_logins` with one login does nothing if its display name differs, and says it succeeded |
+| RT-T09-22 | Medium or low: the report names both | A stored token that is written during a recovery stays |
+| RT-T09-23 | Low or medium: the report names both | `take_over_unconfirmed` cannot be called again after a crash in the middle |
+
+**All four are in functions and steps of the fix itself, which was never committed or published.** RT-T09-10, -11, -13, -15, -16, -18 and -19 held. RT-T09-12 and -14 held except for RT-T09-20, and RT-T09-17 except for RT-T09-22.
+
+**2 January 2027, later: the third round of the fix, not yet checked independently.** All four findings were confirmed. Whoever fixed them rates RT-T09-20 high, and RT-T09-21 to -23 low.
+
+- **RT-T09-20:** giving an account back is now one function. It empties the account first and restores the checked address last. Taking over an unconfirmed account did not check it again after linking. It does now.
+- **RT-T09-21:** logins are compared by provider and key.
+- **RT-T09-22:** stored tokens are removed last, and storing one checks the session again.
+- **RT-T09-23:** a take-over that stopped halfway can be repeated.
+- **Tests:** RUN, 384 on SQLite, 362 on PostgreSQL and 369 on MySQL passed. Each of eight new protections was removed once on SQLite, and a test noticed.
+- **Remaining:** a crash between two steps can leave a login or a token. A [design](../../external-logins-design.md) for operations in one transaction waits for the owner.
+
+**2 January 2027: the design was reviewed before it is built.** [Architecture](T10_DESIGN_ARCHITECTURE_REVIEW.md): build with changes. [Security](T10_DESIGN_SECURITY_REVIEW.md): as drafted, it would have needed a fourth round. Both by reading only. The changes are in the [final design](../../external-logins-design.md). The security review has findings of its own:
+
+| ID | In the review | Severity | Subject |
+| --- | --- | --- | --- |
+| RT-T09-24 | NEW-1 | High | Taking over an unconfirmed account removes its second factor. **Only in the unpublished README code**, and its test expects it |
+| RT-T09-25 | NEW-5 | Medium | The same function hands over roles and claims. Only in the unpublished README code |
+| RT-T09-26 | NEW-6 | Medium | The README does not tell hosts to bind linking to the browser and session that started it |
+| RT-T09-27 | NEW-14, point 7 | Low | Wrong passwords in a session are counted for each session only, not for the user. Exists today |
+
+NEW-2 is about RT-T09-1 and RT-T09-10: whether the old `reset_password` removes logins too is for the Product Owner. The other points are requirements for the design, not findings in existing code.
+
+**2 January 2027: decision of the Product Owner on NEW-2 of the security review.** `reset_password` will also remove external logins and stored tokens. This changes the behaviour of an existing method, as a security fix. Being built, not checked yet.
+
+**2 January 2027: the methods are built, and the code was reviewed, [report](T10_CODE_REVIEW.md), saved unchanged.** By a fresh `code-reviewer`, by reading only: ready with changes, nothing above low. NEW-1 to NEW-6 are being changed before the code goes into the repository, so they get no IDs here. Not proven on PostgreSQL and MySQL: Docker hangs, and `nobody_gets_around_the_removal_of_one_login` failed or hung on MySQL, cause unknown. In reply to the last section of the report: the author removed each protection once on SQLite, and a test noticed each in the end.
+
+**2 January 2027: the attack on the methods in the library, [report](T10_ATTACK_REPORT.md), saved unchanged. SQLite only.** Nothing above low. PostgreSQL and MySQL are NOT TESTED, because Docker hangs. It attacked `218bd20`, before the changes from the code review.
+
+| In the report | Here | Severity | |
+| --- | --- | --- | --- |
+| NEW-1, NEW-2 | none | Low | Already changed after the code review (its NEW-2), not attacked again |
+| NEW-3 | RT-T09-28 | Low | The phone number after a reset by mail |
+| NEW-4 | RT-T09-29 | Low | A recovery takes longer with every stored token |
+| NEW-5 | none | Informational | Missing answers in the README |
+
+RT-T09-27 is still open.
+
+**2 January 2027, after Docker was restarted:** the final code ran on PostgreSQL and MySQL for the first time. RUN, each backend alone with `web`, `bcrypt` and `mfa`: MySQL 387 passed, among them `nobody_gets_around_the_removal_of_one_login`, whose earlier failure is not explained further. PostgreSQL 379 passed, 1 failed: `an_address_that_becomes_free_is_taken_or_refused`.
+
+- **Cause:** the test, not the library. It recognised a moment by a lock that PostgreSQL frees as soon as a statement fails. Two new tests now force that moment.
+- **After the change:** SQLite 402, PostgreSQL 382, MySQL 389 passed. The `external_` tests passed 5 of 5 times on both servers.
+- **Removals:** seven protections on PostgreSQL and nine on MySQL were removed, one at a time. A test noticed each.
+
+**3 January 2027: the attack repeated on PostgreSQL and MySQL, [report](T10_ATTACK_SERVERS_REPORT.md), saved unchanged.** By the agent of the attack on SQLite, on `eef5390`, which contains the changes from the code review. Nothing above low at the default isolation levels. Each sweep has a control that finds something, except two that the report names.
+
+| In the report | Here | Severity | |
+| --- | --- | --- | --- |
+| RT-T09-9, on the new methods | RT-T09-9 | Low in this report, informational in the first | On PostgreSQL with a stricter isolation level than the default, `recover_account_without_proof` and the methods like it can fail. The checklist names them now, and a comment in the code promises less |
+| NEW-4, on servers | RT-T09-29 | Low | 10,000 stored tokens: 2.2 s on PostgreSQL and 4.3 s on MySQL. Documented, not changed |
+| NEW-6 | RT-T09-30 | Informational | A role or claim that is granted during a claim can stay with the account. Documented now |
+
+NEW-1 and NEW-2 of the attack on SQLite were attacked again on the three databases, and are gone. RT-T09-27 is still open.
+
+**3 January 2027: the changes after the first code review were reviewed, [report](T10_SECOND_CODE_REVIEW.md), saved unchanged.** By a fresh `code-reviewer`, by reading only, on `744e582`: ready, if the run of all tests passes. Its three points are informational and get no IDs here. NEW-3, two documents, is corrected with the change. NEW-1, no test uses up all retries, and NEW-2, the time limit of a test, go to the backlog.

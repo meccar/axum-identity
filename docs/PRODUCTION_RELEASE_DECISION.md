@@ -59,6 +59,17 @@ A [red-team exercise](security/red-team/RED_TEAM_REPORT.md) attacked the crate. 
 
 | ID | Severity | What is left |
 | --- | --- | --- |
+| RT-T09-1 | **Medium**, reproduced | Only in a host that offers sign-in with external logins: taking an account back, such as with a new password, does not remove linked logins, and nothing says so. Found on 2 January 2027, also in `0.1.0-rc.1` |
+| RT-T09-2 | **Medium**, reproduced | Only in a host that links external logins by email address: the documentation of `confirm_email_without_proof` does not warn about what an earlier, unproven owner of the account left behind. Also in `0.1.0-rc.1` |
+| RT-T09-3 | Low, reproduced | Removing an external login ends no session |
+| RT-T09-4 | Low, reproduced | After an external login with two-factor, the session says that a password was used |
+| RT-T09-5 | Low, reproduced | `UserLogin` can be read from a request. The checklist does not warn about it |
+| RT-T09-6 | Low, reproduced | On PostgreSQL, a null character gives a server error in eight methods, and no access |
+| RT-I14-1 | Low, reproduced | The advice for hosts that hide which email addresses are registered was incomplete |
+| RT-T09-10 | **Medium**, reproduced | Only in a host with external logins: if the owner of an address confirms by mail an account that someone else registered with it, an ordinary new password does not get the other one out |
+| RT-T09-11 to RT-T09-17 | Low, reproduced | Gaps in the new instructions for external logins, and two store methods that still give a server error for a null character on PostgreSQL |
+| RT-T09-18, RT-T09-19 | Informational | Traps in the new functions of the README |
+| RT-T09-7 to RT-T09-9 | Informational | Three places where the documentation is incomplete or wrong |
 | RT-A10-3 | Low, reproduced | On MySQL with `READ COMMITTED`, which is not the default and which the documents advise against, `revoke_sessions` can miss a session that gets a new token at that moment. The next call ends it. A new token needs the password, or a code or mail that the owner asked for with it. A thief alone cannot cause it, but can make it likelier while the owner confirms the password |
 | RT-A10-4 | Low, documented | A host that uses `find_recently_authenticated_user` before `add_password` lets a thief set a first password. The documentation of both, the README and the checklist warn about it now |
 | RT-A10-5 | Low, documented | One unused code from the authenticator, with a recent stolen session, is enough for new recovery codes, which outlive a reset of the password. They do not replace the password. After a theft, the owner has to make new ones |

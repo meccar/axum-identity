@@ -17,7 +17,7 @@
 
 - Every task has an ID, an owner, a status, acceptance criteria and evidence.
 - Status: `todo`, `doing`, `blocked` (say by what), `review`, `done`.
-- **`done` needs evidence and a review** by someone who did not do the task. Without both it stays in `review`.
+- **`done` needs evidence and a review** by someone who did not do the task. Without both it stays in `review`. The evidence names the reviewer and where the verdict is saved.
 - An existing ID stays: A-* and B-* from the release plan, and those of findings. New tasks get `T-01`, ideas `I-01`. Never use one twice.
 - What is not on the board is not in the sprint. New wishes go into the backlog.
 

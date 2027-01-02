@@ -294,9 +294,12 @@ async fn gated(server: String) -> (std::sync::Arc<Gate>, u16) {
 
 /// Over a network an answer can arrive in pieces. `SQLx` alone never gets a connection back whose
 /// request was given up between two pieces of the answer to a new statement.
+///
+/// So this looks at the place in the pool, and not at how soon the next request succeeds: that one has
+/// to log in again, which can take seconds on a busy server although nothing is lost.
 #[tokio::test]
 async fn a_request_given_up_in_the_middle_of_an_answer_does_not_cost_the_pool_a_connection() {
-	use std::time::Duration;
+	use std::time::{Duration, Instant};
 
 	use axum_identity::{SessionAuthenticator, SignInResult, TIdentityManager, UserAccount};
 
@@ -316,7 +319,6 @@ async fn a_request_given_up_in_the_middle_of_an_answer_does_not_cost_the_pool_a_
 			let options = options.clone().host("127.0.0.1").port(port);
 			let pool = sqlx::mysql::MySqlPoolOptions::new()
 				.max_connections(1)
-				.acquire_timeout(Duration::from_secs(3))
 				.connect_with(options.ssl_mode(sqlx::mysql::MySqlSslMode::Disabled))
 				.await
 				.unwrap();
@@ -336,6 +338,22 @@ async fn a_request_given_up_in_the_middle_of_an_answer_does_not_cost_the_pool_a_
 				() = gate.stopped.notified() => false,
 			};
 			gate.open();
+			// The request is gone, so its connection is closed, which needs no answer of the server, or
+			// goes back after a ping, which does. A lost one keeps its place for good.
+			let given_up = Instant::now();
+			let returned = async {
+				while pool.size() as usize != pool.num_idle() {
+					tokio::time::sleep(Duration::from_millis(1)).await;
+				}
+			};
+			let returned = tokio::time::timeout(Duration::from_secs(30), returned).await;
+			assert!(
+				returned.is_ok(),
+				"{call}, after {bytes} bytes: not back after 30 s"
+			);
+			// `SQLx` gives up a close that hangs after 5 s. Until then it takes a place.
+			let closed_in_time = pool.size() > 0 || given_up.elapsed() < Duration::from_secs(5);
+			assert!(closed_in_time, "{call}, after {bytes} bytes: closing hung");
 			let user = here.authenticate_session(session.expose()).await;
 			let user = user.unwrap_or_else(|error| panic!("{call}, after {bytes} bytes: {error}"));
 			assert!(user.is_some());
